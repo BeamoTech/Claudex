@@ -131,7 +131,10 @@ wait for the same healthy listener instead of launching competing processes.
 
 The compatibility binary is pinned by version and SHA-256 for every supported
 operating system and architecture pair. Changing that pin requires verifying
-all asset digests and running the full platform matrix.
+all asset digests and running the full platform matrix. The fallback Node.js
+runtime is pinned the same way in both installers. Claude Code and Codex CLI
+track their latest releases; see
+[dependency versions](installation.md#dependency-versions).
 
 ## Trust boundaries
 

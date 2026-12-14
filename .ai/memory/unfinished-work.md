@@ -107,6 +107,42 @@ claim against current source before acting on it.
   contain ` #` belongs to the installer owner.
 - Next action: owner review of the branch, then push and PR through the
   normal gated flow.
+## CLX-2026-12-14-06: installer hardening (child branch)
+
+- Status: complete locally; awaiting parent review and merge
+- Date/author: 2026-12-14, Claude Code implementation subagent for the
+  repository owner
+- Repo/branch: BeamoTech/Claudex, `t3/installer-hardening` from `322085a`
+  (local only, not pushed), T3 worktree under `~/.t3/worktrees/Claudex`
+- Scope: the deferred installer items from CLX-2026-12-14-01 in
+  `install.sh` and `install.ps1`: bounded backups, exact install lock
+  reclaim, rename based Unix rollback, pinned Node.js 22.24.0 fallback,
+  Claude Code installer HTTPS and failure messages, bootstrap rejection
+  tests. `self-update*` untouched. Claude Code and Codex CLI stay unpinned
+  by decision (see `docs/installation.md`, dependency versions); no Codex
+  version floor because no managed model request depends on the Codex CLI.
+- Regressions: `tests/installer-hardening-regressions.sh`,
+  `tests/installer-hardening.ps1`, `tests/bootstrap-regressions.sh`, and
+  new cases in `tests/bootstrap-windows.test.ps1`. Each installer case
+  failed against `322085a` (with only the test pause hooks added) before the
+  fix; the bootstrap cases are new coverage and passed on existing code.
+- Also fixed: the stray `Microsoft/Windows/PowerShell/ModuleAnalysisCache`
+  from `test.ps1` (open under CLX-2026-12-14-01). Cause: with USERPROFILE
+  overridden, Windows PowerShell 5.1 resolves the local application data
+  folder to an empty path; the suites now set `PSModuleAnalysisCachePath`.
+- Verified locally: full `./test.ps1` (Windows PowerShell 5.1, normal clone)
+  and full `./test.sh` (WSL Ubuntu clone) pass; focused suites, `npm test`,
+  docs lint, `bash -n` and `git diff --check` pass.
+- Remaining acceptance criteria: parent reviews and merges.
+- Next action: parent reviews and merges `t3/installer-hardening`.
+- Found and fixed during verification: pointing `PSModuleAnalysisCachePath`
+  at an empty path (first ModuleAnalysisCache fix) added about two seconds to
+  every child Windows PowerShell 5.1 shell, past the 2 second release grace of
+  `usage-refresh-lock-release-race`, which then failed in 4 of 4 full runs
+  while `322085a` passed. The suites now seed a private copy of the existing
+  cache and otherwise keep the default.
+- Not run: hosted CI matrix, including macOS (BSD `ln`, `stat`, `mv`) and
+  ARM64 paths of the new lock and Node pin; it runs on the PR.
 
 ## CLX-2026-12-14-02: helper script audit fixes (child branch)
 

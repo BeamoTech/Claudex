@@ -14,9 +14,9 @@ $script:testStageFile = Join-Path $temporary 'test-stage.txt'
 # Windows PowerShell writes its module analysis cache under the local
 # application data folder. Under a fake USERPROFILE without AppData\Local that
 # folder resolves to an empty string and the cache lands relative to the child's
-# working directory, which is the checkout. Keep every child's cache in the
-# suite's temporary directory and prove the checkout stays clean at the end.
-$env:PSModuleAnalysisCachePath = Join-Path $temporary 'ModuleAnalysisCache'
+# working directory, which is the checkout. Fake homes therefore carry
+# AppData\Local, children get a private copy of the cache (see below), and the
+# suite proves the checkout stays clean at the end.
 $checkoutModuleAnalysisCache = Join-Path $root 'Microsoft\Windows\PowerShell\ModuleAnalysisCache'
 $checkoutModuleAnalysisCacheExisted = Test-Path -LiteralPath $checkoutModuleAnalysisCache
 
@@ -65,6 +65,23 @@ function Remove-TestPathWithRetry([string] $Path, [int] $TimeoutMilliseconds = 5
 # Installer runs must never modify the real user PATH. Redirect them to a
 # scratch HKCU key seeded with an expandable PATH entry.
 $testUserEnvironmentKey = "Software\ClaudexTest\Environment-$([guid]::NewGuid().ToString('N'))"
+# With USERPROFILE pointed at a fake home, Windows PowerShell resolves the local
+# application data folder to an empty path, so child shells would write their
+# module analysis cache into the current directory (the repository root). Give
+# them a private copy of the existing cache instead. A cache path that holds no
+# cache adds about two seconds to every child shell, which defeats the timing
+# windows of the lock race tests, so without a cache to copy keep the default.
+$savedModuleAnalysisCachePath = $env:PSModuleAnalysisCachePath
+$moduleAnalysisCacheSource = $env:PSModuleAnalysisCachePath
+if (-not $moduleAnalysisCacheSource) {
+    $localApplicationData = [Environment]::GetFolderPath('LocalApplicationData')
+    if ($localApplicationData) { $moduleAnalysisCacheSource = Join-Path $localApplicationData 'Microsoft\Windows\PowerShell\ModuleAnalysisCache' }
+}
+if ($moduleAnalysisCacheSource -and (Test-Path -LiteralPath $moduleAnalysisCacheSource -PathType Leaf)) {
+    [IO.Directory]::CreateDirectory($temporary) | Out-Null
+    Copy-Item -LiteralPath $moduleAnalysisCacheSource -Destination (Join-Path $temporary 'ModuleAnalysisCache')
+    $env:PSModuleAnalysisCachePath = Join-Path $temporary 'ModuleAnalysisCache'
+}
 $env:CLAUDEX_TEST_USER_ENVIRONMENT_KEY = $testUserEnvironmentKey
 if ($isWindowsPlatform) {
     $seededEnvironmentKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($testUserEnvironmentKey)
@@ -73,6 +90,7 @@ if ($isWindowsPlatform) {
 }
 try {
     & (Join-Path $root 'tests/bootstrap-windows.test.ps1')
+    & (Join-Path $root 'tests/installer-hardening.ps1')
     & (Join-Path $root 'tests/windows-private-acl.test.ps1')
     & (Join-Path $root 'tests/proxy-recovery-powershell.test.ps1')
     & (Join-Path $root 'tests/helper-audit-regressions.ps1')
@@ -3763,5 +3781,7 @@ exit /b %ERRORLEVEL%
         try { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($testUserEnvironmentKey, $false) } catch { }
     }
     Remove-Item Env:CLAUDEX_TEST_USER_ENVIRONMENT_KEY -ErrorAction SilentlyContinue
+    if ($null -eq $savedModuleAnalysisCachePath) { Remove-Item Env:PSModuleAnalysisCachePath -ErrorAction SilentlyContinue }
+    else { $env:PSModuleAnalysisCachePath = $savedModuleAnalysisCachePath }
     if (Test-Path -LiteralPath $temporary) { [void] (Remove-TestPathWithRetry $temporary) }
 }

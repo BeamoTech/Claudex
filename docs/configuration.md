@@ -227,7 +227,7 @@ details and are not a stable public interface.
 | `~/.config/claudex/codex-accounts` | Mode restricted local credential bridge |
 | `~/.config/claudex/usage-cache` | Sanitized usage values only |
 | `~/.config/claudex/statusline-cache` | Per session context percentages |
-| `~/.config/claudex/backups` | Private transaction generations containing previous managed files, including env and proxy config, from successful reinstalls |
+| `~/.config/claudex/backups` | Private transaction generations containing previous managed files, including env and proxy config, from successful reinstalls; the newest five are kept |
 
 Run `claudex --doctor` after changing configuration. Invalid values fail fast
 with the accepted range or enum.

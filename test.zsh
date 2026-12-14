@@ -2773,6 +2773,8 @@ HOME="$update_home" PATH="$tmp/bin:$PATH" CLAUDEX_CURL_BIN="$tmp/bin/curl" CLAUD
 "$root/tests/auth-usage-regressions.sh"
 "$root/tests/self-update-regressions.sh"
 bash "$root/tests/installer-regressions.sh"
+bash "$root/tests/installer-hardening-regressions.sh"
+bash "$root/tests/bootstrap-regressions.sh"
 node "$root/scripts/check-docs.mjs"
 
 printf '%s\n' 'all Claudex tests passed'
