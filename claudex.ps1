@@ -8,6 +8,10 @@ $internalClaudeUpdatePath = ''
 $internalClaudeUpdateDirectory = ''
 $internalClaudeUpdateInterval = 0L
 $ClaudeArguments = @($args)
+# PowerShell's parameter binder removes the first `--` and splits `-p:x`
+# before a script sees $args. Recover the caller's exact argv instead, so
+# arguments reach Claude Code exactly as they do through the Unix launcher.
+$claudexArgumentsRecovered = $false
 $hostArguments = [Environment]::GetCommandLineArgs()
 for ($hostIndex = 0; $hostIndex + 1 -lt $hostArguments.Count; $hostIndex++) {
     if ($hostArguments[$hostIndex] -ine '-File') { continue }
@@ -20,8 +24,75 @@ for ($hostIndex = 0; $hostIndex + 1 -lt $hostArguments.Count; $hostIndex++) {
     $rawClaudeArguments = if ($firstHostArgument -lt $hostArguments.Count) {
         [string[]] $hostArguments[$firstHostArgument..($hostArguments.Count - 1)]
     } else { [string[]] @() }
-    if ($rawClaudeArguments -contains '--') { $ClaudeArguments = $rawClaudeArguments }
+    # Wrap explicitly: a one-element result of the if expression is unrolled.
+    $ClaudeArguments = @($rawClaudeArguments)
+    $claudexArgumentsRecovered = $true
     break
+}
+
+# For an in-process call such as `claudex -- --sol` from a PowerShell prompt,
+# rebuild argv from the invocation's syntax tree. Only constant arguments are
+# accepted, and the result is used only when PowerShell's own binding of the
+# same tokens reproduces $args exactly; anything else keeps $args unchanged.
+function ConvertFrom-ClaudexInvocation([Management.Automation.InvocationInfo] $Invocation, [object[]] $BoundArguments) {
+    if (-not $Invocation -or [string]::IsNullOrEmpty($Invocation.Line) -or $Invocation.OffsetInLine -lt 1) { return $null }
+    $parseTokens = $null
+    $parseErrors = $null
+    $invocationAst = [Management.Automation.Language.Parser]::ParseInput($Invocation.Line, [ref] $parseTokens, [ref] $parseErrors)
+    $offsetInLine = $Invocation.OffsetInLine
+    $commandAsts = @($invocationAst.FindAll({
+        param($node)
+        $node -is [Management.Automation.Language.CommandAst] -and
+            $node.Extent.StartLineNumber -eq 1 -and $node.Extent.StartColumnNumber -eq $offsetInLine
+    }, $true))
+    if ($commandAsts.Count -ne 1) { return $null }
+    $pieces = New-Object 'System.Collections.Generic.List[object]'
+    $binderView = New-Object 'System.Collections.Generic.List[string]'
+    $endOfParametersSeen = $false
+    $elements = @($commandAsts[0].CommandElements)
+    for ($elementIndex = 1; $elementIndex -lt $elements.Count; $elementIndex++) {
+        $element = $elements[$elementIndex]
+        if ($element -is [Management.Automation.Language.ConstantExpressionAst]) {
+            $rawText = if ($element -is [Management.Automation.Language.StringConstantExpressionAst]) { [string] $element.Value } else { $element.Extent.Text }
+            $pieces.Add(@($rawText, $element.Extent.StartOffset, $element.Extent.EndOffset))
+            $binderView.Add([string] $element.Value)
+        } elseif ($element -is [Management.Automation.Language.CommandParameterAst]) {
+            if ($null -eq $element.Argument) {
+                $parameterText = $element.Extent.Text
+                $pieces.Add(@($parameterText, $element.Extent.StartOffset, $element.Extent.EndOffset))
+                if ($parameterText -eq '--' -and -not $endOfParametersSeen) { $endOfParametersSeen = $true }
+                else { $binderView.Add($parameterText) }
+            } elseif ($element.Argument -is [Management.Automation.Language.StringConstantExpressionAst]) {
+                $colonIndex = $element.Extent.Text.IndexOf(':')
+                if ($colonIndex -lt 1) { return $null }
+                $parameterPrefix = $element.Extent.Text.Substring(0, $colonIndex + 1)
+                $argumentValue = [string] $element.Argument.Value
+                $pieces.Add(@($parameterPrefix, $element.Extent.StartOffset, ($element.Extent.StartOffset + $parameterPrefix.Length)))
+                $pieces.Add(@($argumentValue, $element.Argument.Extent.StartOffset, $element.Argument.Extent.EndOffset))
+                $binderView.Add($parameterPrefix)
+                $binderView.Add($argumentValue)
+            } else { return $null }
+        } else { return $null }
+    }
+    if ($binderView.Count -ne $BoundArguments.Count) { return $null }
+    for ($bindingIndex = 0; $bindingIndex -lt $binderView.Count; $bindingIndex++) {
+        if (-not [string]::Equals($binderView[$bindingIndex], [string] $BoundArguments[$bindingIndex], [StringComparison]::Ordinal)) { return $null }
+    }
+    # Adjacent pieces without whitespace between them form one shell word.
+    $words = New-Object 'System.Collections.Generic.List[string]'
+    $previousEnd = -1
+    foreach ($piece in $pieces) {
+        if ($words.Count -gt 0 -and $piece[1] -eq $previousEnd) { $words[$words.Count - 1] = $words[$words.Count - 1] + $piece[0] }
+        else { $words.Add([string] $piece[0]) }
+        $previousEnd = $piece[2]
+    }
+    return ,([string[]] $words.ToArray())
+}
+if (-not $claudexArgumentsRecovered) {
+    try {
+        $invocationArguments = ConvertFrom-ClaudexInvocation $MyInvocation @($args)
+        if ($null -ne $invocationArguments) { $ClaudeArguments = $invocationArguments }
+    } catch { }
 }
 if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -eq '-ClaudexInternalProxyWatchParentProcessId') {
     $parsedProxyWatchParent = 0
@@ -63,6 +134,17 @@ $previousSessionMode = [Environment]::GetEnvironmentVariable('CLAUDEX_SESSION_MO
 $previousEffortLevel = [Environment]::GetEnvironmentVariable('CLAUDE_CODE_EFFORT_LEVEL', 'Process')
 $previousModelMode = [Environment]::GetEnvironmentVariable('CLAUDEX_MODEL_MODE', 'Process')
 $previousInteractiveTui = [Environment]::GetEnvironmentVariable('CLAUDEX_INTERACTIVE_TUI', 'Process')
+# Values the launcher sets for Claude Code just before launch. An in-process
+# PowerShell invocation must not leave them behind in the caller's session.
+$launchEnvironmentNames = @(
+    'CLAUDE_CODE_NO_FLICKER', 'CLAUDE_CODE_ACCESSIBILITY', 'CLAUDE_CODE_USE_POWERSHELL_TOOL',
+    'CLAUDEX_USAGE_DISPLAY', 'CLAUDEX_USAGE_REFRESH_SECONDS', 'CLAUDEX_USAGE_TIMEOUT_SECONDS',
+    'CLAUDEX_USAGE_MAX_STALE_SECONDS', 'CLAUDEX_USAGE_SOURCE', 'CLAUDEX_USAGE_ALERT_PERCENT'
+)
+$previousLaunchEnvironment = @{}
+foreach ($environmentName in $launchEnvironmentNames) {
+    $previousLaunchEnvironment[$environmentName] = [Environment]::GetEnvironmentVariable($environmentName, 'Process')
+}
 $competingProviderEnvironmentNames = @(
     'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY',
     'ANTHROPIC_BEDROCK_BASE_URL', 'ANTHROPIC_BEDROCK_MANTLE_BASE_URL',
@@ -110,6 +192,11 @@ function Restore-ClaudexSessionEnvironment {
     else { $env:CLAUDEX_INTERACTIVE_TUI = $previousInteractiveTui }
     foreach ($environmentName in $sessionEnvironmentNames) {
         $previousValue = $previousSessionEnvironment[$environmentName]
+        if ($null -eq $previousValue) { Remove-Item -LiteralPath "Env:$environmentName" -ErrorAction SilentlyContinue }
+        else { [Environment]::SetEnvironmentVariable($environmentName, [string] $previousValue, 'Process') }
+    }
+    foreach ($environmentName in $launchEnvironmentNames) {
+        $previousValue = $previousLaunchEnvironment[$environmentName]
         if ($null -eq $previousValue) { Remove-Item -LiteralPath "Env:$environmentName" -ErrorAction SilentlyContinue }
         else { [Environment]::SetEnvironmentVariable($environmentName, [string] $previousValue, 'Process') }
     }
@@ -886,9 +973,26 @@ if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -in @('codex', 'claude
     $nativeArguments = [string[]] @($ClaudeArguments)
     $forceFirstPartyClaude = $true
 } else {
+    $nativeScanPositionalSeen = $false
     for ($nativeScanIndex = 0; $nativeScanIndex -lt $ClaudeArguments.Count; $nativeScanIndex++) {
         $nativeScanArgument = [string] $ClaudeArguments[$nativeScanIndex]
         if ($nativeScanArgument -eq '--') { break }
+        # Like the Unix launcher, only the first positional can name a Claude
+        # subcommand, even after global options such as --verbose.
+        if (-not $nativeScanArgument.StartsWith('-')) {
+            if (-not $nativeScanPositionalSeen -and $nativeScanArgument -in @('remote-control', 'ultrareview')) {
+                $nativeHarness = 'claude'
+                $nativeArguments = [string[]] @($ClaudeArguments)
+                $forceFirstPartyClaude = $true
+                break
+            }
+            if (-not $nativeScanPositionalSeen -and $nativeScanArgument -in @(
+                'agents', 'attach', 'auth', 'auto-mode', 'doctor', 'gateway', 'install', 'kill', 'logs', 'mcp',
+                'plugin', 'plugins', 'project', 'respawn', 'rm', 'self-update', 'setup-token', 'skills', 'stop',
+                'update', 'upgrade')) { break }
+            $nativeScanPositionalSeen = $true
+            continue
+        }
         $nativeScanOption = $nativeScanArgument
         $nativeScanHasInlineValue = $false
         if ($nativeScanArgument -match '^(--[^=]+)=(.*)$') {
@@ -1118,12 +1222,10 @@ function Get-ProxyEndpointPolicy {
         $uri.AbsolutePath -notin @('', '/') -or $uri.Port -lt 1) {
         throw 'CLAUDEX_PROXY_URL must be an HTTP(S) origin without credentials, a path, a query, or a fragment.'
     }
-    $isLoopback = $uri.Host.Equals('localhost', [StringComparison]::OrdinalIgnoreCase)
-    $address = $null
-    $addressHost = $uri.Host.Trim([char[]]'[]')
-    if (-not $isLoopback -and [Net.IPAddress]::TryParse($addressHost, [ref] $address)) {
-        $isLoopback = [Net.IPAddress]::IsLoopback($address)
-    }
+    # Match the Unix launcher's exact loopback allowlist. Other 127.0.0.0/8
+    # aliases and alternate IPv4 spellings are treated as remote endpoints.
+    $isLoopback = $proxyUrl -match '^(?i)https?://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]{1,5})?/?$'
+
     if (-not $isLoopback) {
         if ($uri.Scheme -ne 'https') {
             throw 'Claudex refuses to send its proxy credential to a non-loopback HTTP endpoint; remote proxies must use HTTPS.'
@@ -1169,7 +1271,10 @@ if (-not $earlyRuntimeBypass) {
 
 function Require-Integer([string] $Name, [string] $Value, [int] $Minimum, [int] $Maximum) {
     $number = 0
-    if (-not [int]::TryParse($Value, [ref] $number) -or $number -lt $Minimum -or $number -gt $Maximum) {
+    # Match the Unix launcher: canonical decimal digits only, so signs,
+    # whitespace, and leading zeros are rejected on every platform.
+    if ($Value -cnotmatch '^(0|[1-9][0-9]{0,9})$' -or
+        -not [int]::TryParse($Value, [ref] $number) -or $number -lt $Minimum -or $number -gt $Maximum) {
         Fail "$Name must be an integer from $Minimum to $Maximum." 2
     }
     return $number
@@ -1365,7 +1470,7 @@ function Invoke-Fableplan([string] $Task) {
 
         $plannerArguments = [string[]] @(
             'claude', '--safe-mode', '--model', 'fable', '--permission-mode', 'plan',
-            '--tools', 'Read', 'Glob', 'Grep', '--print', $Task
+            '--tools', 'Read', 'Glob', 'Grep', '--print', '--', $Task
         )
         $planner = Start-FableplanChildProcess -Arguments $plannerArguments -NativePlanner $true -RedirectOutput $true
         $tooLarge = $false
@@ -1477,7 +1582,11 @@ function ConvertTo-CmdArgument([string] $Value) {
     if ($null -eq $Value) { $Value = '' }
     # Delayed expansion is disabled by the caller. Keep metacharacters inside a
     # quoted token and use cmd's doubled-quote representation for literal quotes.
-    return '"' + $Value.Replace('%', '%%').Replace('"', '""') + '"'
+    # A cmd /c command line does not collapse %% (only batch files do), so a
+    # literal percent is written as %%cd:~,%: the first % stays literal and
+    # the empty substring of %cd% expands to nothing, which also prevents a
+    # following %NAME% from being expanded.
+    return '"' + $Value.Replace('%', '%%cd:~,%').Replace('"', '""') + '"'
 }
 
 function Invoke-CurlWithDeadline([string[]] $Arguments, [string] $StandardInput, [int] $TimeoutMilliseconds) {
@@ -1556,7 +1665,7 @@ function Fetch-Models([int] $TimeoutMilliseconds = 5000) {
         [IO.File]::WriteAllText($headerFile, "Authorization: Bearer $proxyToken`n", $utf8)
         Protect-PrivatePath $headerFile $false
         $output = Invoke-CurlWithDeadline @('--silent', '--show-error', '--connect-timeout', '1',
-            '--max-time', [string] $curlSeconds, '--write-out', "`n%{http_code}", '--header', "@$headerFile", "$proxyUrl/v1/models") `
+            '--max-time', [string] $curlSeconds, '--write-out', "`n%{http_code}", '--header', "@$headerFile", ($proxyUrl.TrimEnd('/') + '/v1/models')) `
             '' $timeoutMilliseconds
     } finally {
         Remove-Item -LiteralPath $headerFile -Force -ErrorAction SilentlyContinue
@@ -1793,7 +1902,10 @@ $script:lastProxyFailureWasAuthSync = $false
 $script:lastProxyAuthSyncExitCode = 0
 $script:interactiveLoginAttempted = $false
 
-function Ensure-Proxy([string[]] $RequiredModels = @($model)) {
+# Recovery callers (the proxy watcher and --doctor) do not know the session's
+# selected model, so they require only a healthy proxy, matching the Unix
+# ensure_proxy. Foreground launch passes its exact model routes.
+function Ensure-Proxy([string[]] $RequiredModels = @()) {
     $script:lastProxyFailureWasAuthSync = $false
     $script:lastProxyAuthSyncExitCode = 0
     $endpointPolicy = Get-ProxyEndpointPolicy
@@ -1849,8 +1961,8 @@ function Ensure-Proxy([string[]] $RequiredModels = @($model)) {
             try { $lockAcquired = $startupMutex.WaitOne(100) }
             catch [Threading.AbandonedMutexException] { $lockAcquired = $true }
             if (-not $lockAcquired -and (Test-ProxyReady 1000)) {
-                Assert-ProxyModelAvailable $RequiredModels
-                $startupMutex.Dispose()
+                try { Assert-ProxyModelAvailable $RequiredModels }
+                finally { $startupMutex.Dispose() }
                 return
             }
         }
@@ -1865,6 +1977,10 @@ function Ensure-Proxy([string[]] $RequiredModels = @($model)) {
     # cannot provide on its own. Legacy ownerless directories receive the same
     # conservative two-minute transition window as the Unix launcher.
     $lockAcquired = $false
+    # On Windows the named mutex is held from here on. Release it on every exit
+    # path: the proxy watcher is long lived and would otherwise block others.
+    $startupLocksHandedOff = $false
+    try {
     while (-not $lockAcquired -and [DateTime]::UtcNow -lt $lockDeadline) {
         $lockNonce = Acquire-OwnedLock $lockDir 1 0 120
         if ($lockNonce) {
@@ -1879,15 +1995,20 @@ function Ensure-Proxy([string[]] $RequiredModels = @($model)) {
         }
         if (Test-ProxyReady 1000) {
             Assert-ProxyModelAvailable $RequiredModels
-            if ($useNamedMutex) { try { $startupMutex.ReleaseMutex() } catch { }; $startupMutex.Dispose() }
             return
         }
         Start-Sleep -Milliseconds 100
     }
     if (-not $lockAcquired) {
-        if ($useNamedMutex) { try { $startupMutex.ReleaseMutex() } catch { }; $startupMutex.Dispose() }
         Write-ProxyRecoveryDiagnostic 'timed out after 30s waiting for the proxy startup filesystem lock'
         throw 'timed out waiting for another session to start the local proxy.'
+    }
+    $startupLocksHandedOff = $true
+    } finally {
+        if (-not $startupLocksHandedOff) {
+            if ($lockNonce) { Release-OwnedLock $lockDir $lockNonce }
+            if ($useNamedMutex) { try { $startupMutex.ReleaseMutex() } catch { }; $startupMutex.Dispose() }
+        }
     }
     Write-ProxyWatcherTestTrace 'recovery: startup lock acquired'
     Write-ProxyRecoveryDiagnostic 'proxy startup lock acquired'
@@ -2644,6 +2765,8 @@ for ($scanIndex = 0; $scanIndex -lt $forwardArguments.Count; $scanIndex++) {
         $injectSkills = $false
     }
     if ($scanOption -in @('--agent', '--agents')) { $injectAgents = $false }
+    # A caller-selected main agent owns its own prompt, as on Unix.
+    if ($scanOption -eq '--agent') { $injectLeaderGuard = $false }
     if ($scanOption -eq '--tools') {
         $hasAgentTool = $scanOptionValue -match '(?i)(^|[\s,])Agent(?:\([^)]*\))?(?=$|[\s,])'
         $hasTaskListTool = $scanOptionValue -match '(?i)(^|[\s,])TaskList(?:\([^)]*\))?(?=$|[\s,])'
@@ -2700,6 +2823,9 @@ if ($maintenanceCommandDetected) {
         }
         if ($maintenanceBun) { $env:BUN_OPTIONS = $maintenanceBun }
     }
+    # Maintenance commands such as `mcp add` and `plugin install` manage the
+    # isolated Claudex profile, including from a shell inside a managed session.
+    $env:CLAUDE_CONFIG_DIR = $configDir
 }
 if ($forwardedModelSpecified -and [string]::IsNullOrWhiteSpace($forwardedModel)) {
     Fail '--model requires a model value.' 2

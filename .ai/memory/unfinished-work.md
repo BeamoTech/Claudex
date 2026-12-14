@@ -69,3 +69,54 @@ claim against current source before acting on it.
   - Release workflow approval gate.
 - A proxy started before an update keeps serving until it stops, because stopping it
   would break live sessions. Document this or add a restart command later.
+
+## UW-1: Windows forced publication failure contender timeout (resolved)
+
+- Date and author: 2026-12-14, Claude implementation agent.
+- Location: the launcher audit branch, worktree
+  `.t3/worktrees/Claudex/t3-ec83fa3f-1bf9c03891b6592b`, file `test.ps1`
+  (assertion "Windows forced publication failure contender exits").
+- State: fails locally under Windows PowerShell 5.1 on unmodified base
+  `1e235cc` too, so it predates the launcher audit fixes. All earlier
+  assertions, including the new audit regressions, pass.
+- Evidence: the contender child writes nothing to stdout or stderr, has only a
+  `conhost.exe` child, and leaves `.lock-generation.*.tmp` and
+  `.lock-owner.*.tmp` files in the run directory after 20 seconds.
+- Remaining acceptance criteria: root cause found, regression kept, and the
+  full `test.ps1` suite exits 0 on Windows.
+- Next action: trace the lock publication failure path in `claudex.ps1`
+  (`Acquire-OwnedLock` and generation publication) with the forced failure
+  hook and find where the contender waits.
+- Unknown: whether hosted Windows CI also fails there; not run (no push).
+
+## UW-2: launcher audit branch (merged locally into the audit branch)
+
+- Date and author: 2026-12-14, Claude implementation agent.
+- State: commits exist only locally on the launcher audit branch. No push
+  and no PR were requested.
+- Next action: the parent task owner reviews, merges with the parallel model
+  work, and decides on push and PR.
+
+## UW-3: audit follow ups outside the launcher fix scope (deferred)
+
+- Date and author: 2026-12-14, Claude implementation agent.
+- `self-update.ps1` builds `cmd.exe` arguments with `%` doubled, which cmd
+  does not collapse; the launcher now uses `%%cd:~,%`. Self update was out of
+  scope for the audit task.
+- Bash and PowerShell parity differences reported but not changed: case
+  insensitive flag matching in PowerShell, multi value option parsing, the
+  private env file readers, and leader guard prompt wording.
+- Next action: open a separate task per item with regression tests on both
+  platforms.
+
+### UW-1 resolution, 2026-12-14
+
+- Root cause: not a hang. With every publication forced to fail, the launcher
+  spends 100 attempts on each of two state locks, which measured 18.9 seconds
+  on this Windows 11 host against a 20 second wait. Commit `28ce008` raises
+  that wait to 60 seconds; the assertion still catches a real hang.
+- Also found: a stray `Microsoft/Windows/PowerShell/ModuleAnalysisCache` file
+  appears in the checkout root during `test.ps1`, which means some test child
+  starts PowerShell without `LOCALAPPDATA`. It is harmless test noise; the
+  spawning test is not yet identified. Next action: bisect `test.ps1` stages
+  for the file's creation time.

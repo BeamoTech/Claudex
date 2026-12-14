@@ -18,8 +18,8 @@ key.
 | `CLAUDEX_PERMISSION_MODE` | `auto` | `manual`, `auto`, `acceptEdits`, `dontAsk`, or `plan` |
 | `CLAUDEX_AUTO_MODE_MODEL` | `gpt-6.2-sol` | Auto mode classifier model; restricted to managed Codex GPT models |
 | `CLAUDEX_BACKGROUND_MODEL` | `gpt-6-luna` | Background classifier model |
-| `CLAUDEX_MAX_TOOL_USE_CONCURRENCY` | `3` | Positive integer |
-| `CLAUDEX_MAX_AGENT_CONCURRENCY` | `3` | Positive integer |
+| `CLAUDEX_MAX_TOOL_USE_CONCURRENCY` | `3` | Integer from 1 through 2147483647 |
+| `CLAUDEX_MAX_AGENT_CONCURRENCY` | `3` | Integer from 1 through 2147483647 |
 | `CLAUDEX_MAX_RETRIES` | `15` | Integer from 0 through 15; the default covers the local bridge recovery window |
 | `CLAUDEX_CONTEXT_WINDOW` | `272000` | Integer from 100000 through 1000000 |
 | `CLAUDEX_AUTO_COMPACT_WINDOW` | `200000` | Integer from 100000 through the context window |
@@ -34,6 +34,11 @@ key.
 | `CLAUDEX_SKILL_EXTRA_DIRS` | unset | OS path list of additional Agent Skills roots |
 | `CLAUDEX_CODEX_ADMIN_SKILLS_DIR` | platform admin root | Override Codex's admin skill directory |
 | `CLAUDEX_NODE_BIN` | managed automatically | Private verified Node.js runtime path on legacy Linux distributions |
+
+Numeric settings accept plain decimal digits only. Both launchers reject a
+sign, surrounding whitespace, or a leading zero (other than `0` itself), so a
+value such as `0400000` fails clearly instead of being read differently by
+Bash and PowerShell.
 
 The concurrency values are Claudex safeguards, not promises that an upstream
 account will always accept that many simultaneous requests. Lower them when an
@@ -127,7 +132,10 @@ they fit.
 | `CLAUDEX_CODEX_AUTH_FILE` | automatic | Explicit credential for advanced usage selection |
 | `CLAUDEX_DISABLE_INTERACTIVE_LOGIN` | `0` | Set to `1` to keep foreground startup browser free and require an explicit `claudex --login` |
 
-Claudex rejects non loopback proxy URLs before sending credentials. A reviewed
+Claudex rejects non loopback proxy URLs before sending credentials. Loopback
+means exactly `localhost`, `127.0.0.1`, or `[::1]` with an optional port and
+trailing slash; other `127.0.0.0/8` addresses and alternate address spellings
+are treated as remote endpoints on every platform. A reviewed
 remote deployment requires both an HTTPS URL and
 `CLAUDEX_ALLOW_REMOTE_PROXY=1`; automatic local process recovery is disabled
 for remote endpoints. Never share or commit `CLAUDEX_PROXY_TOKEN` or any Codex credential.
