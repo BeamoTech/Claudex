@@ -16,7 +16,7 @@ $displayName = ''
 $effort = ''
 $contextPercent = $null
 $sessionId = ''
-$totalInputTokens = 0
+$currentContextTokens = 0
 $contextWindowSize = 0
 $inputColumns = 0
 $sessionPersistenceEnabled = $env:CLAUDEX_NO_SESSION_PERSISTENCE -ne '1'
@@ -97,8 +97,16 @@ if ($data) {
     }
     if ($null -ne $data.PSObject.Properties['session_id']) { $sessionId = [string] $data.session_id }
     if ($null -ne $data.PSObject.Properties['context_window'] -and $data.context_window) {
-        if ($null -ne $data.context_window.PSObject.Properties['total_input_tokens'] -and $null -ne $data.context_window.total_input_tokens) {
-            $totalInputTokens = [long] $data.context_window.total_input_tokens
+        # The current request occupancy, matching how Claude Code computes
+        # used_percentage. total_input_tokens is a cumulative session total.
+        $currentUsage = if ($null -ne $data.context_window.PSObject.Properties['current_usage']) { $data.context_window.current_usage } else { $null }
+        if ($currentUsage -is [Management.Automation.PSCustomObject]) {
+            foreach ($name in @('input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens')) {
+                $property = $currentUsage.PSObject.Properties[$name]
+                if ($null -eq $property -or $null -eq $property.Value -or $property.Value -is [string] -or $property.Value -is [bool]) { continue }
+                try { $tokens = [double] $property.Value } catch { continue }
+                if ($tokens -ge 0) { $currentContextTokens += [long] [math]::Floor($tokens) }
+            }
         }
         if ($null -ne $data.context_window.PSObject.Properties['context_window_size'] -and $null -ne $data.context_window.context_window_size) {
             $contextWindowSize = [long] $data.context_window.context_window_size
@@ -108,8 +116,8 @@ if ($data) {
 }
 
 if (-not $contextPercent -or $contextPercent -eq '0') {
-    if ($totalInputTokens -gt 0 -and $contextWindowSize -gt 0) {
-        $computed = [math]::Floor(($totalInputTokens * 100.0) / $contextWindowSize)
+    if ($currentContextTokens -gt 0 -and $contextWindowSize -gt 0) {
+        $computed = [math]::Floor(($currentContextTokens * 100.0) / $contextWindowSize)
         $contextPercent = if ($computed -gt 0) { [string] $computed } else { '<1' }
     } else {
         $contextPercent = $null

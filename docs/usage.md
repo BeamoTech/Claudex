@@ -180,8 +180,10 @@ The status line refreshes a compact summary asynchronously. Selecting an
 account invalidates the prior quota cache so values from different accounts
 cannot be mixed. Changing the active login in Codex Desktop or the Codex CLI is
 detected while Claudex is running; the local bridge follows the new account and
-clears account scoped usage state automatically. Disabled and expired
-credentials are never selected.
+clears account scoped usage state automatically, including when another member
+of the same ChatGPT workspace signs in. Disabled and expired credentials are
+never selected. A limit window whose percentage OpenAI did not report is shown
+as unknown rather than as unused.
 
 ## Skills
 

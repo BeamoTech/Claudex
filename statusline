@@ -8,12 +8,19 @@ parsed=$(printf '%s' "$input" | jq -ejr '[
   (.effort.level // ""),
   (if .context_window.used_percentage == null then "" else (.context_window.used_percentage | floor | tostring) end),
   (.session_id // ""),
-  (.context_window.total_input_tokens // 0 | tostring),
+  # The current request occupancy, matching how Claude Code computes
+  # used_percentage. total_input_tokens is a cumulative session total.
+  (.context_window.current_usage
+    | if type == "object" then
+        [.input_tokens, .cache_creation_input_tokens, .cache_read_input_tokens]
+        | map(select(type == "number" and . >= 0)) | (add // 0) | floor
+      else 0 end
+    | tostring),
   (.context_window.context_window_size // 0 | tostring),
   (.columns // 0 | tostring)
 ] | join("\u001f")' 2>/dev/null) || parsed=$'\x1f\x1f\x1f\x1f\x1f\x1f\x1f'
 
-IFS=$'\x1f' read -r model_id display_name effort context_percent session_id total_input_tokens context_window_size input_columns <<< "$parsed"
+IFS=$'\x1f' read -r model_id display_name effort context_percent session_id current_context_tokens context_window_size input_columns <<< "$parsed"
 
 sanitize_terminal_text() {
   # Strip terminal protocols before ordinary controls so OSC/DCS payloads do
@@ -87,14 +94,14 @@ stabilize_context_percent() {
   local cache_dir cache_file cached tmp_file computed
 
   # A zero/null payload is transient before the first response and briefly
-  # after compaction. When token totals are usable, calculate the real value;
-  # otherwise retain only this session's last trustworthy percentage.
+  # after compaction. When the current request usage is known, calculate the
+  # real value; otherwise retain only this session's last trustworthy value.
   if [[ ! "$candidate" =~ ^[0-9]+$ || "$candidate" == 0 ]]; then
-    if [[ "$total_input_tokens" =~ ^[0-9]+$ \
+    if [[ "$current_context_tokens" =~ ^[0-9]+$ \
         && "$context_window_size" =~ ^[0-9]+$ \
-        && "$total_input_tokens" -gt 0 \
+        && "$current_context_tokens" -gt 0 \
         && "$context_window_size" -gt 0 ]]; then
-      computed=$(( total_input_tokens * 100 / context_window_size ))
+      computed=$(( current_context_tokens * 100 / context_window_size ))
       if (( computed > 0 )); then
         candidate="$computed"
       else

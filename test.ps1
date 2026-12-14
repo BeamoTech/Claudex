@@ -57,6 +57,9 @@ function Remove-TestPathWithRetry([string] $Path, [int] $TimeoutMilliseconds = 5
 try {
     & (Join-Path $root 'tests/bootstrap-windows.test.ps1')
     & (Join-Path $root 'tests/windows-private-acl.test.ps1')
+    & (Join-Path $root 'tests/helper-audit-regressions.ps1')
+    & node (Join-Path $root 'tests/powershell-encoding.test.cjs')
+    Assert-True ($LASTEXITCODE -eq 0) 'PowerShell scripts are ASCII only or carry a UTF-8 byte order mark'
     [IO.Directory]::CreateDirectory($testConfig) | Out-Null
     [IO.Directory]::CreateDirectory($fakeBin) | Out-Null
     if ($isWindowsPlatform -and $env:CI) {
@@ -3097,7 +3100,7 @@ $pendingLog = "$env:STATUS_REFRESH_PRIVATE_ENV_LOG.$PID.pending"
     $freshStatus = ($freshJson | & (Join-Path $root 'statusline.ps1') | Out-String)
     Assert-True (-not $freshStatus.Contains('% context')) 'fresh zero is omitted'
 
-    $smallJson = '{"session_id":"small-session","model":{"id":"gpt-6.3-astra"},"context_window":{"used_percentage":0,"total_input_tokens":100,"context_window_size":400000}}'
+    $smallJson = '{"session_id":"small-session","model":{"id":"gpt-6.3-astra"},"context_window":{"used_percentage":0,"total_input_tokens":250000,"context_window_size":400000,"current_usage":{"input_tokens":40,"cache_creation_input_tokens":30,"cache_read_input_tokens":30}}}'
     $smallStatus = ($smallJson | & (Join-Path $root 'statusline.ps1') | Out-String)
     Assert-True ($smallStatus.Contains('<1% context')) 'real sub-percent usage is labeled accurately'
 

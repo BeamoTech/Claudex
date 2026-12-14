@@ -3,6 +3,28 @@
 Canonical backlog for incomplete Claudex work. Newest items first. Verify each
 claim against current source before acting on it.
 
+## CLX-2026-12-14-02: helper script audit fixes (child branch)
+
+- Status: in progress (fixes committed locally; awaiting parent merge)
+- Date/author: 2026-12-14, Claude Code implementation subagent for the
+  repository owner
+- Repo/branch: BeamoTech/Claudex, `t3/fix-helper-script-bugs` from `c474897`
+  (local only, not pushed), worktree under `~/.t3/worktrees/Claudex`
+- Scope: the 12 verified audit findings in `codex-session*`, `usage-limit*`
+  and `statusline*`; launchers, installers, preload, skill bridge, model IDs
+  and the proxy pin are owned by another agent and were not changed.
+- Regressions: `tests/helper-audit-regressions.sh` (WSL),
+  `tests/helper-audit-regressions.ps1` (Windows PowerShell 5.1, also checks
+  pwsh 7) and `tests/powershell-encoding.test.cjs`; each case failed against
+  `c474897` before the fix.
+- Remaining acceptance criteria: full `./test.sh` (WSL) and `./test.ps1`
+  (Windows PowerShell 5.1) pass on the final commit; parent merges the branch.
+- Next action: parent reviews and merges `t3/fix-helper-script-bugs`.
+- Not fixed, reported to the parent: the usage refresh lock has the same
+  release restoration race on both platforms (bounded by the short lived
+  refresher); Unix drops an app server window without a duration while
+  Windows rejects the whole refresh.
+
 ## CLX-2026-12-14-01: production audit, GPT-6 model migration, bug sweep
 
 - Status: in progress

@@ -31,9 +31,34 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
 - Refreshed the managed compatibility service during archive self updates so a
   new pin is installed instead of leaving the previous binary in place, or on
   Windows, pointing the launcher at a missing versioned binary.
+- Stopped a credential synchronization waiting on another one from restoring
+  the other owner's released lock, which kept the lock held by the auth
+  watcher for the rest of the session and made later synchronizations time out.
+- Accepted current Codex `auth.json` files that omit `auth_mode` or
+  `tokens.account_id`; the account now comes from the ID token, while API key
+  and malformed files are still rejected.
+- Cleared cached usage and the usage account selection when a different member
+  of the same ChatGPT workspace signs in, not only when the workspace changes.
+- Retried an invalid `auth.json` with exponential backoff instead of
+  resynchronizing it on every watcher poll.
+- Kept `last_refresh` as its original text when PowerShell 7 synchronizes the
+  bridge credential.
+- Made `claudex --usage-limit --json`, `--cached`, and `--refresh` work on
+  Windows; the options were bound to the wrong parameter.
+- Computed the status line context fallback from the current request instead
+  of the cumulative session input total.
+- Showed a usage window without a reported percentage as unknown instead of
+  100% left, and accepted code review or additional limits that report no
+  windows on Windows.
+- Returned from the Unix app server usage fallback as soon as its response
+  arrives instead of after the full timeout.
+- Kept Windows PowerShell 5.1 from garbling the usage summary separator and
+  warning sign.
 
 ### Security
 
+- Removed the bearer token curl configuration even when a Unix usage refresh is
+  interrupted, and swept leftovers from a refresh that was killed outright.
 - Resolved releases, receipts, and project links through the canonical
   BeamoTech repository. The former BeamoINT owner name is no longer
   controlled by the project; legacy receipts remain trusted but never select

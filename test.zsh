@@ -1865,7 +1865,7 @@ fresh_status=$(printf '%s\n' '{"session_id":"fresh-session","model":{"id":"gpt-6
   CLAUDE_CONFIG_DIR="$tmp/home/.config/claudex" "$root/statusline")
 [[ "$fresh_status" != *'% context'* ]]
 
-small_status=$(printf '%s\n' '{"session_id":"small-session","model":{"id":"gpt-6.3-astra"},"context_window":{"used_percentage":0,"total_input_tokens":100,"context_window_size":400000}}' | \
+small_status=$(printf '%s\n' '{"session_id":"small-session","model":{"id":"gpt-6.3-astra"},"context_window":{"used_percentage":0,"total_input_tokens":250000,"context_window_size":400000,"current_usage":{"input_tokens":40,"cache_creation_input_tokens":30,"cache_read_input_tokens":30}}}' | \
   CLAUDE_CONFIG_DIR="$tmp/home/.config/claudex" "$root/statusline")
 [[ "$small_status" == *'<1% context'* ]]
 
