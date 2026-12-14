@@ -109,17 +109,22 @@ read_state_text() {
 
 # appliedVersion and failedVersion carry over unless a caller names them, so
 # the launcher can still announce an applied or failed release after a later
-# routine check.
+# routine check. failedError keeps the reason the failed release could not be
+# applied; lastError may later describe an unrelated check failure.
 write_state() {
   local checked="$1" available="$2" error="$3" failures="$4" next="$5"
-  local applied failed temporary="$update_dir/.state.$$.tmp"
+  local applied failed failed_error temporary="$update_dir/.state.$$.tmp"
   if (( $# >= 6 )); then applied="$6"; else applied=$(read_state_text appliedVersion); fi
   if (( $# >= 7 )); then failed="$7"; else failed=$(read_state_text failedVersion); fi
+  if (( $# >= 8 )); then failed_error="$8"
+  elif [[ -n "$failed" ]]; then failed_error=$(read_state_text failedError)
+  else failed_error=""; fi
   jq -n --arg current "$current" --arg available "$available" --arg error "$error" \
-    --arg applied "$applied" --arg failed "$failed" --arg method "$method" --argjson checked "$checked" \
-    --argjson failures "$failures" --argjson next "$next" \
+    --arg applied "$applied" --arg failed "$failed" --arg failed_error "$failed_error" --arg method "$method" \
+    --argjson checked "$checked" --argjson failures "$failures" --argjson next "$next" \
     '{schema:1,currentVersion:$current,availableVersion:$available,appliedVersion:$applied,failedVersion:$failed,
-      installMethod:$method,lastCheckedAt:$checked,failureCount:$failures,nextAttemptAt:$next,lastError:$error}' \
+      failedError:$failed_error,installMethod:$method,lastCheckedAt:$checked,failureCount:$failures,
+      nextAttemptAt:$next,lastError:$error}' \
     > "$temporary"
   chmod 600 "$temporary"
   mv -f "$temporary" "$state_file"
@@ -453,7 +458,7 @@ record_failure() {
   available=""
   [[ -r "$state_file" ]] && available=$(jq -r '.availableVersion // ""' "$state_file" 2>/dev/null || true)
   if [[ -n "$failed_version" ]]; then
-    write_state "$now" "$available" "$message" "$failures" "$next" "$(read_state_text appliedVersion)" "$failed_version"
+    write_state "$now" "$available" "$message" "$failures" "$next" "$(read_state_text appliedVersion)" "$failed_version" "$message"
   else
     write_state "$now" "$available" "$message" "$failures" "$next"
   fi
@@ -697,6 +702,7 @@ case "$action" in
   status)
     available=$(read_state_text availableVersion); error=$(read_state_text lastError)
     applied=$(read_state_text appliedVersion); failed=$(read_state_text failedVersion)
+    failed_error=$(read_state_text failedError)
     checked=$(read_state_number lastCheckedAt); next=$(read_state_number nextAttemptAt)
     printf 'Claudex: %s\nInstall method: %s\n' "$current" "$method"
     [[ -z "$available" ]] || printf 'Available: %s\n' "$available"
@@ -704,8 +710,11 @@ case "$action" in
     if (( checked > 0 )); then printf 'Last checked: %s\n' "$(format_time "$checked" || printf '%s' "$checked")"
     else printf '%s\n' 'Last checked: never'; fi
     (( next == 0 )) || printf 'Next check: %s\n' "$(format_time "$next" || printf '%s' "$next")"
-    if [[ -n "$error" && -n "$failed" ]]; then printf 'Last update error (%s): %s\n' "$failed" "$error"
-    elif [[ -n "$error" ]]; then printf 'Last update error: %s\n' "$error"; fi
+    if [[ -n "$failed" && -n "$failed_error" ]]; then printf 'Last update error (%s): %s\n' "$failed" "$failed_error"
+    elif [[ -n "$error" && -n "$failed" ]]; then printf 'Last update error (%s): %s\n' "$failed" "$error"; fi
+    if [[ -n "$error" && ( -z "$failed" || ( -n "$failed_error" && "$error" != "$failed_error" ) ) ]]; then
+      printf 'Last update error: %s\n' "$error"
+    fi
     ;;
   check)
     check_result=0

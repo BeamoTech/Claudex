@@ -21,6 +21,25 @@ claim against current source before acting on it.
   `same-workspace-member-switch`. Diagnostics showed the test helper's JWT
   claims were brace expanded under the macOS `/bin/bash` 3.2; the helper now
   builds the claims with jq. Production code was not affected.
+  Later CI fixes, all test only: `698128b` canonicalizes the release upgrade
+  temp directory (macOS TMPDIR trailing slash plus BSD mktemp kept `//`;
+  reproduced in WSL with a BSD style mktemp wrapper) and reads detached worker
+  attempt files on Windows through a shared handle; `cbaab6b` makes the install
+  lock race case exec the background installers so `$!` is the installer PID
+  (Ubuntu 24.04 bash named a wrapper subshell). Full Unix suite passed in WSL
+  with BSD style mktemp and `TMPDIR=/tmp/slashtmp/`.
+  Greptile did not review PR #39 or website PR #2 (org installation active,
+  not suspended; every org app installation shows an update on 2026-12-12;
+  cause unknown). One `@greptileai review` request on #39 got no response in
+  25 minutes. Fallback: an independent code review (Claude Code `/code-review`
+  at high effort) of `main...cbaab6b` found 7 issues. Fixed with regressions:
+  unknown identity keys never cleared account state (both helpers); a failed
+  lock release turned a completed Unix sync into exit 1; install.ps1 ignored
+  `export` managed lines; update notices reused unrelated check errors
+  and announced older failed releases (both platforms); Fableplan repeated
+  retired model notices (both platforms); Windows kept an unquoted inline
+  `# comment` in env values (a parity gap that predates this branch). Disputed: the preload
+  continuation check stays conservative (never rewrites possible prompt text).
   The optional labeler workflow has a startup failure on this PR (unchanged
   file that succeeded in October); cause unknown so far.
 - WinGet: declined by policy for scripted apps (`microsoft/winget-pkgs` PR 403006); docs

@@ -174,6 +174,7 @@ try {
     $managerFailure = Invoke-Helper '-Apply'
     Assert-True ($managerFailure.ExitCode -eq 1) "failed Scoop update exited $($managerFailure.ExitCode)"
     Assert-True ((Get-StateValue 'lastFailedVersion') -eq '1.3.2') 'Scoop failure records the failed version'
+    Assert-True (-not [string]::IsNullOrEmpty((Get-StateValue 'lastFailedError'))) 'Scoop failure records why the release failed'
     Assert-True ((Get-StateValue 'consecutiveFailures') -eq '1') 'first Scoop failure is counted'
     [void] (Invoke-Helper '-Apply')
     Assert-True ((Get-StateValue 'consecutiveFailures') -eq '2') 'a repeated apply failure grows the failure count'
@@ -287,6 +288,17 @@ Remove-Item Env:CLAUDEX_CONFIG_DIR -ErrorAction SilentlyContinue
     $notice = Invoke-Launcher 'on'
     Assert-True ($notice.Contains('Automatic update to Claudex 1.3.2 failed: checksum mismatch') -and $notice.Contains('claudex self-update --status')) "failed apply notice: $notice"
     Assert-True (-not (Invoke-Launcher 'on').Contains('failed')) 'failed apply notice repeats'
+    # A later check failure must not replace the reason a release failed, and a
+    # failed release that is not newer than the installed one is never announced.
+    Write-Json $launcherStatePath ([ordered]@{ schemaVersion = 1; currentVersion = '1.3.1'; latestVersion = '1.3.3'; lastCheckAt = 1767229800; nextCheckAt = 1767312000
+        consecutiveFailures = 2; lastError = 'could not reach GitHub to check for a stable release'; lastFailedVersion = '1.3.3'
+        lastFailedError = 'checksum mismatch for claudex-1.3.3-windows.zip' })
+    $notice = Invoke-Launcher 'on'
+    Assert-True ($notice.Contains('Automatic update to Claudex 1.3.3 failed: checksum mismatch for claudex-1.3.3-windows.zip') -and
+        -not $notice.Contains('could not reach GitHub')) "failed apply notice used an unrelated error: $notice"
+    Write-Json $launcherStatePath ([ordered]@{ schemaVersion = 1; currentVersion = '1.3.1'; latestVersion = '1.3.1'; lastCheckAt = 1767230400; nextCheckAt = 1767312000
+        consecutiveFailures = 1; lastFailedVersion = '1.3.0'; lastFailedError = 'an older release failed' })
+    Assert-True (-not (Invoke-Launcher 'on').Contains('failed')) 'a failed release older than the installed one was announced'
     Write-Json (Join-Path $launcherConfig 'install.json') ([ordered]@{ schema = 1; version = '1.3.2'; method = 'archive'; binDir = $launcherBin; repository = 'BeamoTech/Claudex' })
     Write-Json $launcherStatePath ([ordered]@{ schemaVersion = 1; currentVersion = '1.3.2'; latestVersion = '1.3.2'; lastCheckAt = 1767232800; nextCheckAt = 1767312000
         consecutiveFailures = 0; lastAppliedVersion = '1.3.2'; lastAppliedAt = 1767232800 })

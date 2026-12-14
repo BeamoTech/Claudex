@@ -146,6 +146,7 @@ grep -F 'Homebrew upgrade failed' "$temporary/brew.err" >/dev/null || fail_test 
 [[ "$(state_field lastError)" == *'Homebrew upgrade failed'* ]] || fail_test 'brew failure was not recorded'
 [[ "$(state_field failedVersion)" == 1.3.2 && "$(state_field failureCount)" == 1 ]] ||
   fail_test 'brew failure did not record the failed version'
+[[ "$(state_field failedError)" == *'Homebrew upgrade failed'* ]] || fail_test 'brew failure did not record why the release failed'
 FAKE_BREW_FAIL=1 "$root/self-update" --apply >/dev/null 2>&1 || true
 [[ "$(state_field failureCount)" == 2 ]] || fail_test 'a repeated apply failure reset the backoff counter'
 first_delay=$(( $(state_field nextAttemptAt) - $(state_field lastCheckedAt) ))
@@ -287,6 +288,17 @@ notice=$(run_launcher on)
 [[ "$notice" == *'Automatic update to Claudex 1.3.2 failed: release archive checksum mismatch'* &&
    "$notice" == *'claudex self-update --status'* ]] || fail_test "failed apply was not announced: $notice"
 [[ -z "$(run_launcher on)" ]] || fail_test 'failed apply notice repeated'
+# A later check failure must not replace the reason a release failed, and a
+# failed release that is not newer than the installed one is never announced.
+jq '.failedVersion = "1.3.3" | .failedError = "release archive checksum mismatch for 1.3.3"
+  | .lastError = "could not reach GitHub to check for a stable release"' \
+  "$launcher_update/state.json" > "$launcher_update/state.next" && mv "$launcher_update/state.next" "$launcher_update/state.json"
+notice=$(run_launcher on)
+[[ "$notice" == *'Automatic update to Claudex 1.3.3 failed: release archive checksum mismatch for 1.3.3'* &&
+   "$notice" != *'could not reach GitHub'* ]] || fail_test "failed apply notice used an unrelated error: $notice"
+jq '.failedVersion = "1.3.0" | .failedError = "an older release failed"' \
+  "$launcher_update/state.json" > "$launcher_update/state.next" && mv "$launcher_update/state.next" "$launcher_update/state.json"
+[[ -z "$(run_launcher on)" ]] || fail_test 'a failed release older than the installed one was announced'
 jq '.version = "1.3.2"' "$launcher_config/install.json" > "$launcher_config/install.next" &&
   mv "$launcher_config/install.next" "$launcher_config/install.json"
 jq '.currentVersion = "1.3.2" | .availableVersion = "" | .failedVersion = "" | .failureCount = 0 | .lastError = "" | .appliedVersion = "1.3.2"' \

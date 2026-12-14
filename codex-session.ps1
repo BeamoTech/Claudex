@@ -772,6 +772,9 @@ function Get-ManagedIdentityKey([string] $AccountId, [string] $IdToken, [string]
     if ($null -eq $user) { $user = Get-JsonProperty $auth 'user_id' $null }
     if ($null -eq $user) { $user = Get-JsonProperty (Get-IdTokenClaims $IdToken) 'sub' $null }
     if ($null -eq $user) { $user = $Email }
+    # A credential missing either part has no known identity, so every change
+    # to it is treated as an account change.
+    if ([string]::IsNullOrEmpty($AccountId) -or [string]::IsNullOrEmpty([string] $user)) { return '' }
     return "$AccountId|$user"
 }
 

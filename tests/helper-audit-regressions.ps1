@@ -209,6 +209,25 @@ function Test-SameWorkspaceMemberSwitch {
     Write-Pass $name
 }
 
+# 10b. Credentials without an account or member identity cannot be told apart,
+# so switching between two of them must still clear account scoped state.
+function Test-UnknownIdentitySwitch {
+    $name = 'unknown-identity-switch'
+    [void] (Use-TestHome $name)
+    $usageCache = Join-Path $env:CLAUDEX_CONFIG_DIR 'usage-cache'
+    $summary = Join-Path $usageCache 'summary'
+    $selection = Join-Path $env:CLAUDEX_CONFIG_DIR 'codex-usage-account'
+    Write-SourceAuth '{"auth_mode":"chatgpt","tokens":{"access_token":"access-a","refresh_token":"refresh-a"}}'
+    if ((Invoke-Helper $sessionHelper @('sync')).ExitCode -ne 0) { Write-Fail $name 'initial sync failed'; return }
+    [IO.Directory]::CreateDirectory($usageCache) | Out-Null
+    [IO.File]::WriteAllText($summary, "Codex 5h 10% left`n", $utf8)
+    [IO.File]::WriteAllText($selection, "codex-claudex-managed.json`n", $utf8)
+    Write-SourceAuth '{"auth_mode":"chatgpt","tokens":{"access_token":"access-b","refresh_token":"refresh-b"}}'
+    if ((Invoke-Helper $sessionHelper @('sync')).ExitCode -ne 0) { Write-Fail $name 'second sync failed'; return }
+    if ((Test-Path -LiteralPath $summary) -or (Test-Path -LiteralPath $selection)) { Write-Fail $name 'cached usage or account selection survived a switch between unidentified credentials'; return }
+    Write-Pass $name
+}
+
 # 5. An invalid auth.json must not be resynchronized on every poll.
 function Test-WatcherInvalidBackoff {
     $name = 'watcher-invalid-backoff'
@@ -400,7 +419,7 @@ function Test-StatuslineCurrentUsage {
 }
 
 $cases = @(
-    'Test-LockReleaseRace', 'Test-UsageRefreshLockReleaseRace', 'Test-RelaxedAuthValidation', 'Test-SameWorkspaceMemberSwitch', 'Test-WatcherInvalidBackoff',
+    'Test-LockReleaseRace', 'Test-UsageRefreshLockReleaseRace', 'Test-RelaxedAuthValidation', 'Test-SameWorkspaceMemberSwitch', 'Test-UnknownIdentitySwitch', 'Test-WatcherInvalidBackoff',
     'Test-LastRefreshPreserved', 'Test-UsageLimitArgumentBinding', 'Test-NullWindowsAccepted', 'Test-AppServerWindowWithoutDuration', 'Test-MissingUsedPercentUnknown',
     'Test-StatuslineCurrentUsage'
 )

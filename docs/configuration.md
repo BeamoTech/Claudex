@@ -17,12 +17,13 @@ launcher reads the same format without running it:
 - Blank lines and lines that start with `#` are ignored.
 - A value in single or double quotes is taken literally and may be followed by
   a `# comment`.
+- An unquoted value ends before a space followed by `#`, so a trailing
+  `# comment` works the same way on every platform.
 - An unquoted value that starts with `~/` names the home directory, and `\ `
   stands for a space.
 
-Put a comment on its own line or after a quoted value. On Windows an unquoted
-value runs to the end of the line so that Windows paths keep their
-backslashes, and a broken quote stops the launch with the line number. Shell
+On Windows an unquoted value keeps its backslashes so that Windows paths work
+unquoted, and a broken quote stops the launch with the line number. Shell
 expansion such as `$HOME` works only on macOS and Linux. Values are case
 sensitive on every platform, so `CLAUDEX_USAGE_DISPLAY=ON` is rejected.
 

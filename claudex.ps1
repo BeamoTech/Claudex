@@ -175,6 +175,11 @@ foreach ($environmentName in $sessionEnvironmentNames) {
     $previousSessionEnvironment[$environmentName] = [Environment]::GetEnvironmentVariable($environmentName, 'Process')
 }
 $previousConfigEnvironment = @{}
+# The Fableplan parent already reported retired model settings before starting
+# its Sol implementer, which reads the same file. The marker is consumed at once
+# so it never reaches Claude Code or a nested launch.
+$retiredModelNoticesShown = [Environment]::GetEnvironmentVariable('CLAUDEX_INTERNAL_RETIRED_NOTICES_SHOWN', 'Process') -ceq '1'
+Remove-Item -LiteralPath 'Env:CLAUDEX_INTERNAL_RETIRED_NOTICES_SHOWN' -ErrorAction SilentlyContinue
 
 function Restore-ClaudexSessionEnvironment {
     foreach ($environmentName in $previousConfigEnvironment.Keys) {
@@ -1210,9 +1215,9 @@ function Assert-SkillBridgeNode {
 # Unix sources the private env file. Windows reads the same NAME=value subset
 # without running code: blank and # comment lines are skipped, an `export `
 # prefix is accepted, a quoted value is taken literally and may be followed by
-# a # comment, and an unquoted value is read to the end of the line (so
-# Windows paths keep their backslashes) apart from `\ ` for a space and a
-# leading `~` for the home directory.
+# a # comment, and an unquoted value ends before a whitespace # comment as on
+# Unix. Unquoted values keep their backslashes (Windows paths) apart from `\ `
+# for a space and a leading `~` for the home directory.
 function ConvertFrom-ClaudexEnvAssignment([string] $Value, [string] $Location) {
     $trimmed = $Value.Trim()
     if ($trimmed.StartsWith("'") -or $trimmed.StartsWith('"')) {
@@ -1221,7 +1226,7 @@ function ConvertFrom-ClaudexEnvAssignment([string] $Value, [string] $Location) {
         }
         return $Matches[2]
     }
-    $unquoted = $trimmed -replace '\\ ', ' '
+    $unquoted = ($trimmed -replace '\s+#.*$', '') -replace '\\ ', ' '
     if ($unquoted -ceq '~' -or $unquoted.StartsWith('~/') -or $unquoted.StartsWith('~\')) {
         $unquoted = $env:USERPROFILE + $unquoted.Substring(1)
     }
@@ -1334,7 +1339,7 @@ function Get-RetiredManagedModelSuccessor([string] $Value) {
 function Get-MigratedManagedModel([string] $Name, [string] $Value) {
     $successor = Get-RetiredManagedModelSuccessor $Value
     if (-not $successor) { return $Value }
-    [Console]::Error.WriteLine("claudex: $Name=$Value is retired; using $successor. Update $(Join-Path $configDir 'env') to keep this choice.")
+    if (-not $retiredModelNoticesShown) { [Console]::Error.WriteLine("claudex: $Name=$Value is retired; using $successor. Update $(Join-Path $configDir 'env') to keep this choice.") }
     return $successor
 }
 function Get-ProxyEndpointPolicy {
@@ -1562,9 +1567,12 @@ function Start-FableplanChildProcess {
                 }
             }
         } else {
-            Invoke-WithoutPrivateManagedEnvironment -PreserveNames @('CLAUDEX_CONFIG_DIR') -Action {
-                if (-not $process.Start()) { throw 'could not start the Sol implementer process.' }
-            }
+            $env:CLAUDEX_INTERNAL_RETIRED_NOTICES_SHOWN = '1'
+            try {
+                Invoke-WithoutPrivateManagedEnvironment -PreserveNames @('CLAUDEX_CONFIG_DIR') -Action {
+                    if (-not $process.Start()) { throw 'could not start the Sol implementer process.' }
+                }
+            } finally { Remove-Item -LiteralPath 'Env:CLAUDEX_INTERNAL_RETIRED_NOTICES_SHOWN' -ErrorAction SilentlyContinue }
         }
         return $process
     } catch {
@@ -2660,13 +2668,19 @@ function Show-ClaudexUpdateNotice([string] $UpdateDirectory) {
     $failed = & $text $state 'lastFailedVersion'
     $applied = & $text $state 'lastAppliedVersion'
     $latest = & $text $state 'latestVersion'
-    $lastError = & $text $state 'lastError'
+    # The reason recorded with the failed release; lastError may later describe
+    # an unrelated check failure. States written before that field fall back.
+    $failedError = if ($null -ne $state.PSObject.Properties['lastFailedError']) { & $text $state 'lastFailedError' } else { & $text $state 'lastError' }
     if (-not $installed) { return }
+    $failedVersion = $null
+    $installedVersion = $null
+    $failedIsNewer = $failed -and [version]::TryParse($failed, [ref] $failedVersion) -and
+        [version]::TryParse($installed, [ref] $installedVersion) -and $failedVersion -gt $installedVersion
     $key = ''
     $message = ''
-    if ($failed -and $failed -ne $installed -and $lastError) {
+    if ($failedIsNewer -and $failedError) {
         $key = "failed:$failed"
-        $message = "Automatic update to Claudex $failed failed: $lastError. Claudex $installed is still installed; see claudex self-update --status"
+        $message = "Automatic update to Claudex $failed failed: $failedError. Claudex $installed is still installed; see claudex self-update --status"
     } elseif ($applied -and $applied -eq $installed) {
         $key = "applied:$applied"
         $message = "Claudex was updated to $applied."

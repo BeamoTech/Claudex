@@ -811,12 +811,14 @@ function Record-CheckSuccess($State, $CurrentVersion, $Release) {
         consecutiveFailures = 0
         lastError = $null
         lastFailedVersion = $null
+        lastFailedError = $null
     })
 }
 
-# A failure while applying a known release also records that version, so the
-# launcher can tell the user which update failed. Check failures keep any
-# earlier failed version.
+# A failure while applying a known release also records that version and its
+# reason, so the launcher can tell the user which update failed and why. Check
+# failures keep any earlier failed version and reason; lastError may then
+# describe an unrelated check failure.
 function Record-CheckFailure($State, [string] $Message, [string] $FailedVersion = '') {
     $now = Get-UnixTime
     $failures = 1
@@ -834,7 +836,10 @@ function Record-CheckFailure($State, [string] $Message, [string] $FailedVersion 
         consecutiveFailures = $failures
         lastError = $Message
     }
-    if ($FailedVersion) { $changes.lastFailedVersion = $FailedVersion }
+    if ($FailedVersion) {
+        $changes.lastFailedVersion = $FailedVersion
+        $changes.lastFailedError = $Message
+    }
     Write-JsonAtomic $script:StatePath (New-State $State $changes)
 }
 
@@ -1261,14 +1266,18 @@ function Show-Status {
     $lastCheck = Get-PropertyValue $state @('lastCheckAt')
     $nextCheck = Get-PropertyValue $state @('nextCheckAt')
     $lastError = Get-PropertyValue $state @('lastError')
+    $failedError = Get-PropertyValue $state @('lastFailedError')
     [Console]::WriteLine("Installed version: $(if ($installed) { $installed } else { 'unknown' })")
     [Console]::WriteLine("Install method: $manager")
     [Console]::WriteLine("Latest known version: $(if ($latest) { $latest } else { 'unknown' })")
     if ($applied) { [Console]::WriteLine("Last applied: $applied") }
     [Console]::WriteLine("Last checked: $(if ($lastCheck) { Format-UnixTime $lastCheck } else { 'never' })")
     [Console]::WriteLine("Next check: $(if ($nextCheck) { Format-UnixTime $nextCheck } else { 'now' })")
-    if ($lastError -and $failed) { [Console]::WriteLine("Last update error ($failed): $lastError") }
-    elseif ($lastError) { [Console]::WriteLine("Last update error: $lastError") }
+    if ($failed -and $failedError) { [Console]::WriteLine("Last update error ($failed): $failedError") }
+    elseif ($lastError -and $failed) { [Console]::WriteLine("Last update error ($failed): $lastError") }
+    if ($lastError -and (-not $failed -or ($failedError -and $lastError -ne $failedError))) {
+        [Console]::WriteLine("Last update error: $lastError")
+    }
 }
 
 function Format-UnixTime($Seconds) {

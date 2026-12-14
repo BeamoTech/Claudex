@@ -306,11 +306,13 @@ function Write-TextAtomic([string] $Path, [string] $Value) {
     }
 }
 
+# Read a value the way the launcher does: a quoted value is literal and may be
+# followed by a # comment; an unquoted value ends before a whitespace # comment,
+# as when Unix sources the file.
 function ConvertFrom-ClaudexEnvValue([string] $Value) {
     $parsed = $Value.Trim()
-    if ($parsed.Length -ge 2 -and (($parsed.StartsWith("'") -and $parsed.EndsWith("'")) -or ($parsed.StartsWith('"') -and $parsed.EndsWith('"')))) {
-        $parsed = $parsed.Substring(1, $parsed.Length - 2)
-    }
+    if ($parsed -match '^(["''])(.*?)\1(?:\s+#.*)?$') { return $Matches[2] }
+    $parsed = $parsed -replace '\s+#.*$', ''
     return ($parsed -replace '\\ ', ' ')
 }
 
@@ -953,12 +955,14 @@ $existingVariables = [ordered]@{}
 $existingLines = @()
 if (Test-Path -LiteralPath $envFile -PathType Leaf) {
     foreach ($line in [IO.File]::ReadAllLines($envFile)) {
-        if ($line -match '^([A-Za-z_][A-Za-z0-9_]*)=(.*)$') {
+        if ($line -match '^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$') {
             $name = $Matches[1]
             $value = ConvertFrom-ClaudexEnvValue $Matches[2]
             $existingVariables[$name] = $value
         }
-        if ($line -notmatch '^(CLAUDEX_PROXY_TOKEN|CLAUDEX_PROXY_URL|CLAUDEX_PROXY_CONFIG|CLAUDEX_PROXY_BIN|CLAUDEX_CODEX_AUTH_DIR)=') { $existingLines += $line }
+        # Managed lines are rewritten below, whether or not they carried an
+        # export prefix, so a stale copy can never override the new value.
+        if ($line -notmatch '^\s*(?:export\s+)?(CLAUDEX_PROXY_TOKEN|CLAUDEX_PROXY_URL|CLAUDEX_PROXY_CONFIG|CLAUDEX_PROXY_BIN|CLAUDEX_CODEX_AUTH_DIR)\s*=') { $existingLines += $line }
     }
 }
 $proxyToken = if ($env:CLAUDEX_PROXY_TOKEN) { $env:CLAUDEX_PROXY_TOKEN } elseif ($existingVariables['CLAUDEX_PROXY_TOKEN']) { $existingVariables['CLAUDEX_PROXY_TOKEN'] } else { '' }

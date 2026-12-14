@@ -1500,13 +1500,14 @@ process.stdout.write(JSON.stringify({ addDirs: [], pluginDirs: [], instructions:
     finally { Remove-Item Env:CLAUDEX_USAGE_DISPLAY -ErrorAction SilentlyContinue }
     Assert-True ($casedConfigExit -eq 2 -and $casedConfigOutput.Contains('CLAUDEX_USAGE_DISPLAY must be on or off.')) "uppercase config values are rejected, as on Unix; output=$casedConfigOutput"
     # The private env file accepts an export prefix, a comment after a quoted
-    # value and a leading ~, and reports broken quoting clearly.
+    # or unquoted value (as Unix sourcing does) and a leading ~, and reports
+    # broken quoting clearly.
     $envSyntaxFile = Join-Path $testConfig 'env'
     $envSyntaxBackup = [IO.File]::ReadAllText($envSyntaxFile)
     try {
-        [IO.File]::WriteAllText($envSyntaxFile, $envSyntaxBackup + "export CLAUDEX_MODEL=gpt-6.2-sol`r`nCLAUDEX_PLAN_MODE_POLICY=`"normal`" # a comment after a quoted value`r`nCLAUDEX_PROXY_CONFIG=~\tilde-proxy.yaml`r`n", $utf8)
+        [IO.File]::WriteAllText($envSyntaxFile, $envSyntaxBackup + "export CLAUDEX_MODEL=gpt-6.2-sol # daily driver`r`nCLAUDEX_PLAN_MODE_POLICY=`"normal`" # a comment after a quoted value`r`nCLAUDEX_PROXY_CONFIG=~\tilde-proxy.yaml`r`n", $utf8)
         $envSyntaxOutput = (& (Join-Path $root 'claudex.ps1') env-syntax-test | Out-String)
-        Assert-True ($envSyntaxOutput.Contains('--model gpt-6.2-sol')) "an export prefixed env line is applied; output=$envSyntaxOutput"
+        Assert-True ($envSyntaxOutput.Contains('--model gpt-6.2-sol')) "an export prefixed env line with an unquoted value and a trailing comment is applied; output=$envSyntaxOutput"
         Assert-True ($envSyntaxOutput.Contains('Claudex capacity rule') -and -not $envSyntaxOutput.Contains('Claudex plan mode rule')) 'a quoted env value may be followed by a comment'
         Assert-True ($envSyntaxOutput.Contains("PROXY_CONFIG=$testHome\tilde-proxy.yaml")) "a leading ~ in an unquoted env value names the home directory; output=$envSyntaxOutput"
         [IO.File]::WriteAllText($envSyntaxFile, $envSyntaxBackup + "CLAUDEX_MODEL=`"`n", $utf8)
@@ -1695,6 +1696,20 @@ process.stdout.write(JSON.stringify({
     Assert-True ($retiredLaunch.Contains('BG=gpt-6-luna')) 'retired background model moves to its successor'
     Assert-True ($retiredLaunchError.Contains('CLAUDEX_MODEL=gpt-5.6-sol is retired; using gpt-6.3-astra.')) 'retired configured model migration is reported'
     Assert-True ($retiredForwardedExit -eq 2 -and $retiredForwardedError.Contains('--model gpt-5.6-terra is retired; use --model gpt-6.2-sol.')) 'retired explicit model is rejected with its successor'
+    # The Fableplan parent reports retired settings before it starts the Sol
+    # implementer, which reads the same file; the implementer gets a marker
+    # that silences the repeat and is consumed before anything else runs.
+    $env:CLAUDEX_MODEL = 'gpt-5.6-sol'
+    $env:CLAUDEX_INTERNAL_RETIRED_NOTICES_SHOWN = '1'
+    try { $quietMigration = Invoke-LauncherCapturingError @('quiet-migration-test') }
+    finally {
+        $retiredMarkerAfterLaunch = $env:CLAUDEX_INTERNAL_RETIRED_NOTICES_SHOWN
+        Remove-Item Env:CLAUDEX_MODEL, Env:CLAUDEX_INTERNAL_RETIRED_NOTICES_SHOWN -ErrorAction SilentlyContinue
+    }
+    Assert-True ($quietMigration.Output.Contains('--model gpt-6.3-astra') -and -not $quietMigration.Output.Contains('is retired')) "the Fableplan implementer does not repeat retired model notices; output=$($quietMigration.Output)"
+    Assert-True ($null -eq $retiredMarkerAfterLaunch) 'the retired notice marker is consumed by the launcher'
+    $fableplanChildSource = [IO.File]::ReadAllText((Join-Path $root 'claudex.ps1'))
+    Assert-True ($fableplanChildSource.Contains("`$env:CLAUDEX_INTERNAL_RETIRED_NOTICES_SHOWN = '1'")) 'the Fableplan parent marks its Sol implementer'
     $env:CLAUDEX_MODEL = 'gpt-6-luna'
     try {
         $configuredModel = (& (Join-Path $root 'claudex.ps1') test-prompt | Out-String)
@@ -3558,6 +3573,17 @@ exit `$LASTEXITCODE
     & (Join-Path $root 'install.ps1') | Out-Null
     $tokenLine = [IO.File]::ReadAllLines((Join-Path $env:CLAUDEX_CONFIG_DIR 'env')) | Where-Object { $_.StartsWith('CLAUDEX_PROXY_TOKEN=') } | Select-Object -First 1
     Assert-True ($tokenLine.Substring('CLAUDEX_PROXY_TOKEN='.Length) -ceq $specialInstallerToken) 'Windows installer token round-trips exactly through env serialization'
+
+    # A managed line written with an export prefix is read and replaced, never
+    # kept below the new value where the launcher would apply it last.
+    $exportEnvFile = Join-Path $env:CLAUDEX_CONFIG_DIR 'env'
+    $exportEnvLines = @([IO.File]::ReadAllLines($exportEnvFile) | ForEach-Object { if ($_.StartsWith('CLAUDEX_PROXY_TOKEN=')) { 'export ' + $_ } else { $_ } })
+    [IO.File]::WriteAllText($exportEnvFile, (($exportEnvLines -join "`n") + "`n"), $utf8)
+    Remove-Item Env:CLAUDEX_PROXY_TOKEN
+    try { & (Join-Path $root 'install.ps1') | Out-Null }
+    finally { $env:CLAUDEX_PROXY_TOKEN = $specialInstallerToken }
+    $exportTokenLines = @([IO.File]::ReadAllLines($exportEnvFile) | Where-Object { $_ -match '^\s*(?:export\s+)?CLAUDEX_PROXY_TOKEN\s*=' })
+    Assert-True ($exportTokenLines.Count -eq 1 -and $exportTokenLines[0] -ceq $tokenLine) "Windows reinstall keeps an export prefixed token and leaves one managed token line; lines=$($exportTokenLines -join ' | ')"
 
     $explicitLoginLog = Join-Path $temporary 'explicit-installer-login.log'
     $env:FAKE_CODEX_LOGIN_LOG = $explicitLoginLog

@@ -1434,6 +1434,19 @@ grep -Fx 'OAUTH=' "$fableplan_dir/terra-env" >/dev/null
 grep -Fx 'PROXY=http://127.0.0.1:8318' "$fableplan_dir/terra-env" >/dev/null
 [[ ! -e "$fableplan_private_directory" ]]
 
+# A retired model in the env file is reported once: the preflight validates
+# the same file the Sol implementer reads next.
+retired_fableplan_env="$tmp/home/.config/claudex/env"
+cp "$retired_fableplan_env" "$fableplan_dir/env.backup"
+printf '%s\n' 'CLAUDEX_MODEL=gpt-5.6-terra' >> "$retired_fableplan_env"
+retired_fableplan_output=$(TMPDIR="$fableplan_tmp" run_wrapper --fableplan 'retired model task' 2>&1 >/dev/null)
+cp "$fableplan_dir/env.backup" "$retired_fableplan_env"
+retired_fableplan_notices=$(printf '%s\n' "$retired_fableplan_output" | grep -c 'CLAUDEX_MODEL=gpt-5.6-terra is retired' || true)
+if [[ "$retired_fableplan_notices" != 1 ]]; then
+  printf 'Fableplan reported the retired model %s times: %s\n' "$retired_fableplan_notices" "$retired_fableplan_output" >&2
+  exit 1
+fi
+
 rm -f "$fableplan_dir/terra-prompt"
 if fableplan_failure=$(FAKE_FABLEPLAN_PLANNER_TASK_FILE="$fableplan_dir/failure-task" \
     FAKE_FABLEPLAN_PLANNER_ARGS_FILE="$fableplan_dir/failure-args" \

@@ -422,7 +422,11 @@ release_owned_lock() {
 
 release_session_sync_lock() {
   (( session_sync_owned )) || return 0
-  release_owned_lock "$session_sync_lock" "$session_sync_token"
+  # The credential is already published or cleared at this point. A lock that
+  # cannot be released is recovered as stale by the next synchronization, so a
+  # release failure is reported but never turns a completed sync into an error.
+  release_owned_lock "$session_sync_lock" "$session_sync_token" ||
+    printf '%s\n' 'codex-session: could not release the credential synchronization lock; it will be recovered as stale.' >&2
   session_sync_owned=0
   session_sync_token=""
 }
@@ -538,14 +542,17 @@ source_session_is_valid() {
 
 # The account and member a managed credential belongs to. Members of one
 # ChatGPT workspace share account_id, so the ID token user claim (or the
-# email when no claim exists) distinguishes them.
+# email when no claim exists) distinguishes them. A credential missing either
+# part has no known identity and prints nothing, so the caller treats every
+# change to it as an account change.
 managed_identity_key() {
   jq -r "$jwt_claims_jq"'
     ((.id_token | auth_claims) as $auth
      | ((.id_token | jwt_claims) // {}) as $claims
      | [(.account_id // ""),
         ($auth.chatgpt_user_id // $auth.user_id // $claims.sub // .email // "")]
-     | map(tostring) | join("|"))
+     | map(tostring)
+     | if any(.[]; length == 0) then "" else join("|") end)
   ' "$1" 2>/dev/null
 }
 

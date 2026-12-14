@@ -548,8 +548,11 @@ if (( ! early_runtime_bypass )); then for codex_model_setting in CLAUDEX_MODEL C
   codex_model_value="${!codex_model_setting}"
   migrated_model_value=$(migrate_retired_managed_model "$codex_model_value")
   if [[ "$migrated_model_value" != "$codex_model_value" ]]; then
-    printf 'claudex: %s=%s is retired; using %s. Update %s to keep this choice.\n' \
-      "$codex_model_setting" "$codex_model_value" "$migrated_model_value" "$claudex_config_dir/env" >&2
+    # The Fableplan preflight validates the same file the Sol implementer
+    # reads next, so only the implementer reports the migration.
+    [[ "${CLAUDEX_INTERNAL_VALIDATE_ONLY:-0}" == 1 ]] ||
+      printf 'claudex: %s=%s is retired; using %s. Update %s to keep this choice.\n' \
+        "$codex_model_setting" "$codex_model_value" "$migrated_model_value" "$claudex_config_dir/env" >&2
     printf -v "$codex_model_setting" '%s' "$migrated_model_value"
     codex_model_value="$migrated_model_value"
   fi
@@ -1921,13 +1924,15 @@ show_self_update_notice() {
   [[ -r "$state" && -r "$receipt" ]] && command -v jq >/dev/null 2>&1 || return 0
   notice=$(jq -r --slurpfile receipt "$receipt" --arg mode "$CLAUDEX_AUTO_UPDATE" '
     def text: if type == "string" then gsub("[[:cntrl:]]"; " ") else "" end;
+    def version: split(".") | map(try tonumber catch -1);
     ($receipt[0].version | text) as $installed
     | (.failedVersion | text) as $failed
+    | (if has("failedError") then .failedError else .lastError end | text) as $failed_error
     | (.appliedVersion | text) as $applied
     | (.availableVersion | text) as $available
     | if $installed == "" then empty
-      elif $failed != "" and $failed != $installed and (.lastError | text) != "" then
-        "failed:\($failed)\tAutomatic update to Claudex \($failed) failed: \(.lastError | text). Claudex \($installed) is still installed; see claudex self-update --status"
+      elif $failed != "" and $failed_error != "" and ($failed | version) > ($installed | version) then
+        "failed:\($failed)\tAutomatic update to Claudex \($failed) failed: \($failed_error). Claudex \($installed) is still installed; see claudex self-update --status"
       elif $applied != "" and $applied == $installed then
         "applied:\($applied)\tClaudex was updated to \($applied)."
       elif $mode == "notify" and $available != "" and $available != $installed and (.currentVersion | text) == $installed then

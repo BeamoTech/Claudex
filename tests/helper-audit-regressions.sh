@@ -190,6 +190,50 @@ case_same_workspace_member_switch() {
   pass "$name"
 }
 
+# 10b. Credentials without an account or member identity cannot be told apart,
+# so switching between two of them must still clear account scoped state.
+case_unknown_identity_switch() {
+  local name=unknown-identity-switch
+  new_home "$name"
+  write_auth '{"auth_mode":"chatgpt","tokens":{"access_token":"access-a","refresh_token":"refresh-a"}}'
+  "$root/codex-session" sync >/dev/null 2>&1 || { failed "$name" 'initial sync failed'; return; }
+  mkdir -p "$CLAUDEX_CONFIG_DIR/usage-cache"
+  printf '%s\n' 'Codex 5h 10% left' > "$CLAUDEX_CONFIG_DIR/usage-cache/summary"
+  printf '%s\n' codex-claudex-managed.json > "$CLAUDEX_CONFIG_DIR/codex-usage-account"
+  write_auth '{"auth_mode":"chatgpt","tokens":{"access_token":"access-b","refresh_token":"refresh-b"}}'
+  "$root/codex-session" sync >/dev/null 2>&1 || { failed "$name" 'second sync failed'; return; }
+  if [[ -e "$CLAUDEX_CONFIG_DIR/usage-cache/summary" || -e "$CLAUDEX_CONFIG_DIR/codex-usage-account" ]]; then
+    failed "$name" 'cached usage or account selection survived a switch between unidentified credentials'
+    return
+  fi
+  pass "$name"
+}
+
+# 1b. A sync that published the credential must not fail because its lock
+# could not be released; the next synchronization recovers that lock as stale.
+case_release_failure_keeps_sync_status() {
+  local name=release-failure-keeps-sync-status sync status=0
+  if [[ "$(id -u)" == 0 ]]; then pass "$name (skipped as root: permissions cannot block the rename)"; return; fi
+  new_home "$name"
+  write_auth '{"auth_mode":"chatgpt","tokens":{"access_token":"access","refresh_token":"refresh","account_id":"account"}}'
+  CLAUDEX_TEST_MODE=1 CLAUDEX_TEST_LOCK_MATCH=.codex-session-sync.lock \
+    CLAUDEX_TEST_LOCK_BEFORE_RENAME_READY="$tmp/$name/releasing" \
+    CLAUDEX_TEST_LOCK_BEFORE_RENAME_CONTINUE="$tmp/$name/continue" \
+    "$root/codex-session" sync >/dev/null 2>"$tmp/$name/err" &
+  sync=$!
+  wait_file "$tmp/$name/releasing" || { failed "$name" 'sync never reached its lock release'; kill "$sync"; return; }
+  chmod 500 "$CLAUDEX_CODEX_AUTH_DIR"
+  : > "$tmp/$name/continue"
+  wait "$sync" || status=$?
+  chmod 700 "$CLAUDEX_CODEX_AUTH_DIR"
+  if (( status != 0 )); then failed "$name" "sync exited $status after publishing: $(<"$tmp/$name/err")"
+  elif ! jq -e '.access_token == "access"' "$CLAUDEX_CODEX_AUTH_DIR/codex-claudex-managed.json" >/dev/null 2>&1; then
+    failed "$name" 'credential was not published'
+  elif ! grep -F 'could not release the credential synchronization lock' "$tmp/$name/err" >/dev/null; then
+    failed "$name" "release failure was not reported: $(<"$tmp/$name/err")"
+  else pass "$name"; fi
+}
+
 # 5. An invalid auth.json must not be resynchronized on every poll.
 case_watcher_invalid_backoff() {
   local name=watcher-invalid-backoff watcher count
@@ -378,9 +422,11 @@ case_statusline_current_usage_fallback() {
 
 for case_name in \
   case_lock_release_race \
+  case_release_failure_keeps_sync_status \
   case_usage_refresh_lock_release_race \
   case_relaxed_auth_validation \
   case_same_workspace_member_switch \
+  case_unknown_identity_switch \
   case_watcher_invalid_backoff \
   case_appserver_returns_promptly \
   case_appserver_window_without_duration \
