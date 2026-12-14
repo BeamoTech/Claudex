@@ -54,8 +54,51 @@ $codexInstalledBinDir = ''
 $claudeInstalledBinDir = ''
 $packageManagedInstall = $env:CLAUDEX_PACKAGE_ROOT -or $env:CLAUDEX_INSTALL_METHOD -in @('homebrew', 'scoop', 'winget')
 $installTransaction = $null
-$userPathBeforeInstall = [Environment]::GetEnvironmentVariable('Path', 'User')
 $isWindowsPlatform = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
+# The user PATH lives in HKCU\Environment, usually as REG_EXPAND_SZ with
+# %VARIABLE% references. Environment.GetEnvironmentVariable expands those
+# references and SetEnvironmentVariable writes REG_SZ, which would freeze every
+# entry into a literal path. Read and write the raw value and kind instead.
+# Tests point CLAUDEX_TEST_USER_ENVIRONMENT_KEY at a scratch subkey below
+# HKCU\Software\ClaudexTest so the real user PATH is never modified.
+$userEnvironmentKeyPath = if ($env:CLAUDEX_TEST_USER_ENVIRONMENT_KEY -like 'Software\ClaudexTest\*') { $env:CLAUDEX_TEST_USER_ENVIRONMENT_KEY } else { 'Environment' }
+$userPathChanged = $false
+function Get-UserPathValue {
+    $state = [pscustomobject]@{ Exists = $false; Value = ''; Kind = [Microsoft.Win32.RegistryValueKind]::ExpandString }
+    if (-not $isWindowsPlatform) {
+        $value = [Environment]::GetEnvironmentVariable('Path', 'User')
+        if ($null -ne $value) { $state.Exists = $true; $state.Value = $value }
+        return $state
+    }
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($userEnvironmentKeyPath, $false)
+    if ($null -eq $key) { return $state }
+    try {
+        $name = @($key.GetValueNames() | Where-Object { $_ -ieq 'Path' }) | Select-Object -First 1
+        if ($name) {
+            $state.Exists = $true
+            $state.Value = [string] $key.GetValue($name, '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            $state.Kind = $key.GetValueKind($name)
+        }
+    } finally { $key.Dispose() }
+    return $state
+}
+function Set-UserPathValue($State) {
+    if (-not $isWindowsPlatform) {
+        [Environment]::SetEnvironmentVariable('Path', $(if ($State.Exists) { $State.Value } else { $null }), 'User')
+        return
+    }
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($userEnvironmentKeyPath)
+    try {
+        if ($State.Exists) { $key.SetValue('Path', [string] $State.Value, $State.Kind) }
+        else { $key.DeleteValue('Path', $false) }
+    } finally { $key.Dispose() }
+    if ($userEnvironmentKeyPath -eq 'Environment') {
+        # Clearing an unset variable makes .NET broadcast WM_SETTINGCHANGE, so
+        # new shells see the PATH update exactly as before.
+        [Environment]::SetEnvironmentVariable('CLAUDEX_PATH_REFRESH', $null, 'User')
+    }
+}
+$userPathBeforeInstall = Get-UserPathValue
 
 function Fail([string] $Message) {
     [Console]::Error.WriteLine("install.ps1: $Message")
@@ -861,8 +904,15 @@ if ($installMethod -notin @('homebrew', 'scoop', 'winget', 'archive', 'git')) { 
 $receipt = [ordered]@{ schema = 1; version = $installVersion; method = $installMethod; binDir = $binDir; repository = 'BeamoTech/Claudex' }
 Write-TextAtomic $installReceiptTarget (($receipt | ConvertTo-Json -Compress) + "`n")
 
-$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-$userEntries = if ($userPath) { @($userPath -split [regex]::Escape([string] $separator)) } else { @() }
+$userPathState = Get-UserPathValue
+$userPath = $userPathState.Value
+$userEntries = @()
+if ($userPath) {
+    foreach ($userEntry in @($userPath -split [regex]::Escape([string] $separator))) {
+        $userEntries += $userEntry
+        $userEntries += [Environment]::ExpandEnvironmentVariables($userEntry)
+    }
+}
 foreach ($pathToAdd in @(
     $codexInstalledBinDir,
     $claudeInstalledBinDir,
@@ -872,10 +922,13 @@ foreach ($pathToAdd in @(
     if ($pathToAdd -notin $userEntries) {
         $userPath = if ($userPath) { "$pathToAdd$separator$userPath" } else { $pathToAdd }
         $userEntries += $pathToAdd
+        $userPathChanged = $true
         [Console]::WriteLine("Added to your user PATH: $pathToAdd")
     }
 }
-[Environment]::SetEnvironmentVariable('Path', $userPath, 'User')
+if ($userPathChanged) {
+    Set-UserPathValue ([pscustomobject]@{ Exists = $true; Value = $userPath; Kind = $userPathState.Kind })
+}
 
 [Console]::WriteLine("Installed Claudex launcher: $cmdTarget")
 [Console]::WriteLine("Installed isolated config: $configDir")
@@ -904,7 +957,7 @@ Complete-InstallTransaction
 } finally {
     if ($null -ne $script:installTransaction) {
         Restore-InstallTransaction $installManagedPaths
-        [Environment]::SetEnvironmentVariable('Path', $userPathBeforeInstall, 'User')
+        if ($userPathChanged) { Set-UserPathValue $userPathBeforeInstall }
     }
     Release-InstallLock
 }

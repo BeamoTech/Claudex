@@ -54,6 +54,15 @@ function Remove-TestPathWithRetry([string] $Path, [int] $TimeoutMilliseconds = 5
     return -not (Test-Path -LiteralPath $Path)
 }
 
+# Installer runs must never modify the real user PATH. Redirect them to a
+# scratch HKCU key seeded with an expandable PATH entry.
+$testUserEnvironmentKey = "Software\ClaudexTest\Environment-$([guid]::NewGuid().ToString('N'))"
+$env:CLAUDEX_TEST_USER_ENVIRONMENT_KEY = $testUserEnvironmentKey
+if ($isWindowsPlatform) {
+    $seededEnvironmentKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($testUserEnvironmentKey)
+    try { $seededEnvironmentKey.SetValue('Path', '%USERPROFILE%\claudex-existing-tool', [Microsoft.Win32.RegistryValueKind]::ExpandString) }
+    finally { $seededEnvironmentKey.Dispose() }
+}
 try {
     & (Join-Path $root 'tests/bootstrap-windows.test.ps1')
     & (Join-Path $root 'tests/windows-private-acl.test.ps1')
@@ -3173,6 +3182,22 @@ $pendingLog = "$env:STATUS_REFRESH_PRIVATE_ENV_LOG.$PID.pending"
     Assert-True ($installedProxyConfig.Contains('request-retry: 3')) 'proxy retries transient upstream failures before surfacing an API error'
     Assert-True ($installedProxyConfig.Contains('transient-error-cooldown-seconds: 1')) 'proxy transient cooldown stays bounded'
     Assert-True ($installedProxyConfig.Contains('bootstrap-retries: 2')) 'proxy retries pre-stream failures'
+    if ($isWindowsPlatform) {
+        $installedEnvironmentKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($testUserEnvironmentKey)
+        try {
+            $installedPathKind = $installedEnvironmentKey.GetValueKind('Path')
+            $installedPathRaw = [string] $installedEnvironmentKey.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        } finally { $installedEnvironmentKey.Dispose() }
+        $installedPathEntries = @($installedPathRaw -split ';')
+        Assert-True ($installedPathKind -eq [Microsoft.Win32.RegistryValueKind]::ExpandString) 'Windows installer keeps the user PATH expandable'
+        Assert-True ($installedPathEntries -ccontains '%USERPROFILE%\claudex-existing-tool') 'Windows installer preserves unexpanded user PATH references'
+        Assert-True ($installedPathEntries -contains $env:CLAUDEX_BIN_DIR) 'Windows installer adds its launcher directory to the user PATH'
+        & (Join-Path $root 'install.ps1') | Out-Null
+        $reinstalledEnvironmentKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($testUserEnvironmentKey)
+        try { $reinstalledPathRaw = [string] $reinstalledEnvironmentKey.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) }
+        finally { $reinstalledEnvironmentKey.Dispose() }
+        Assert-True ($reinstalledPathRaw -ceq $installedPathRaw) 'Windows reinstall leaves an already complete user PATH untouched'
+    }
 
     # Archive self updates skip third party dependency installs, but a release
     # can pin a newer managed compatibility service at a new versioned path. An
@@ -3488,5 +3513,9 @@ exit /b %ERRORLEVEL%
     }
     Remove-Item Function:\global:claude -ErrorAction SilentlyContinue
     Remove-Item Env:CLAUDEX_TEST_FAKE_CLAUDE_PATH -ErrorAction SilentlyContinue
+    if ($isWindowsPlatform) {
+        try { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($testUserEnvironmentKey, $false) } catch { }
+    }
+    Remove-Item Env:CLAUDEX_TEST_USER_ENVIRONMENT_KEY -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $temporary) { [void] (Remove-TestPathWithRetry $temporary) }
 }
