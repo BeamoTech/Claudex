@@ -57,7 +57,11 @@ if [[ "${1:-}" == app-server ]]; then
   printf '%s\n' '{"id":1,"result":{"ready":true}}'
   IFS= read -r _
   IFS= read -r _
-  printf '%s\n' '{"id":2,"result":{"rateLimits":{"planType":"plus","primary":{"usedPercent":25,"windowDurationMins":300}},"rateLimitsByLimitId":{}}}'
+  if [[ -n "${FAKE_APPSERVER_RESPONSE:-}" ]]; then
+    printf '{"id":2,"result":%s}\n' "$(<"$FAKE_APPSERVER_RESPONSE")"
+  else
+    printf '%s\n' '{"id":2,"result":{"rateLimits":{"planType":"plus","primary":{"usedPercent":25,"windowDurationMins":300}},"rateLimitsByLimitId":{}}}'
+  fi
   # Stay alive like the real server until stdin closes.
   while IFS= read -r _; do :; done
   exit 0
@@ -207,6 +211,25 @@ case_appserver_returns_promptly() {
   fi
 }
 
+# An app-server window without a positive duration cannot be labeled. It is
+# dropped while the rest of the snapshot is kept, matching Windows.
+case_appserver_window_without_duration() {
+  local name=appserver-window-without-duration output
+  new_home "$name"
+  mkdir -p "$tmp/$name"
+  printf '%s' '{"rateLimits":{"limitId":"codex","planType":"plus","primary":{"usedPercent":25,"windowDurationMins":300,"resetsAt":0},"secondary":{"usedPercent":40,"windowDurationMins":null,"resetsAt":0}},"rateLimitsByLimitId":{"spark":{"limitId":"spark","limitName":"Spark","primary":{"usedPercent":5}}}}' \
+    > "$tmp/$name/appserver.json"
+  output=$(FAKE_APPSERVER_RESPONSE="$tmp/$name/appserver.json" CLAUDEX_USAGE_SOURCE=app-server \
+    "$root/usage-limit" 2>"$tmp/$name/err") || { failed "$name" "refresh failed: $(<"$tmp/$name/err")"; return; }
+  if [[ "$output" != *'Codex 5-hour: 75% remaining (25% used)'* ]]; then
+    failed "$name" "labeled window missing: $output"
+  elif [[ "$output" == *'40% used'* ]]; then
+    failed "$name" "a window without a duration was displayed: $output"
+  else
+    pass "$name"
+  fi
+}
+
 write_proxy_credential() {
   printf '%s\n' '{"type":"codex","access_token":"secret-usage-token","refresh_token":"r","account_id":"workspace-1","email":"one@example.com"}' \
     > "$CLAUDEX_CODEX_AUTH_DIR/codex-one.json"
@@ -301,6 +324,7 @@ for case_name in \
   case_same_workspace_member_switch \
   case_watcher_invalid_backoff \
   case_appserver_returns_promptly \
+  case_appserver_window_without_duration \
   case_missing_used_percent_is_unknown \
   case_curl_config_removed_on_interrupt \
   case_statusline_current_usage_fallback; do

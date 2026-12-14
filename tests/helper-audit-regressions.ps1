@@ -26,7 +26,8 @@ $script:managedVariables = @(
     'CLAUDEX_TEST_MODE', 'CLAUDEX_TEST_LOCK_MATCH', 'CLAUDEX_TEST_LOCK_AFTER_RENAME_READY', 'CLAUDEX_TEST_LOCK_AFTER_RENAME_CONTINUE',
     'CLAUDEX_TEST_SESSION_SYNC_LOCK_WAIT_READY_FILE', 'CLAUDEX_AUTH_WATCH_SECONDS', 'CLAUDEX_AUTH_WATCH_READY_FILE',
     'FAKE_CODEX_STATUS_LOG', 'CLAUDEX_CURL_BIN', 'CLAUDEX_USAGE_SOURCE', 'CLAUDEX_INSECURE_TEST_ALLOW_USAGE_URL',
-    'CLAUDEX_USAGE_URL', 'FAKE_CURL_RESPONSE', 'CLAUDEX_USAGE_DISPLAY', 'CLAUDEX_STATUSLINE_COLUMNS', 'CLAUDEX_CODEX_AUTH_FILE'
+    'CLAUDEX_USAGE_URL', 'FAKE_CURL_RESPONSE', 'CLAUDEX_USAGE_DISPLAY', 'CLAUDEX_STATUSLINE_COLUMNS', 'CLAUDEX_CODEX_AUTH_FILE',
+    'FAKE_APPSERVER_RESPONSE'
 )
 $savedEnvironment = @{}
 foreach ($name in $script:managedVariables + @('PATH')) { $savedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
@@ -36,6 +37,11 @@ $env:PATH = $fakeBin + [IO.Path]::PathSeparator + $env:PATH
 $arguments = @($args)
 if ($arguments.Count -ge 4 -and $arguments[0] -eq '-c' -and $arguments[2] -eq 'login' -and $arguments[3] -eq 'status') {
     if ($env:FAKE_CODEX_STATUS_LOG) { [IO.File]::AppendAllText($env:FAKE_CODEX_STATUS_LOG, "status`n") }
+    exit 0
+}
+if ($arguments.Count -ge 1 -and $arguments[0] -eq 'app-server' -and $env:FAKE_APPSERVER_RESPONSE) {
+    Write-Output '{"id":1,"result":{}}'
+    Write-Output ('{"id":2,"result":' + [IO.File]::ReadAllText($env:FAKE_APPSERVER_RESPONSE) + '}')
     exit 0
 }
 exit 2
@@ -297,6 +303,23 @@ function Test-NullWindowsAccepted {
     Write-Pass $name
 }
 
+# An app-server window without a positive duration cannot be labeled. Unix
+# drops just that window; Windows must not reject the whole refresh.
+function Test-AppServerWindowWithoutDuration {
+    $name = 'app-server-window-without-duration'
+    $caseRoot = Use-TestHome $name
+    $responseFile = Join-Path $caseRoot 'appserver.json'
+    [IO.File]::WriteAllText($responseFile, '{"rateLimits":{"limitId":"codex","planType":"plus","primary":{"usedPercent":25,"windowDurationMins":300,"resetsAt":0},"secondary":{"usedPercent":40,"windowDurationMins":null,"resetsAt":0}},"rateLimitsByLimitId":{"spark":{"limitId":"spark","limitName":"Spark","primary":{"usedPercent":5}}}}', $utf8)
+    $env:FAKE_APPSERVER_RESPONSE = $responseFile
+    $env:CLAUDEX_USAGE_SOURCE = 'app-server'
+    $result = Invoke-Helper $usageHelper @()
+    if ($result.ExitCode -ne 0 -or -not $result.Output.Contains('Codex 5-hour: 75% remaining (25% used)')) {
+        Write-Fail $name "refresh rejected a window without a duration ($($result.ExitCode)): $($result.Output)"
+    } elseif ($result.Output.Contains('40% used')) {
+        Write-Fail $name "a window without a duration was displayed: $($result.Output)"
+    } else { Write-Pass $name }
+}
+
 # 8. A window without used_percent is unknown, never an invented 0% used,
 # and the summary keeps its separator under Windows PowerShell 5.1 (12).
 function Test-MissingUsedPercentUnknown {
@@ -332,7 +355,7 @@ function Test-StatuslineCurrentUsage {
 
 $cases = @(
     'Test-LockReleaseRace', 'Test-RelaxedAuthValidation', 'Test-SameWorkspaceMemberSwitch', 'Test-WatcherInvalidBackoff',
-    'Test-LastRefreshPreserved', 'Test-UsageLimitArgumentBinding', 'Test-NullWindowsAccepted', 'Test-MissingUsedPercentUnknown',
+    'Test-LastRefreshPreserved', 'Test-UsageLimitArgumentBinding', 'Test-NullWindowsAccepted', 'Test-AppServerWindowWithoutDuration', 'Test-MissingUsedPercentUnknown',
     'Test-StatuslineCurrentUsage'
 )
 try {

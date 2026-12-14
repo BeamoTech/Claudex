@@ -724,8 +724,15 @@ function ConvertTo-UsedPercent($Value) {
     return $null
 }
 
-function Convert-Window($Window) {
+function Convert-Window($Window, [switch] $AppServer) {
     if ($null -eq $Window) { return $null }
+    if ($AppServer) {
+        # Like Unix, drop an app-server window without a positive numeric
+        # duration instead of rejecting the whole snapshot: it cannot be labeled.
+        $durationValue = Get-Property $Window 'windowDurationMins' $null
+        if ($null -eq $durationValue -or $durationValue -is [string] -or $durationValue -is [bool] -or $durationValue -isnot [ValueType]) { return $null }
+        if ([double] $durationValue -le 0) { return $null }
+    }
     $windowMinutes = [double] (Get-Property $Window 'windowDurationMins' 0)
     return [ordered]@{
         used_percent = ConvertTo-UsedPercent (Get-Property $Window 'used_percent' (Get-Property $Window 'usedPercent' $null))
@@ -735,13 +742,13 @@ function Convert-Window($Window) {
     }
 }
 
-function Convert-Limit($Limit) {
+function Convert-Limit($Limit, [switch] $AppServer) {
     if ($null -eq $Limit) { return $null }
     return [ordered]@{
         allowed = [bool] (Get-Property $Limit 'allowed' $true)
         limit_reached = [bool] (Get-Property $Limit 'limit_reached' $false)
-        primary_window = Convert-Window (Get-Property $Limit 'primary_window' (Get-Property $Limit 'primary' $null))
-        secondary_window = Convert-Window (Get-Property $Limit 'secondary_window' (Get-Property $Limit 'secondary' $null))
+        primary_window = Convert-Window (Get-Property $Limit 'primary_window' (Get-Property $Limit 'primary' $null)) -AppServer:$AppServer
+        secondary_window = Convert-Window (Get-Property $Limit 'secondary_window' (Get-Property $Limit 'secondary' $null)) -AppServer:$AppServer
     }
 }
 
@@ -1051,7 +1058,7 @@ function Refresh-UsageCache {
     $additional = @()
     if ($source -eq 'app-server') {
         $mainSource = Get-Property $response 'rateLimits' $null
-        $rateLimit = Convert-Limit $mainSource
+        $rateLimit = Convert-Limit $mainSource -AppServer
         $limitsById = Get-Property $response 'rateLimitsByLimitId' $null
         if ($limitsById) {
             foreach ($property in $limitsById.PSObject.Properties) {
@@ -1060,7 +1067,7 @@ function Refresh-UsageCache {
                 $additional += [ordered]@{
                     limit_name = [string] (Get-Property $entry 'limitName' $property.Name)
                     metered_feature = Get-Property $entry 'limitId' $property.Name
-                    rate_limit = Convert-Limit $entry
+                    rate_limit = Convert-Limit $entry -AppServer
                 }
             }
         }
