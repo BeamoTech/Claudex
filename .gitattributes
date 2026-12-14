@@ -10,3 +10,4 @@ claudex text eol=lf
 codex-session text eol=lf
 statusline text eol=lf
 usage-limit text eol=lf
+tests/fixtures/*.txt text eol=lf

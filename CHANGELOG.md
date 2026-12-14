@@ -96,6 +96,33 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
   arrives instead of after the full timeout.
 - Kept Windows PowerShell 5.1 from garbling the usage summary separator and
   warning sign.
+- Matched Claudex and Claude Code options case sensitively on Windows, as on
+  Unix, so `--SOL` and other unknown spellings pass through to Claude Code
+  unchanged, and uppercase model names and configuration values such as
+  `CLAUDEX_USAGE_DISPLAY=ON` are rejected on both platforms.
+- Classified Claude Code arguments with one shared grammar on Windows and Unix,
+  including variadic options such as `--tools`, `--allowedTools`, and
+  `--add-dir`, so values after them are no longer mistaken for maintenance
+  commands or prompts on Windows.
+- Read `export NAME=value`, quoted values followed by a comment, and a
+  leading `~` in the Windows private configuration file, and named the line
+  of an unterminated quote instead of reading the rest of the line as the
+  value.
+- Gave the leader on Windows the same capacity, task, Codex, and plan guidance
+  as on Unix, so Agent Teams and ordinary delegation behave alike on both
+  platforms.
+- Named the requested and fallback models when the signed in Codex account
+  advertises none of them, and suggested a model to start with and
+  `claudex --doctor`; missing compatibility service and `jq` errors now
+  point to the installer, and Windows reports a missing Codex or Claude Code
+  CLI with the same text as Unix.
+- Stopped a usage refresh or credential synchronization from restoring a lock
+  whose owner was still releasing it after a slow start, which left a stale
+  lock behind on slower hosts.
+- Found the resume summary for a Unix project whose path contains non ASCII
+  characters, matching the folder name Claude Code uses.
+- Kept Windows test runs from leaving a PowerShell module analysis cache in
+  the checkout.
 
 ### Security
 

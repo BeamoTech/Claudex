@@ -94,7 +94,7 @@ if (-not $claudexArgumentsRecovered) {
         if ($null -ne $invocationArguments) { $ClaudeArguments = $invocationArguments }
     } catch { }
 }
-if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -eq '-ClaudexInternalProxyWatchParentProcessId') {
+if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -ceq '-ClaudexInternalProxyWatchParentProcessId') {
     $parsedProxyWatchParent = 0
     if ($ClaudeArguments.Count -lt 2 -or -not [int]::TryParse($ClaudeArguments[1], [ref] $parsedProxyWatchParent)) {
         throw 'Claudex internal proxy watcher requires a numeric parent process ID.'
@@ -112,7 +112,7 @@ if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -eq '-ClaudexInternalP
     } elseif ($ClaudeArguments.Count -gt 2) { $ClaudeArguments = @($ClaudeArguments[2..($ClaudeArguments.Count - 1)]) }
     else { $ClaudeArguments = @() }
 }
-if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -eq '-ClaudexInternalClaudeUpdate') {
+if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -ceq '-ClaudexInternalClaudeUpdate') {
     $internalNonce = [Environment]::GetEnvironmentVariable('CLAUDEX_INTERNAL_UPDATE_NONCE', 'Process')
     $sentinelValid = $false
     if ($ClaudeArguments.Count -eq 5 -and -not [string]::IsNullOrWhiteSpace($internalNonce)) {
@@ -363,21 +363,172 @@ namespace Claudex
     [Claudex.PrivateAcl]::Apply($resolvedPath, $security.GetSecurityDescriptorSddlForm($sections))
 }
 
-# Options whose following token is data, even when that token resembles
-# another option. Keep every launcher rescan on the same arity-aware grammar.
+# Claude Code's documented global option grammar, kept in step with
+# classify_claude_argv in the Unix launcher. Claude Code matches option and
+# subcommand names case sensitively, so every comparison here is ordinal:
+# `--SOL` or `--Model` is an unknown argument that passes through unchanged.
+# Required option values are skipped even when they begin with "--", variadic
+# options consume every following token that does not begin with "-" (as
+# Claude Code does), and an unknown option stops inspection rather than risk
+# a false match.
+$claudexPrefixOptions = @(
+    '--astra', '--sol', '--terra', '--luna', '--astraplan', '--solplan', '--manual', '--auto',
+    '--accept-edits', '--ultracode', '--max-effort', '--claude-chrome'
+)
+$claudeMaintenanceCommands = @(
+    'agents', 'attach', 'auth', 'auto-mode', 'doctor', 'gateway', 'install', 'kill', 'logs', 'mcp',
+    'plugin', 'plugins', 'project', 'remote-control', 'respawn', 'rm', 'self-update', 'setup-token',
+    'skills', 'stop', 'ultrareview', 'update', 'upgrade'
+)
 $claudeRequiredValueOptions = @(
-    '--add-dir', '--agent', '--agents', '--allowedTools', '--allowed-tools',
-    '--append-system-prompt', '--append-system-prompt-file', '--betas', '--debug-file',
-    '--disallowedTools', '--disallowed-tools', '--effort', '--fallback-model', '--file',
-    '--input-format', '--json-schema', '--max-budget-usd', '--mcp-config', '--model',
-    '--name', '-n', '--output-format', '--permission-mode', '--plugin-dir', '--plugin-url',
+    '--agent', '--agents', '--append-system-prompt', '--append-system-prompt-file', '--debug-file',
+    '--effort', '--fallback-model', '--input-format', '--json-schema', '--max-budget-usd', '--model',
+    '-n', '--name', '--output-format', '--permission-mode', '--plugin-dir', '--plugin-url',
     '--remote-control-session-name-prefix', '--session-id', '--setting-sources', '--settings',
-    '--system-prompt', '--system-prompt-file', '--tools'
+    '--system-prompt', '--system-prompt-file'
+)
+$claudeVariadicValueOptions = @(
+    '--add-dir', '--allowedTools', '--allowed-tools', '--betas', '--disallowedTools',
+    '--disallowed-tools', '--file', '--mcp-config', '--tools'
 )
 $claudeOptionalValueOptions = @(
-    '--debug', '-d', '--from-pr', '--prompt-suggestions', '--remote-control', '--rc',
-    '--resume', '-r', '--worktree', '-w'
+    '--remote-control', '--rc', '-r', '--resume', '--from-pr', '--prompt-suggestions', '-w',
+    '--worktree', '--debug', '-d'
 )
+$claudeFlagOptions = @(
+    '--ax-screen-reader', '--background', '--bg', '--brief', '--chrome', '-c', '--continue',
+    '--disable-slash-commands', '--exclude-dynamic-system-prompt-sections', '--fork-session',
+    '--forward-subagent-text', '--ide', '--include-hook-events', '--include-partial-messages',
+    '--no-chrome', '-p', '--print', '--replay-user-messages', '--strict-mcp-config', '--tmux', '--verbose'
+)
+
+function Test-ToolValueMentionsLifecycle([string] $Value) {
+    $normalized = ' ' + $Value.Replace(',', ' ') + ' '
+    return $normalized.Contains(' Agent ') -or $normalized.Contains(' TaskList ')
+}
+
+function Test-ToolValueAllowsLifecycle([string] $Value) {
+    $normalized = ' ' + $Value.Replace(',', ' ') + ' '
+    if ($normalized.Contains(' default ')) { return $true }
+    return $normalized.Contains(' Agent ') -and $normalized.Contains(' TaskList ')
+}
+
+function Get-ClaudeArgvClassification([string[]] $Arguments) {
+    $result = @{
+        MaintenanceCommand = ''; FirstPartyRoute = $false; AgentOption = $false; AgentsOption = $false
+        LifecycleToolsRestricted = $false; PermissionOption = $false; EffortOption = $false
+        SettingsOption = $false; ModelOption = $false; ModelValue = ''; FallbackModelOption = $false
+        FallbackModelValue = ''; NoSessionPersistence = $false; SafeMode = $false; Background = $false
+        Worktree = $false; SessionId = ''; ResumeValue = ''
+    }
+    if ($null -eq $Arguments) { return $result }
+    $count = $Arguments.Count
+    $index = 0
+    $positionalSeen = $false
+    while ($index -lt $count) {
+        $token = [string] $Arguments[$index]
+        if ($token -ceq '--') { return $result }
+        $isOption = $token.StartsWith('-', [StringComparison]::Ordinal)
+        $equalsIndex = $token.IndexOf('=')
+        $inlineName = if ($isOption -and $equalsIndex -gt 0) { $token.Substring(0, $equalsIndex) } else { '' }
+        $inlineValue = if ($inlineName) { $token.Substring($equalsIndex + 1) } else { '' }
+        if ($token -cin $claudexPrefixOptions) { $index++; continue }
+        if ($token -cin @('--help', '-h', '--version', '-v')) {
+            $result.MaintenanceCommand = $token
+            return $result
+        }
+        if ($token -cin $claudeRequiredValueOptions -or
+            ($inlineName -and $inlineName -cne '-n' -and $inlineName -cin $claudeRequiredValueOptions)) {
+            $optionName = if ($token -cin $claudeRequiredValueOptions) { $token } else { $inlineName }
+            $hasValue = $optionName -cne $token
+            $optionValue = $inlineValue
+            $index++
+            if (-not $hasValue -and $index -lt $count) {
+                $hasValue = $true
+                $optionValue = [string] $Arguments[$index]
+                $index++
+            }
+            if ($optionName -ceq '--agent') { $result.AgentOption = $true }
+            elseif ($optionName -ceq '--agents') { $result.AgentsOption = $true }
+            elseif ($optionName -ceq '--effort') { $result.EffortOption = $true }
+            elseif ($optionName -ceq '--settings') { $result.SettingsOption = $true }
+            elseif ($optionName -ceq '--permission-mode') { $result.PermissionOption = $true }
+            elseif ($optionName -ceq '--model') {
+                $result.ModelOption = $true
+                if ($hasValue) { $result.ModelValue = $optionValue }
+            } elseif ($optionName -ceq '--fallback-model') {
+                $result.FallbackModelOption = $true
+                if ($hasValue) { $result.FallbackModelValue = $optionValue }
+            } elseif ($optionName -ceq '--session-id' -and $hasValue) { $result.SessionId = $optionValue }
+            continue
+        }
+        if ($token -cin $claudeVariadicValueOptions -or ($inlineName -and $inlineName -cin $claudeVariadicValueOptions)) {
+            $optionName = if ($token -cin $claudeVariadicValueOptions) { $token } else { $inlineName }
+            $index++
+            if ($optionName -cne $token) { $toolValues = $inlineValue }
+            else {
+                $collectedValues = New-Object 'System.Collections.Generic.List[string]'
+                while ($index -lt $count -and -not ([string] $Arguments[$index]).StartsWith('-', [StringComparison]::Ordinal)) {
+                    $collectedValues.Add([string] $Arguments[$index])
+                    $index++
+                }
+                $toolValues = $collectedValues -join ' '
+            }
+            if ($optionName -ceq '--tools') {
+                if (-not (Test-ToolValueAllowsLifecycle $toolValues)) { $result.LifecycleToolsRestricted = $true }
+            } elseif ($optionName -cin @('--disallowedTools', '--disallowed-tools')) {
+                if (Test-ToolValueMentionsLifecycle $toolValues) { $result.LifecycleToolsRestricted = $true }
+            }
+            continue
+        }
+        if ($token -cin $claudeOptionalValueOptions) {
+            if ($token -cin @('--remote-control', '--rc')) { $result.FirstPartyRoute = $true }
+            if ($token -cin @('-w', '--worktree')) { $result.Worktree = $true }
+            $index++
+            if ($index -lt $count -and -not ([string] $Arguments[$index]).StartsWith('-', [StringComparison]::Ordinal)) {
+                if ($token -cin @('-r', '--resume')) { $result.ResumeValue = [string] $Arguments[$index] }
+                $index++
+            }
+            continue
+        }
+        if ($inlineName -cin @('--remote-control', '--rc')) {
+            $result.FirstPartyRoute = $true
+            $index++
+            continue
+        }
+        $attachedShort = if ($token.Length -gt 2 -and -not $token.StartsWith('--', [StringComparison]::Ordinal)) { $token.Substring(0, 2) } else { '' }
+        if (($inlineName -and $inlineName -cin @('--debug', '-d', '--from-pr', '--prompt-suggestions', '--resume', '-r', '--worktree', '-w')) -or
+            ($attachedShort -and $attachedShort -cin @('-d', '-r', '-w'))) {
+            if ($inlineName -cin @('--worktree', '-w') -or $attachedShort -ceq '-w') { $result.Worktree = $true }
+            if ($inlineName -cin @('--resume', '-r')) { $result.ResumeValue = $inlineValue }
+            elseif ($attachedShort -ceq '-r') { $result.ResumeValue = $token.Substring(2) }
+            $index++
+            continue
+        }
+        if ($token -cin @('--safe-mode', '--bare')) { $result.SafeMode = $true; $index++; continue }
+        if ($token -ceq '--no-session-persistence') { $result.NoSessionPersistence = $true; $index++; continue }
+        if ($token -cin @('--allow-dangerously-skip-permissions', '--dangerously-skip-permissions')) {
+            $result.PermissionOption = $true
+            $index++
+            continue
+        }
+        if ($token -cin $claudeFlagOptions) {
+            if ($token -cin @('--bg', '--background')) { $result.Background = $true }
+            $index++
+            continue
+        }
+        if ($token.StartsWith('--tmux=', [StringComparison]::Ordinal)) { $index++; continue }
+        if ($isOption) { return $result }
+        if (-not $positionalSeen -and $token -cin $claudeMaintenanceCommands) {
+            $result.MaintenanceCommand = $token
+            if ($token -cin @('remote-control', 'ultrareview')) { $result.FirstPartyRoute = $true }
+            return $result
+        }
+        $positionalSeen = $true
+        $index++
+    }
+    return $result
+}
 
 function Remove-ProcessEnvironmentVariables([string[]] $Names) {
     foreach ($environmentName in @($Names | Select-Object -Unique)) {
@@ -952,74 +1103,41 @@ if ($claudexInternalClaudeUpdate) {
 $nativeHarness = ''
 $nativeArguments = @()
 $forceFirstPartyClaude = $false
-if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -in @('codex', 'claude')) {
+if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -cin @('codex', 'claude')) {
     $nativeHarness = [string] $ClaudeArguments[0]
     if ($ClaudeArguments.Count -gt 1) { $nativeArguments = @($ClaudeArguments[1..($ClaudeArguments.Count - 1)]) }
     else { $nativeArguments = @() }
-} elseif ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -in @('--fable', '--opus', '--sonnet', '--haiku')) {
+} elseif ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -cin @('--fable', '--opus', '--sonnet', '--haiku')) {
     $nativeHarness = 'claude'
     $nativeModel = ([string] $ClaudeArguments[0]).Substring(2)
     $nativeRemainder = if ($ClaudeArguments.Count -gt 1) { @($ClaudeArguments[1..($ClaudeArguments.Count - 1)]) } else { @() }
     $nativeArguments = [string[]] (@('--model', $nativeModel) + $nativeRemainder)
-} elseif ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -eq '--claude-model') {
+} elseif ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -ceq '--claude-model') {
     if ($ClaudeArguments.Count -lt 2 -or [string]::IsNullOrEmpty([string] $ClaudeArguments[1])) {
         Fail '--claude-model requires a nonempty Claude model ID.'
     }
     $nativeHarness = 'claude'
     $nativeRemainder = if ($ClaudeArguments.Count -gt 2) { @($ClaudeArguments[2..($ClaudeArguments.Count - 1)]) } else { @() }
     $nativeArguments = [string[]] (@('--model', [string] $ClaudeArguments[1]) + $nativeRemainder)
-} elseif ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -in @('remote-control', 'ultrareview')) {
+} elseif ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -cin @('remote-control', 'ultrareview')) {
     $nativeHarness = 'claude'
     $nativeArguments = [string[]] @($ClaudeArguments)
     $forceFirstPartyClaude = $true
 } else {
-    $nativeScanPositionalSeen = $false
-    for ($nativeScanIndex = 0; $nativeScanIndex -lt $ClaudeArguments.Count; $nativeScanIndex++) {
-        $nativeScanArgument = [string] $ClaudeArguments[$nativeScanIndex]
-        if ($nativeScanArgument -eq '--') { break }
-        # Like the Unix launcher, only the first positional can name a Claude
-        # subcommand, even after global options such as --verbose.
-        if (-not $nativeScanArgument.StartsWith('-')) {
-            if (-not $nativeScanPositionalSeen -and $nativeScanArgument -in @('remote-control', 'ultrareview')) {
-                $nativeHarness = 'claude'
-                $nativeArguments = [string[]] @($ClaudeArguments)
-                $forceFirstPartyClaude = $true
-                break
-            }
-            if (-not $nativeScanPositionalSeen -and $nativeScanArgument -in @(
-                'agents', 'attach', 'auth', 'auto-mode', 'doctor', 'gateway', 'install', 'kill', 'logs', 'mcp',
-                'plugin', 'plugins', 'project', 'respawn', 'rm', 'self-update', 'setup-token', 'skills', 'stop',
-                'update', 'upgrade')) { break }
-            $nativeScanPositionalSeen = $true
-            continue
-        }
-        $nativeScanOption = $nativeScanArgument
-        $nativeScanHasInlineValue = $false
-        if ($nativeScanArgument -match '^(--[^=]+)=(.*)$') {
-            $nativeScanOption = $Matches[1]
-            $nativeScanHasInlineValue = $true
-        } elseif ($nativeScanArgument -match '^(-[drw])=?.+$') {
-            $nativeScanOption = $Matches[1]
-            $nativeScanHasInlineValue = $true
-        }
-        if ($nativeScanOption -in @('--remote-control', '--rc')) {
-            $nativeHarness = 'claude'
-            $nativeArguments = [string[]] @($ClaudeArguments)
-            $forceFirstPartyClaude = $true
-            break
-        }
-        if (-not $nativeScanHasInlineValue -and $nativeScanOption -in $claudeRequiredValueOptions) { $nativeScanIndex++ }
-        elseif (-not $nativeScanHasInlineValue -and $nativeScanOption -in $claudeOptionalValueOptions -and
-            $nativeScanIndex + 1 -lt $ClaudeArguments.Count -and -not ([string] $ClaudeArguments[$nativeScanIndex + 1]).StartsWith('-')) {
-            $nativeScanIndex++
-        }
+    # Like the Unix launcher, only the first positional can name a Claude
+    # subcommand, even after global options such as --verbose.
+    $nativeClassification = Get-ClaudeArgvClassification ([string[]] @($ClaudeArguments))
+    if ($nativeClassification.FirstPartyRoute) {
+        $nativeHarness = 'claude'
+        $nativeArguments = [string[]] @($ClaudeArguments)
+        $forceFirstPartyClaude = $true
     }
 }
 if ($nativeHarness) {
     $nativeCommand = Resolve-HarnessCommand $nativeHarness
     if (-not $nativeCommand) {
-        $nativeLabel = if ($nativeHarness -eq 'codex') { 'Codex CLI' } else { 'Claude Code' }
-        Fail "$nativeLabel was not found. Install it and retry."
+        $nativeMessage = if ($nativeHarness -eq 'codex') { 'Codex CLI was not found. Install Codex and retry.' } else { 'Claude Code was not found. Install Claude Code and retry.' }
+        Fail $nativeMessage
     }
     $managedParentSession = $env:CLAUDEX_MANAGED_SESSION -eq '1'
     $nativeClaudeProfile = [Environment]::GetEnvironmentVariable('CLAUDEX_CLAUDE_CONFIG_DIR', 'Process')
@@ -1089,16 +1207,34 @@ function Assert-SkillBridgeNode {
     Fail "Node.js 18 or newer is required for skill compatibility ($detected); rerun the Claudex installer to install or upgrade Node.js."
 }
 
+# Unix sources the private env file. Windows reads the same NAME=value subset
+# without running code: blank and # comment lines are skipped, an `export `
+# prefix is accepted, a quoted value is taken literally and may be followed by
+# a # comment, and an unquoted value is read to the end of the line (so
+# Windows paths keep their backslashes) apart from `\ ` for a space and a
+# leading `~` for the home directory.
+function ConvertFrom-ClaudexEnvAssignment([string] $Value, [string] $Location) {
+    $trimmed = $Value.Trim()
+    if ($trimmed.StartsWith("'") -or $trimmed.StartsWith('"')) {
+        if ($trimmed -notmatch '^(["''])(.*?)\1(?:\s+#.*)?$') {
+            Fail "$Location has an unterminated quote or text after a closing quote; write NAME=value or NAME=`"value`" and put comments on their own line." 2
+        }
+        return $Matches[2]
+    }
+    $unquoted = $trimmed -replace '\\ ', ' '
+    if ($unquoted -ceq '~' -or $unquoted.StartsWith('~/') -or $unquoted.StartsWith('~\')) {
+        $unquoted = $env:USERPROFILE + $unquoted.Substring(1)
+    }
+    return $unquoted
+}
+
 if (Test-Path -LiteralPath $configFile -PathType Leaf) {
+    $configLineNumber = 0
     foreach ($line in [IO.File]::ReadAllLines($configFile)) {
-        if ($line -match '^\s*([A-Za-z_][A-Za-z0-9_]*)=(.*)$') {
+        $configLineNumber++
+        if ($line -match '^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$') {
             $name = $Matches[1]
-            $value = $Matches[2].Trim()
-            if (($value.StartsWith("'") -and $value.EndsWith("'")) -or
-                ($value.StartsWith('"') -and $value.EndsWith('"'))) {
-                $value = $value.Substring(1, $value.Length - 2)
-            }
-            $value = $value -replace '\\ ', ' '
+            $value = ConvertFrom-ClaudexEnvAssignment $Matches[2] "line $configLineNumber of $configFile"
             if (-not $previousConfigEnvironment.ContainsKey($name)) {
                 $previousConfigEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
             }
@@ -1144,10 +1280,10 @@ $codexSessionHelper = Env-OrDefault 'CLAUDEX_CODEX_SESSION_HELPER' (Join-Path $c
 $selfUpdateHelper = Env-OrDefault 'CLAUDEX_SELF_UPDATE_HELPER' (Join-Path $configDir 'self-update.ps1')
 $skillBridgeHelper = Env-OrDefault 'CLAUDEX_SKILL_BRIDGE_HELPER' (Join-Path $configDir 'skill-bridge.cjs')
 
-if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -eq 'self-update') {
+if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -ceq 'self-update') {
     if (-not (Test-Path -LiteralPath $selfUpdateHelper -PathType Leaf)) { Fail 'self-update helper is missing; rerun the installer.' }
     $selfUpdateOption = if ($ClaudeArguments.Count -ge 2) { [string]$ClaudeArguments[1] } else { '--status' }
-    $selfUpdateSwitch = switch ($selfUpdateOption) {
+    $selfUpdateSwitch = switch -CaseSensitive ($selfUpdateOption) {
         '--check' { '-Check' }
         '--apply' { '-Apply' }
         '--status' { '-Status' }
@@ -1163,36 +1299,23 @@ if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -eq 'self-update') {
     Exit-Claudex $script:lastPrivateBoundaryExitCode
 }
 
-if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -in @('--login', '--logout', '--auth-status')) {
+if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -cin @('--login', '--logout', '--auth-status')) {
     if (-not (Test-Path -LiteralPath $codexSessionHelper -PathType Leaf)) { Fail 'authentication helper is missing; reinstall Claudex.' }
-    $action = switch ($ClaudeArguments[0]) { '--login' { 'login' } '--logout' { 'logout' } default { 'status' } }
+    $action = switch -CaseSensitive ($ClaudeArguments[0]) { '--login' { 'login' } '--logout' { 'logout' } default { 'status' } }
     Invoke-WithoutPrivateManagedEnvironment -PreserveNames @('CLAUDEX_CONFIG_DIR', 'CLAUDEX_CODEX_AUTH_DIR', 'CLAUDEX_CODEX_SOURCE_AUTH_FILE') -Action {
         & $codexSessionHelper $action
     }
     Exit-Claudex $script:lastPrivateBoundaryExitCode
 }
 
-$earlyRuntimeBypass = $false
-$earlyGlobalMaintenanceOptions = @('--help', '-h', '--version', '-v')
-$earlyMaintenanceCommands = @('agents', 'attach', 'auth', 'auto-mode', 'claude', 'codex', 'doctor', 'gateway', 'install', 'kill', 'logs', 'mcp', 'plugin', 'plugins', 'project', 'remote-control', 'respawn', 'rm', 'self-update', 'setup-token', 'skills', 'stop', 'ultrareview', 'update', 'upgrade')
-$earlyPositionalSeen = $false
-for ($earlyIndex = 0; $earlyIndex -lt $ClaudeArguments.Count; $earlyIndex++) {
-    $earlyArgument = [string] $ClaudeArguments[$earlyIndex]
-    if ($earlyArgument -eq '--') { break }
-    if ($earlyArgument -eq '--claude-chrome') { $earlyRuntimeBypass = $true; break }
-    if ($earlyArgument -in @('--astra', '--sol', '--terra', '--luna', '--astraplan', '--solplan', '--manual', '--auto', '--accept-edits', '--ultracode', '--max-effort')) { continue }
-    $earlyOption = if ($earlyArgument -match '^(-{1,2}[^=]+)=') { $Matches[1] } elseif ($earlyArgument -match '^(-[drw])=?.+$') { $Matches[1] } else { $earlyArgument }
-    if ($earlyOption -in $earlyGlobalMaintenanceOptions -or (-not $earlyPositionalSeen -and $earlyOption -in $earlyMaintenanceCommands)) {
-        $earlyRuntimeBypass = $true
-        break
-    }
-    if ($earlyArgument.StartsWith('-')) {
-        if ($earlyArgument -notmatch '=' -and $earlyOption -in $claudeRequiredValueOptions) { $earlyIndex++ }
-        elseif ($earlyArgument -eq $earlyOption -and $earlyOption -in $claudeOptionalValueOptions -and
-            $earlyIndex + 1 -lt $ClaudeArguments.Count -and -not ([string] $ClaudeArguments[$earlyIndex + 1]).StartsWith('-')) { $earlyIndex++ }
-        continue
-    }
-    $earlyPositionalSeen = $true
+# Maintenance commands and the direct Chrome route skip managed configuration
+# validation. As on Unix, --claude-chrome counts only inside the leading
+# Claudex prefix; later it is a Claude Code argument and passes through.
+$earlyRuntimeBypass = [bool] (Get-ClaudeArgvClassification ([string[]] @($ClaudeArguments))).MaintenanceCommand
+foreach ($earlyArgument in $ClaudeArguments) {
+    if ([string] $earlyArgument -ceq '--claude-chrome') { $earlyRuntimeBypass = $true; break }
+    if ([string] $earlyArgument -cin $claudexPrefixOptions) { continue }
+    break
 }
 
 $managedCodexModelIds = @('gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna')
@@ -1254,7 +1377,7 @@ function Assert-ProxyConfiguration {
     }
 }
 if (-not $earlyRuntimeBypass) {
-    if ($permissionMode -notin @('manual', 'auto', 'acceptEdits', 'dontAsk', 'plan')) {
+    if ($permissionMode -cnotin @('manual', 'auto', 'acceptEdits', 'dontAsk', 'plan')) {
         Fail "invalid CLAUDEX_PERMISSION_MODE '$permissionMode'; expected manual, auto, acceptEdits, dontAsk, or plan." 2
     }
     $autoModeModel = Get-MigratedManagedModel 'CLAUDEX_AUTO_MODE_MODEL' $autoModeModel
@@ -1292,35 +1415,35 @@ if (-not $earlyRuntimeBypass) {
     $usageAlertNumber = Require-Integer 'CLAUDEX_USAGE_ALERT_PERCENT' $usageAlert 0 100
     $claudeUpdateIntervalNumber = Require-Integer 'CLAUDEX_CLAUDE_UPDATE_INTERVAL_SECONDS' $claudeUpdateInterval 3600 2592000
     $claudexUpdateIntervalNumber = Require-Integer 'CLAUDEX_UPDATE_INTERVAL_SECONDS' $claudexUpdateInterval 3600 2592000
-    if ($mousePointer -notin @('pointer', 'default', 'off')) { Fail 'CLAUDEX_MOUSE_POINTER_SHAPE must be pointer, default, or off.' 2 }
-    if ($usageDisplay -notin @('on', 'off')) { Fail 'CLAUDEX_USAGE_DISPLAY must be on or off.' 2 }
-    if ($usageSource -notin @('auto', 'web', 'app-server')) { Fail 'CLAUDEX_USAGE_SOURCE must be auto, web, or app-server.' 2 }
-    if ($claudeAutoUpdate -notin @('on', 'off')) { Fail 'CLAUDEX_CLAUDE_AUTO_UPDATE must be on or off.' 2 }
-    if ($claudexAutoUpdate -notin @('on', 'notify', 'off')) { Fail 'CLAUDEX_AUTO_UPDATE must be on, notify, or off.' 2 }
-    if ($planModePolicy -notin @('conservative', 'normal')) { Fail 'CLAUDEX_PLAN_MODE_POLICY must be conservative or normal.' 2 }
-    if ($skillBridgeMode -notin @('on', 'off')) { Fail 'CLAUDEX_SKILL_BRIDGE must be on or off.' 2 }
-    if ($skillPluginMode -notin @('on', 'off')) { Fail 'CLAUDEX_SKILL_PLUGINS must be on or off.' 2 }
-    if ($skillDollarReferenceMode -notin @('on', 'off')) { Fail 'CLAUDEX_SKILL_DOLLAR_REFERENCES must be on or off.' 2 }
-    if ($instructionBridgeMode -notin @('on', 'off')) { Fail 'CLAUDEX_INSTRUCTION_BRIDGE must be on or off.' 2 }
+    if ($mousePointer -cnotin @('pointer', 'default', 'off')) { Fail 'CLAUDEX_MOUSE_POINTER_SHAPE must be pointer, default, or off.' 2 }
+    if ($usageDisplay -cnotin @('on', 'off')) { Fail 'CLAUDEX_USAGE_DISPLAY must be on or off.' 2 }
+    if ($usageSource -cnotin @('auto', 'web', 'app-server')) { Fail 'CLAUDEX_USAGE_SOURCE must be auto, web, or app-server.' 2 }
+    if ($claudeAutoUpdate -cnotin @('on', 'off')) { Fail 'CLAUDEX_CLAUDE_AUTO_UPDATE must be on or off.' 2 }
+    if ($claudexAutoUpdate -cnotin @('on', 'notify', 'off')) { Fail 'CLAUDEX_AUTO_UPDATE must be on, notify, or off.' 2 }
+    if ($planModePolicy -cnotin @('conservative', 'normal')) { Fail 'CLAUDEX_PLAN_MODE_POLICY must be conservative or normal.' 2 }
+    if ($skillBridgeMode -cnotin @('on', 'off')) { Fail 'CLAUDEX_SKILL_BRIDGE must be on or off.' 2 }
+    if ($skillPluginMode -cnotin @('on', 'off')) { Fail 'CLAUDEX_SKILL_PLUGINS must be on or off.' 2 }
+    if ($skillDollarReferenceMode -cnotin @('on', 'off')) { Fail 'CLAUDEX_SKILL_DOLLAR_REFERENCES must be on or off.' 2 }
+    if ($instructionBridgeMode -cnotin @('on', 'off')) { Fail 'CLAUDEX_INSTRUCTION_BRIDGE must be on or off.' 2 }
 } else {
     $toolConcurrencyNumber = 3; $agentConcurrencyNumber = 3; $maxRetriesNumber = 4
     $contextWindowNumber = 272000; $compactWindowNumber = 200000
     $usageRefreshNumber = 300; $usageTimeoutNumber = 8; $usageMaxStaleNumber = 86400; $usageAlertNumber = 20
     $claudeUpdateIntervalNumber = 86400; $claudexUpdateIntervalNumber = 86400
-    if ($mousePointer -notin @('pointer', 'default', 'off')) { $mousePointer = 'pointer' }
-    if ($usageDisplay -notin @('on', 'off')) { $usageDisplay = 'on' }
-    if ($usageSource -notin @('auto', 'web', 'app-server')) { $usageSource = 'auto' }
-    if ($claudeAutoUpdate -notin @('on', 'off')) { $claudeAutoUpdate = 'on' }
-    if ($claudexAutoUpdate -notin @('on', 'notify', 'off')) { $claudexAutoUpdate = 'on' }
-    if ($planModePolicy -notin @('conservative', 'normal')) { $planModePolicy = 'conservative' }
-    if ($permissionMode -notin @('manual', 'auto', 'acceptEdits', 'dontAsk', 'plan')) { $permissionMode = 'auto' }
+    if ($mousePointer -cnotin @('pointer', 'default', 'off')) { $mousePointer = 'pointer' }
+    if ($usageDisplay -cnotin @('on', 'off')) { $usageDisplay = 'on' }
+    if ($usageSource -cnotin @('auto', 'web', 'app-server')) { $usageSource = 'auto' }
+    if ($claudeAutoUpdate -cnotin @('on', 'off')) { $claudeAutoUpdate = 'on' }
+    if ($claudexAutoUpdate -cnotin @('on', 'notify', 'off')) { $claudexAutoUpdate = 'on' }
+    if ($planModePolicy -cnotin @('conservative', 'normal')) { $planModePolicy = 'conservative' }
+    if ($permissionMode -cnotin @('manual', 'auto', 'acceptEdits', 'dontAsk', 'plan')) { $permissionMode = 'auto' }
     if ($autoModeModel -cnotin $managedCodexModelIds) { $autoModeModel = 'gpt-6.2-sol' }
     if ($backgroundModel -cnotin $managedCodexModelIds) { $backgroundModel = 'gpt-6-luna' }
 }
 
 $env:CLAUDE_CONFIG_DIR = $configDir
 
-if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -eq 'skills') {
+if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -ceq 'skills') {
     if ($ClaudeArguments.Count -ne 1) { Fail 'Usage: claudex skills' 2 }
     Assert-SkillBridgeNode
     if (-not (Test-Path -LiteralPath $skillBridgeHelper -PathType Leaf)) { Fail 'skill bridge helper is missing; reinstall Claudex.' }
@@ -1547,7 +1670,7 @@ function Invoke-Fableplan([string] $Task) {
     Exit-Claudex $implementationExitCode
 }
 
-if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -eq '--fableplan') {
+if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -ceq '--fableplan') {
     if ($ClaudeArguments.Count -ne 2) { Fail 'Usage: claudex --fableplan <single task string>' 2 }
     Invoke-Fableplan ([string] $ClaudeArguments[1])
 }
@@ -1895,7 +2018,7 @@ function Assert-ProxyModelAvailable([string[]] $RequiredModels) {
     }
     $routeSummary = $routeCandidates -join ', '
     Write-ProxyRecoveryDiagnostic "proxy is healthy but primary and fallback model routes are unavailable: $($unavailableRoutes -join '; ')"
-    throw "the authenticated Codex account does not advertise any requested model route ($routeSummary). Run: claudex --doctor"
+    throw "the signed in Codex account does not advertise any requested model route ($routeSummary). Start with a model your plan includes, such as claudex --luna, or run claudex --doctor to list the advertised models."
 }
 
 $script:lastProxyFailureWasAuthSync = $false
@@ -2030,7 +2153,7 @@ function Ensure-Proxy([string[]] $RequiredModels = @()) {
             [void](Stop-RecordedManagedProxy 'authenticated readiness failure after acquiring the startup lock')
         }
         $proxyBinary = Find-ProxyExecutable
-        if (-not $proxyBinary) { throw 'CLIProxyAPI is not reachable and no proxy executable was found.' }
+        if (-not $proxyBinary) { throw 'CLIProxyAPI is not reachable and no proxy executable was found. Rerun the Claudex installer to restore the pinned compatibility service.' }
         [Console]::Error.WriteLine('claudex: starting the local CLIProxyAPI service...')
         $proxyConfig = Env-OrDefault 'CLAUDEX_PROXY_CONFIG' (Join-Path $configDir 'cliproxyapi.yaml')
         $logDir = Join-Path $configDir 'logs'
@@ -2551,12 +2674,12 @@ function Start-ClaudexUpdateCheck {
 }
 
 function Model-Name([string] $Id) {
-    switch ($Id) {
-        { $_ -in @('opusplan', 'solplan', 'astraplan') } { return 'GPT-6.3 Astraplan' }
-        { $_ -in @('gpt-6.3-astra', 'opus', 'fable') } { return 'GPT-6.3 Astra' }
-        { $_ -in @('gpt-6.2-sol', 'sonnet') } { return 'GPT-6.2 Sol' }
+    switch -CaseSensitive ($Id) {
+        { $_ -cin @('opusplan', 'solplan', 'astraplan') } { return 'GPT-6.3 Astraplan' }
+        { $_ -cin @('gpt-6.3-astra', 'opus', 'fable') } { return 'GPT-6.3 Astra' }
+        { $_ -cin @('gpt-6.2-sol', 'sonnet') } { return 'GPT-6.2 Sol' }
         'gpt-6.1-terra' { return 'GPT-6.1 Terra' }
-        { $_ -in @('gpt-6-luna', 'haiku') } { return 'GPT-6 Luna' }
+        { $_ -cin @('gpt-6-luna', 'haiku') } { return 'GPT-6 Luna' }
         default { if ($Id) { return $Id } else { return 'Unknown model' } }
     }
 }
@@ -2625,12 +2748,12 @@ function Invoke-Doctor {
     if ($missing) { $script:doctorExitCode = 1 }
 }
 
-if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -eq '--doctor') {
+if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -ceq '--doctor') {
     Invoke-Doctor
     Exit-Claudex $script:doctorExitCode
 }
 
-if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -eq '--usage-limit') {
+if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -ceq '--usage-limit') {
     $usageHelper = Join-Path $configDir 'usage-limit.ps1'
     if (-not (Test-Path -LiteralPath $usageHelper -PathType Leaf)) { Fail 'usage-limit helper is missing; reinstall Claudex.' }
     $usageArguments = if ($ClaudeArguments.Count -gt 1) { @($ClaudeArguments[1..($ClaudeArguments.Count - 1)]) } else { @() }
@@ -2640,7 +2763,7 @@ if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -eq '--usage-limit') {
     Exit-Claudex $script:lastPrivateBoundaryExitCode
 }
 
-if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -eq '--accounts') {
+if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -ceq '--accounts') {
     $usageHelper = Join-Path $configDir 'usage-limit.ps1'
     if (-not (Test-Path -LiteralPath $usageHelper -PathType Leaf)) { Fail 'usage-limit helper is missing; reinstall Claudex.' }
     Invoke-WithoutPrivateManagedEnvironment -PreserveNames @('CLAUDEX_CONFIG_DIR', 'CLAUDEX_CODEX_AUTH_DIR') -Action {
@@ -2649,7 +2772,7 @@ if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -eq '--accounts') {
     Exit-Claudex $script:lastPrivateBoundaryExitCode
 }
 
-if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -eq '--account') {
+if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -ceq '--account') {
     if ($ClaudeArguments.Count -ne 2) { Fail 'Usage: claudex --account <number|email|filename|auto>' 2 }
     $usageHelper = Join-Path $configDir 'usage-limit.ps1'
     if (-not (Test-Path -LiteralPath $usageHelper -PathType Leaf)) { Fail 'usage-limit helper is missing; reinstall Claudex.' }
@@ -2667,7 +2790,7 @@ $forwardArguments = New-Object 'System.Collections.Generic.List[string]'
 $index = 0
 while ($index -lt $ClaudeArguments.Count) {
     $argument = $ClaudeArguments[$index]
-    switch ($argument) {
+    switch -CaseSensitive ($argument) {
         '--astra' { $startModel = 'gpt-6.3-astra' }
         '--sol' { $startModel = 'gpt-6.2-sol' }
         '--terra' { $startModel = 'gpt-6.1-terra' }
@@ -2703,101 +2826,48 @@ while ($index -lt $ClaudeArguments.Count) {
     $index++
 }
 
-$forwardedModelSpecified = $false
-$forwardedModel = ''
 $forwardedFallbackModels = New-Object 'System.Collections.Generic.List[string]'
-$noSessionPersistence = $false
 $useProxy = $true
 $injectAgents = $true
 $injectLeaderGuard = $true
 $injectPermission = $true
 $injectSkills = $true
-$skillBridgeGlobalOnly = $false
-$suppressResumeFooter = $false
-$backgroundLaunch = $false
-$requestedResumeSessionId = ''
-$maintenanceGlobalOptions = @('--help', '-h', '--version', '-v')
-$maintenanceCommands = @('agents', 'attach', 'auth', 'auto-mode', 'doctor', 'gateway', 'install', 'kill', 'logs', 'mcp', 'plugin', 'plugins', 'project', 'remote-control', 'respawn', 'rm', 'self-update', 'setup-token', 'skills', 'stop', 'ultrareview', 'update', 'upgrade')
-$maintenancePositionalSeen = $false
-$maintenanceCommandDetected = $false
-for ($scanIndex = 0; $scanIndex -lt $forwardArguments.Count; $scanIndex++) {
-    $scanArgument = [string] $forwardArguments[$scanIndex]
-    if ($scanArgument -eq '--') { break }
-    $scanOption = $scanArgument
-    $scanValue = ''
-    $scanHasInlineValue = $false
-    if ($scanArgument -match '^(-{1,2}[^=]+)=(.*)$') {
-        $scanOption = $Matches[1]
-        $scanValue = $Matches[2]
-        $scanHasInlineValue = $true
-    } elseif (($scanArgument -match '^(-[drw])=?(.*)$') -and $Matches[2]) {
-        $scanOption = $Matches[1]
-        $scanValue = $Matches[2]
-        $scanHasInlineValue = $true
+$forwardClassification = Get-ClaudeArgvClassification ([string[]] $forwardArguments.ToArray())
+$maintenanceCommandDetected = [bool] $forwardClassification.MaintenanceCommand
+$forwardedModelSpecified = $forwardClassification.ModelOption
+$forwardedModel = [string] $forwardClassification.ModelValue
+$noSessionPersistence = $forwardClassification.NoSessionPersistence
+$skillBridgeGlobalOnly = $forwardClassification.Worktree
+$backgroundLaunch = $forwardClassification.Background
+$requestedResumeSessionId = if ($forwardClassification.SessionId) { [string] $forwardClassification.SessionId } else { [string] $forwardClassification.ResumeValue }
+# The resume footer is skipped for output that is not an interactive session.
+$suppressResumeFooter = $backgroundLaunch
+foreach ($footerArgument in $forwardArguments) {
+    if ([string] $footerArgument -ceq '--') { break }
+    if ([string] $footerArgument -cin @('--print', '-p', '--help', '-h', '--version', '-v', 'doctor')) { $suppressResumeFooter = $true }
+}
+if ($forwardClassification.FallbackModelOption) {
+    $fallbackValue = [string] $forwardClassification.FallbackModelValue
+    if (-not $fallbackValue) { Fail '--fallback-model requires a model value.' 2 }
+    foreach ($fallbackModel in @($fallbackValue -split ',' | ForEach-Object { $_.Trim() })) {
+        if ($fallbackModel) { $forwardedFallbackModels.Add($fallbackModel) }
     }
-    if ($scanOption -in $maintenanceGlobalOptions -or (-not $maintenancePositionalSeen -and $scanOption -in $maintenanceCommands)) {
-        $maintenanceCommandDetected = $true
-    }
-    if (-not $scanArgument.StartsWith('-')) {
-        $maintenancePositionalSeen = $true
-    }
-    $scanOptionValue = if ($scanHasInlineValue) { $scanValue } elseif ($scanIndex + 1 -lt $forwardArguments.Count -and $forwardArguments[$scanIndex + 1] -ne '--') { [string] $forwardArguments[$scanIndex + 1] } else { '' }
-    if ($scanIndex -eq 0 -and $scanArgument -eq 'doctor') { $suppressResumeFooter = $true }
-    if ($scanOption -in @('--print', '-p', '--help', '-h', '--version', '-v', '--bg', '--background')) { $suppressResumeFooter = $true }
-    if ($scanOption -in @('--bg', '--background')) { $backgroundLaunch = $true }
-    if ($scanOption -eq '--no-session-persistence') { $noSessionPersistence = $true }
-    if ($scanOption -in @('--worktree', '-w')) { $skillBridgeGlobalOnly = $true }
-    if ($scanOption -eq '--model') {
-        $forwardedModelSpecified = $true
-        $forwardedModel = $scanOptionValue
-    }
-    if ($scanOption -eq '--fallback-model') {
-        $fallbackValue = $scanOptionValue
-        foreach ($fallbackModel in @($fallbackValue -split ',' | ForEach-Object { $_.Trim() })) {
-            if ($fallbackModel) { $forwardedFallbackModels.Add($fallbackModel) }
-        }
-        if (-not $fallbackValue) { Fail '--fallback-model requires a model value.' 2 }
-    }
-    if ($scanOption -in @('--safe-mode', '--bare')) {
-        $injectAgents = $false
-        $injectLeaderGuard = $false
-        $injectPermission = $false
-        $injectSkills = $false
-    }
-    if ($scanOption -in @('--agent', '--agents')) { $injectAgents = $false }
-    # A caller-selected main agent owns its own prompt, as on Unix.
-    if ($scanOption -eq '--agent') { $injectLeaderGuard = $false }
-    if ($scanOption -eq '--tools') {
-        $hasAgentTool = $scanOptionValue -match '(?i)(^|[\s,])Agent(?:\([^)]*\))?(?=$|[\s,])'
-        $hasTaskListTool = $scanOptionValue -match '(?i)(^|[\s,])TaskList(?:\([^)]*\))?(?=$|[\s,])'
-        if ($scanOptionValue.Trim() -ne 'default' -and (-not $hasAgentTool -or -not $hasTaskListTool)) {
-            $injectLeaderGuard = $false
-        }
-    }
-    if ($scanOption -in @('--disallowedTools', '--disallowed-tools') -and
-        $scanOptionValue -match '(?i)(^|[\s,])(?:Agent|TaskList)(?:\([^)]*\))?(?=$|[\s,])') {
-        $injectLeaderGuard = $false
-    }
-    if ($scanOption -in @('--permission-mode', '--dangerously-skip-permissions', '--allow-dangerously-skip-permissions')) {
-        $injectPermission = $false
-    }
-    if ($effortMode -and $scanOption -in @('--effort', '--settings')) {
-        Fail "$scanArgument conflicts with the selected Claudex effort shortcut." 2
-    }
-    if ($scanOption -eq '--session-id') {
-        $requestedResumeSessionId = $scanOptionValue
-    } elseif ($scanOption -eq '--resume') {
-        if ($scanHasInlineValue) { $requestedResumeSessionId = $scanValue }
-        elseif ($scanIndex + 1 -lt $forwardArguments.Count -and [string] $forwardArguments[$scanIndex + 1] -notmatch '^-') {
-            $requestedResumeSessionId = [string] $forwardArguments[$scanIndex + 1]
-        }
-    }
-    if (-not $scanHasInlineValue -and $scanOption -in $claudeRequiredValueOptions) {
-        if ($scanIndex + 1 -lt $forwardArguments.Count -and $forwardArguments[$scanIndex + 1] -ne '--') { $scanIndex++ }
-    } elseif (-not $scanHasInlineValue -and $scanOption -in $claudeOptionalValueOptions -and
-        $scanIndex + 1 -lt $forwardArguments.Count -and -not ([string] $forwardArguments[$scanIndex + 1]).StartsWith('-')) {
-        $scanIndex++
-    }
+}
+if ($forwardClassification.SafeMode) {
+    $injectAgents = $false
+    $injectLeaderGuard = $false
+    $injectPermission = $false
+    $injectSkills = $false
+}
+if ($forwardClassification.AgentOption -or $forwardClassification.AgentsOption) { $injectAgents = $false }
+# A caller-selected main agent owns its own prompt, as on Unix.
+if ($forwardClassification.AgentOption) { $injectLeaderGuard = $false }
+# A caller-defined tool surface may omit Agent or TaskList. Preserve the
+# restriction without injecting impossible lifecycle requirements.
+if ($forwardClassification.LifecycleToolsRestricted) { $injectLeaderGuard = $false }
+if ($forwardClassification.PermissionOption) { $injectPermission = $false }
+if ($effortMode -and ($forwardClassification.EffortOption -or $forwardClassification.SettingsOption)) {
+    Fail 'Claude Code --effort/--settings cannot be combined with the selected Claudex effort shortcut.' 2
 }
 if ($maintenanceCommandDetected) {
     $useProxy = $false
@@ -2859,11 +2929,11 @@ if ($useProxy) {
     if ($forwardedModelSpecified -and (Get-RetiredManagedModelSuccessor $forwardedModel)) {
         Fail "--model $forwardedModel is retired; use --model $(Get-RetiredManagedModelSuccessor $forwardedModel)." 2
     }
-    if ($forwardedModelSpecified -and $forwardedModel -notin $allowedProxyModelRoutes) {
+    if ($forwardedModelSpecified -and $forwardedModel -cnotin $allowedProxyModelRoutes) {
         Fail "--model must select a managed Codex model or alias; got $forwardedModel." 2
     }
     foreach ($fallbackModel in $forwardedFallbackModels) {
-        if ($fallbackModel -notin $allowedProxyModelRoutes) {
+        if ($fallbackModel -cnotin $allowedProxyModelRoutes) {
             Fail "--fallback-model must select managed Codex models or aliases; got $fallbackModel." 2
         }
     }
@@ -2918,8 +2988,8 @@ if ($useProxy) {
 }
 
 function Get-ProxyModelRoute([string] $RequestedModel) {
-    switch ($RequestedModel) {
-        { $_ -in @('fable', 'opus') } { return 'gpt-6.3-astra' }
+    switch -CaseSensitive ($RequestedModel) {
+        { $_ -cin @('fable', 'opus') } { return 'gpt-6.3-astra' }
         'sonnet' { return 'gpt-6.2-sol' }
         'haiku' { return 'gpt-6-luna' }
         default { return $RequestedModel }
@@ -3038,8 +3108,8 @@ if ($injectSkills -and $skillBridgeMode -eq 'on') {
         Fail 'this Claude Code build lacks --plugin-dir, which is required for installed plugin skills; run `claude update`.'
     }
 }
-if ($useProxy -or ($forwardArguments.Count -gt 0 -and $forwardArguments[0] -eq 'auto-mode')) { Update-AutoModeRules }
-if ($forwardArguments.Count -eq 0 -or $forwardArguments[0] -notin @('update', 'upgrade')) {
+if ($useProxy -or ($forwardArguments.Count -gt 0 -and $forwardArguments[0] -ceq 'auto-mode')) { Update-AutoModeRules }
+if ($forwardArguments.Count -eq 0 -or $forwardArguments[0] -cnotin @('update', 'upgrade')) {
     Start-ClaudeUpdateCheck
     Start-ClaudexUpdateCheck
 }
@@ -3107,11 +3177,13 @@ $agents = [ordered]@{
     'Luna (medium)' = [ordered]@{ description = 'Luna at medium reasoning effort for delegated search, triage, inventory, and bounded mechanical tasks.'; prompt = "You are GPT-6 Luna running at medium reasoning effort. Complete the scoped task efficiently and report only relevant verified findings. $noNestedAgents"; model = 'gpt-6-luna'; effort = 'medium' }
 }
 $agentsJson = $agents | ConvertTo-Json -Depth 10 -Compress
-$capacityGuard = "Claudex capacity rule: keep at most $agentConcurrencyNumber delegated Agent or Agent Team workers active at once. Native Agent Teams may be created only when the user explicitly requests a team; otherwise use the named Sol (high) or Luna (medium) agents for ordinary delegation. Astra capacity is reserved for the leader. For every Agent call, make its description '- <concise task>' so the activity list renders labels such as 'Sol (high) - Audit JSON parser bugs'. If a model reports a 429 or cooldown, do not launch replacement agents or create a retry storm; continue useful local work and retry at most once after active agents settle."
+$capacityGuard = "Claudex capacity rule: keep at most $agentConcurrencyNumber delegated workers active at once across Agent tasks and native Agent Teams. For ordinary delegation, launch no more than $agentConcurrencyNumber named agents in a wave and wait for one to finish before starting another. Create a native Agent Team only when the user explicitly requests one, and keep its active teammates within the same $agentConcurrencyNumber-worker limit. Astra capacity is reserved for the leader; use the named Sol (high) or Luna (medium) agents for delegated work. For every Agent call, make its description '- <concise task>' so the activity list renders labels such as 'Sol (high) - Audit JSON parser bugs'. If a model reports a 429 or cooldown, do not launch replacement agents or create a retry storm; continue useful local work and retry at most once after active agents settle."
 $taskGuard = 'Claudex task lifecycle rule: for ordinary Agent delegation, the leader owns the shared task list. When the user explicitly requests a native Agent Team, the team lead owns team task lifecycle and teammates may claim only their assigned work. Keep task state compact and create only tasks that represent real remaining deliverables, not duplicate discovery lanes or speculative work. Mark a task in_progress only while the leader or a currently active worker is working on it; queued or blocked work stays pending. After every worker result, immediately reconcile its parent task and mark it completed once its outcome is integrated and verified. Before every final answer, call TaskList and reconcile every entry: completed work must be completed, inactive work must not remain in_progress, and genuinely unfinished pending work must be explicitly reported instead of being hidden behind a completion claim. Never leave stale in_progress tasks after their work is done.'
 $codexGuard = "Claudex Codex model rule: operate as a Codex coding agent inside Claude Code's interface. Treat the available Claude Code tools and their schemas as the authoritative execution protocol. Prefer direct implementation and verification for concrete change requests. Ask as few questions as possible: inspect available context first, make safe reasonable assumptions, and continue without confirmation for routine, reversible work inside the requested scope. Never repeat a question the user already answered. Ask only when the missing answer cannot be discovered and would materially change the result, authorize a meaningful scope expansion, or precede an irreversible action. Treat the user's explicit approval as decisive for the specifically named action and target: after a soft auto mode denial, ask for precise consent only when it is missing, then retry once when the user grants it instead of claiming the denial is permanent. Hard deny security boundaries still apply. Do not invent unsupported provider behavior, do not expose raw internal tool protocol, and keep progress updates concise and based on evidence."
 $planGuard = if ($planModePolicy -eq 'conservative') { 'Claudex plan mode rule: remain in the current execution mode by default. Do not call EnterPlanMode or switch into plan permission mode merely because work is large, complex, unfamiliar, or benefits from private reasoning. Enter plan mode only when the user explicitly asks for a planning or design only response, when a required user decision would materially change the implementation, or when the requested action is irreversible and needs approval before execution. For ordinary bug fixes and implementation requests, inspect, implement, test, and report directly.' } else { '' }
-$leaderGuard = @($capacityGuard, $taskGuard, $codexGuard, $planGuard) -join ([Environment]::NewLine + [Environment]::NewLine)
+# Join with LF on every platform so Claude Code receives the same guard text
+# that the Unix launcher sends (tests/fixtures/leader-guard.txt).
+$leaderGuard = @($capacityGuard, $taskGuard, $codexGuard, $planGuard) -join "`n`n"
 
 $claudeLaunchArguments = New-Object 'System.Collections.Generic.List[string]'
 foreach ($skillDirectory in $skillBridgeAddDirs) {
