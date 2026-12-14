@@ -16,7 +16,7 @@ function Get-AbsoluteInstallDirectory([string] $Value, [string] $VariableName) {
 }
 
 $root = $PSScriptRoot
-$proxyVersion = '7.2.80'
+$proxyVersion = '8.1.27'
 $requestedBinDir = if ($env:CLAUDEX_BIN_DIR) { $env:CLAUDEX_BIN_DIR } else { Join-Path $env:USERPROFILE '.local\bin' }
 $requestedConfigDir = if ($env:CLAUDEX_CONFIG_DIR) { $env:CLAUDEX_CONFIG_DIR } else { Join-Path $env:USERPROFILE '.config\claudex' }
 $binDir = Get-AbsoluteInstallDirectory $requestedBinDir 'CLAUDEX_BIN_DIR'
@@ -598,8 +598,8 @@ function Find-ProxyExecutable {
 function Install-Proxy {
     $architecture = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
     switch ($architecture) {
-        'x64' { $arch = 'amd64'; $expected = 'a8e1a805bae83150d2e1c7e25b4c22714461d4536173f0bd93be8bbc1333be4c' }
-        'arm64' { $arch = 'aarch64'; $expected = '01085cef19e880d8897a79f762a224735e768a11bda4a6a2f988db752b89777e' }
+        'x64' { $arch = 'amd64'; $expected = '231194088689626e8623e4519cfda6a434a969f900e1b5205a67a6d86661bd42' }
+        'arm64' { $arch = 'aarch64'; $expected = '9ec11a930b923e1bf1d0b79aec636ed0bd649112256790b1bf0f50c23b788eca' }
         default { Fail "unsupported Windows CPU architecture: $architecture" }
     }
     $asset = "CLIProxyAPI_${proxyVersion}_windows_${arch}.zip"
@@ -699,6 +699,15 @@ if (-not $skipDependencies) {
         }
     }
     if ((Get-ProxyVersion $managedProxy) -notlike "*Version: $proxyVersion*") { Install-Proxy }
+} elseif ((Get-ProxyVersion $managedProxy) -notlike "*Version: $proxyVersion*" -and
+    @(Get-ChildItem -LiteralPath $managedBinDir -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -eq 'cliproxyapi.exe' -or $_.Name -match '^cliproxyapi-\d+\.\d+\.\d+\.exe$' }).Count -gt 0) {
+    # Archive self updates skip third party dependency installs, but this
+    # release pins the managed compatibility service at a versioned path. When
+    # an earlier managed copy exists, install the pinned one so the launcher
+    # configuration never points at a missing or superseded binary.
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    Install-Proxy
 }
 
 $nodeMajor = Get-NodeMajorVersion
@@ -843,7 +852,7 @@ $installVersion = [string] $packageManifest.version
 if ($installVersion -notmatch '^\d+\.\d+\.\d+$') { Fail 'package.json contains an invalid Claudex version' }
 $installMethod = if ($env:CLAUDEX_INSTALL_METHOD) { $env:CLAUDEX_INSTALL_METHOD } elseif (Test-Path -LiteralPath (Join-Path $root '.git') -PathType Container) { 'git' } else { 'archive' }
 if ($installMethod -notin @('homebrew', 'scoop', 'winget', 'archive', 'git')) { Fail "unsupported CLAUDEX_INSTALL_METHOD: $installMethod" }
-$receipt = [ordered]@{ schema = 1; version = $installVersion; method = $installMethod; binDir = $binDir; repository = 'BeamoINT/Claudex' }
+$receipt = [ordered]@{ schema = 1; version = $installVersion; method = $installMethod; binDir = $binDir; repository = 'BeamoTech/Claudex' }
 Write-TextAtomic $installReceiptTarget (($receipt | ConvertTo-Json -Compress) + "`n")
 
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')

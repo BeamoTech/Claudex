@@ -1,6 +1,6 @@
 # Package manager installation
 
-Claudex is currently distributed through the BeamoINT Homebrew tap and Scoop
+Claudex is currently distributed through the BeamoTech Homebrew tap and Scoop
 bucket. It is not currently available from WinGet: the initial community
 submission has not passed validation or been merged. The
 checksum verified source installer remains available on every supported
@@ -21,7 +21,7 @@ not ready. `claudex --login` remains available to retry or switch accounts.
 Homebrew installs Node.js and `jq` as formula dependencies:
 
 ```bash
-brew install BeamoINT/tap/claudex
+brew install BeamoTech/tap/claudex
 claudex --login
 ```
 
@@ -31,13 +31,29 @@ Claudex files automatically on the next launch.
 ## Scoop on Windows
 
 ```powershell
-scoop bucket add beamoint https://github.com/BeamoINT/scoop-bucket
-scoop install beamoint/claudex
+scoop bucket add beamotech https://github.com/BeamoTech/scoop-bucket
+scoop install beamotech/claudex
 claudex --login
 ```
 
 Scoop installs the Node.js runtime required by the package bootstrap. Upgrade
 with `scoop update claudex`.
+
+## Taps and buckets added before the BeamoTech move
+
+Earlier instructions added the tap and bucket from the former BeamoINT owner.
+GitHub only redirects that name while nobody else claims it, so point an
+existing tap or bucket at BeamoTech directly. The local names stay the same,
+so installed packages keep upgrading normally:
+
+```bash
+brew tap --custom-remote beamoint/tap https://github.com/BeamoTech/homebrew-tap
+```
+
+```powershell
+$scoopRoot = if ($env:SCOOP) { $env:SCOOP } else { "$env:USERPROFILE\scoop" }
+git -C "$scoopRoot\buckets\beamoint" remote set-url origin https://github.com/BeamoTech/scoop-bucket
+```
 
 ## WinGet
 

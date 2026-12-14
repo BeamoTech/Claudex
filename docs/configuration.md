@@ -14,15 +14,15 @@ key.
 | --- | --- | --- |
 | `CLAUDEX_CONFIG_DIR` | `~/.config/claudex` | Private config and state root |
 | `CLAUDEX_SETTINGS_FILE` | `<config>/settings.json` | Alternate Claude settings file |
-| `CLAUDEX_MODEL` | `gpt-5.6-sol` | Default model ID |
+| `CLAUDEX_MODEL` | `gpt-6.3-astra` | Default model ID: `gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, or `gpt-6-luna` |
 | `CLAUDEX_PERMISSION_MODE` | `auto` | `manual`, `auto`, `acceptEdits`, `dontAsk`, or `plan` |
-| `CLAUDEX_AUTO_MODE_MODEL` | `gpt-5.6-terra` | Auto mode classifier model; restricted to managed Codex GPT models |
-| `CLAUDEX_BACKGROUND_MODEL` | `gpt-5.6-luna` | Background classifier model |
+| `CLAUDEX_AUTO_MODE_MODEL` | `gpt-6.2-sol` | Auto mode classifier model; restricted to managed Codex GPT models |
+| `CLAUDEX_BACKGROUND_MODEL` | `gpt-6-luna` | Background classifier model |
 | `CLAUDEX_MAX_TOOL_USE_CONCURRENCY` | `3` | Positive integer |
 | `CLAUDEX_MAX_AGENT_CONCURRENCY` | `3` | Positive integer |
 | `CLAUDEX_MAX_RETRIES` | `15` | Integer from 0 through 15; the default covers the local bridge recovery window |
-| `CLAUDEX_CONTEXT_WINDOW` | `400000` | Integer from 100000 through 1000000 |
-| `CLAUDEX_AUTO_COMPACT_WINDOW` | `280000` | Integer from 100000 through the context window |
+| `CLAUDEX_CONTEXT_WINDOW` | `272000` | Integer from 100000 through 1000000 |
+| `CLAUDEX_AUTO_COMPACT_WINDOW` | `200000` | Integer from 100000 through the context window |
 | `CLAUDEX_PLAN_MODE_POLICY` | `conservative` | `conservative` or `normal` |
 | `CLAUDEX_MOUSE_POINTER_SHAPE` | `pointer` | `pointer`, `default`, or `off` |
 | `CLAUDEX_CHROME_CONFIG_DIR` | normal Claude profile | Optional dedicated first party Claude profile |
@@ -43,7 +43,16 @@ account or provider has tighter capacity.
 
 `CLAUDEX_MODEL`, `CLAUDEX_AUTO_MODE_MODEL`, and `CLAUDEX_BACKGROUND_MODEL`
 configure the managed Codex backed route only. They must remain managed Codex
-GPT model IDs. Native Claude selection is intentionally command scoped:
+GPT model IDs. Values from the retired GPT-5.6 family still start: Claudex
+prints a notice and uses the successor with the same role (`gpt-5.6-sol` to
+`gpt-6.3-astra`, `gpt-5.6-terra` to `gpt-6.2-sol`, and `gpt-5.6-luna` to
+`gpt-6-luna`). Update the env file to keep a deliberate choice. An explicit
+`--model gpt-5.6-*` is rejected with its successor named. The default context
+window matches GPT-6.3 Astra's 272k token window; raise
+`CLAUDEX_CONTEXT_WINDOW` and `CLAUDEX_AUTO_COMPACT_WINDOW` only for a larger
+window model such as GPT-6.2 Sol or GPT-6.1 Terra.
+
+Native Claude selection is intentionally command scoped:
 
 ```text
 claudex --fable
@@ -67,7 +76,7 @@ does not receive the native Claude process's authentication state. Do not copy
 provider variables or credentials between these routes.
 
 `--fableplan` also preserves this boundary. Its native Fable planner and
-managed Terra implementer use different process environments and configuration
+managed Sol implementer use different process environments and configuration
 roots. Claudex transfers the bounded plan through a private temporary file and
 removes it when the workflow ends. The one mebibyte plan limit and validation
 rules are security controls, not public configuration settings.

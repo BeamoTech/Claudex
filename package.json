@@ -64,10 +64,10 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/BeamoINT/Claudex.git"
+    "url": "git+https://github.com/BeamoTech/Claudex.git"
   },
   "bugs": {
-    "url": "https://github.com/BeamoINT/Claudex/issues"
+    "url": "https://github.com/BeamoTech/Claudex/issues"
   },
   "homepage": "https://claudex.work",
   "license": "MIT"

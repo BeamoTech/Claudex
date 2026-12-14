@@ -42,8 +42,9 @@ directory. Noninteractive installations never start a browser login; run
 
 ## Model is not advertised
 
-Run `claudex --doctor`. The signed in account must advertise Sol, Terra, and
-Luna. Sign into the intended Codex account, update Codex and Claudex, and try
+Run `claudex --doctor`. The signed in account must advertise Astra, Sol, Terra,
+and Luna. ChatGPT Free accounts do not include GPT-6.3 Astra or GPT-6.2 Sol;
+start them with `claudex --luna` or set `CLAUDEX_MODEL=gpt-6-luna`. Sign into the intended Codex account, update Codex and Claudex, and try
 again. Claudex will not silently map an unavailable model to a different one.
 
 Temporary provider outages and cooldowns are upstream conditions. Claudex
@@ -75,12 +76,12 @@ Anthropic sign in, plan, region, and model entitlement. Claudex forwards exact
 IDs through `--claude-model MODEL` but never substitutes another Claude model.
 Codex authentication and `claudex --doctor` do not prove native Claude access.
 
-## Fableplan does not start Terra
+## Fableplan does not start Sol
 
 Fableplan fails closed when native Fable exits unsuccessfully or returns an
 empty, oversized, invalid UTF-8, or NUL containing plan. Read the planner error,
 then verify native Fable with `claudex --fable --print "Plan this task"`.
-Fableplan requires one quoted nonempty task string. Terra does not start after
+Fableplan requires one quoted nonempty task string. Sol does not start after
 a planning failure, and the private transfer file is removed during cleanup.
 
 ## Local proxy does not become healthy

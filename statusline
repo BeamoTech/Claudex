@@ -208,17 +208,21 @@ effort=$(sanitize_terminal_label "$effort")
 readonly effort="${effort:-adaptive}"
 
 case "$model_id" in
+  gpt-6.3-astra) model_name="GPT-6.3 Astra" ;;
+  gpt-6.2-sol) model_name="GPT-6.2 Sol" ;;
+  gpt-6.1-terra) model_name="GPT-6.1 Terra" ;;
+  gpt-6-luna) model_name="GPT-6 Luna" ;;
   gpt-5.6-sol) model_name="GPT-5.6 Sol" ;;
   gpt-5.6-terra) model_name="GPT-5.6 Terra" ;;
   gpt-5.6-luna) model_name="GPT-5.6 Luna" ;;
-  claude-fable-*|claude-opus-*) model_name="GPT-5.6 Sol" ;;
-  claude-sonnet-*) model_name="GPT-5.6 Terra" ;;
-  claude-haiku-*) model_name="GPT-5.6 Luna" ;;
+  claude-fable-*|claude-opus-*) model_name="GPT-6.3 Astra" ;;
+  claude-sonnet-*) model_name="GPT-6.2 Sol" ;;
+  claude-haiku-*) model_name="GPT-6 Luna" ;;
   *)
     case "$display_name" in
-      *Fable*|*Opus*) model_name="GPT-5.6 Sol" ;;
-      *Sonnet*) model_name="GPT-5.6 Terra" ;;
-      *Haiku*) model_name="GPT-5.6 Luna" ;;
+      *Fable*|*Opus*) model_name="GPT-6.3 Astra" ;;
+      *Sonnet*) model_name="GPT-6.2 Sol" ;;
+      *Haiku*) model_name="GPT-6 Luna" ;;
       *) model_name="${model_id:-${display_name:-Unknown model}}" ;;
     esac
     ;;
@@ -228,7 +232,11 @@ if [[ -z "$selected_model_mode" && -r "${CLAUDE_CONFIG_DIR:-$HOME/.config/claude
   selected_model_mode=$(jq -r 'if .model == "opusplan" then "solplan" else "" end' \
     "${CLAUDE_CONFIG_DIR:-$HOME/.config/claudex}/settings.json" 2>/dev/null) || selected_model_mode=""
 fi
-if [[ "$selected_model_mode" == solplan ]]; then model_name="GPT-5.6 Solplan"; fi
+# The plan route alternates between Astra and Sol. After a mid-session /model
+# switch to another model, show that model instead of a stale plan label.
+if [[ "$selected_model_mode" == solplan && ( "$model_name" == "GPT-6.3 Astra" || "$model_name" == "GPT-6.2 Sol" ) ]]; then
+  model_name="GPT-6.3 Astraplan"
+fi
 model_name=$(sanitize_terminal_label "$model_name")
 
 statusline_columns="${CLAUDEX_STATUSLINE_COLUMNS:-}"

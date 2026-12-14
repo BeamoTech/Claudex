@@ -16,7 +16,7 @@ real credentials in a reproduction.
 
 Use GitHub's private vulnerability reporting form:
 
-<https://github.com/BeamoINT/Claudex/security/advisories/new>
+<https://github.com/BeamoTech/Claudex/security/advisories/new>
 
 Include:
 

@@ -5,6 +5,40 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
 
 ## [Unreleased]
 
+### Changed
+
+- Moved managed sessions to the GPT-6 model family. GPT-6.3 Astra is the new
+  default and `--astra` selector, GPT-6.2 Sol backs `--sol`, auto mode, the
+  Fableplan implementer and the `Sol (high)` agent, GPT-6.1 Terra backs
+  `--terra`, and GPT-6 Luna backs `--luna`, the background classifier and the
+  `Luna (medium)` agent.
+- Renamed the combined plan mode to Astraplan (`--astraplan`), where Astra
+  plans and Sol implements; `--solplan` remains an alias.
+- Lowered the default context window to 272k tokens with automatic compaction
+  at 200k to match GPT-6.3 Astra.
+- Retired GPT-5.6 model IDs in private configuration now move to their GPT-6
+  successor with a notice, retired picker rows are removed, and an explicit
+  `--model gpt-5.6-*` fails with the successor named.
+- Upgraded the verified CLIProxyAPI dependency to 8.1.27 with independently
+  hashed macOS, Linux, and Windows x64 and ARM64 assets.
+
+### Fixed
+
+- Kept private Windows state repair working for non elevated users whose files
+  already carry a protected access list.
+- Stopped the status line from showing the plan label after the model was
+  switched away from the plan pair.
+- Refreshed the managed compatibility service during archive self updates so a
+  new pin is installed instead of leaving the previous binary in place, or on
+  Windows, pointing the launcher at a missing versioned binary.
+
+### Security
+
+- Resolved releases, receipts, and project links through the canonical
+  BeamoTech repository. The former BeamoINT owner name is no longer
+  controlled by the project; legacy receipts remain trusted but never select
+  the release source, and Homebrew upgrades keep using an existing tap name.
+
 ## [1.6.4] - 2026-09-27
 
 ### Fixed
@@ -510,29 +544,29 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
 - Claude in Chrome first party profile support.
 - Cross platform regression coverage in GitHub Actions.
 
-[Unreleased]: https://github.com/BeamoINT/Claudex/compare/v1.6.4...HEAD
-[1.6.4]: https://github.com/BeamoINT/Claudex/compare/v1.6.3...v1.6.4
-[1.6.3]: https://github.com/BeamoINT/Claudex/compare/v1.6.2...v1.6.3
-[1.6.2]: https://github.com/BeamoINT/Claudex/compare/v1.6.1...v1.6.2
-[1.6.1]: https://github.com/BeamoINT/Claudex/compare/v1.6.0...v1.6.1
-[1.6.0]: https://github.com/BeamoINT/Claudex/compare/v1.5.8...v1.6.0
-[1.5.8]: https://github.com/BeamoINT/Claudex/compare/v1.5.7...v1.5.8
-[1.5.7]: https://github.com/BeamoINT/Claudex/compare/v1.5.6...v1.5.7
-[1.5.6]: https://github.com/BeamoINT/Claudex/compare/v1.5.5...v1.5.6
-[1.5.5]: https://github.com/BeamoINT/Claudex/compare/v1.5.4...v1.5.5
-[1.5.4]: https://github.com/BeamoINT/Claudex/compare/v1.5.3...v1.5.4
-[1.5.3]: https://github.com/BeamoINT/Claudex/compare/v1.5.1...v1.5.3
-[1.5.1]: https://github.com/BeamoINT/Claudex/compare/v1.5.0...v1.5.1
-[1.5.0]: https://github.com/BeamoINT/Claudex/compare/v1.4.5...v1.5.0
-[1.4.5]: https://github.com/BeamoINT/Claudex/compare/v1.4.4...v1.4.5
-[1.4.4]: https://github.com/BeamoINT/Claudex/compare/v1.4.3...v1.4.4
-[1.4.3]: https://github.com/BeamoINT/Claudex/compare/v1.4.2...v1.4.3
-[1.4.2]: https://github.com/BeamoINT/Claudex/compare/v1.4.1...v1.4.2
-[1.4.1]: https://github.com/BeamoINT/Claudex/compare/v1.4.0...v1.4.1
-[1.4.0]: https://github.com/BeamoINT/Claudex/compare/v1.3.1...v1.4.0
-[1.3.1]: https://github.com/BeamoINT/Claudex/compare/v1.3.0...v1.3.1
-[1.3.0]: https://github.com/BeamoINT/Claudex/compare/v1.2.0...v1.3.0
-[1.2.0]: https://github.com/BeamoINT/Claudex/compare/v1.1.1...v1.2.0
-[1.1.1]: https://github.com/BeamoINT/Claudex/compare/v1.1.0...v1.1.1
-[1.1.0]: https://github.com/BeamoINT/Claudex/compare/v1.0.0...v1.1.0
-[1.0.0]: https://github.com/BeamoINT/Claudex/releases/tag/v1.0.0
+[Unreleased]: https://github.com/BeamoTech/Claudex/compare/v1.6.4...HEAD
+[1.6.4]: https://github.com/BeamoTech/Claudex/compare/v1.6.3...v1.6.4
+[1.6.3]: https://github.com/BeamoTech/Claudex/compare/v1.6.2...v1.6.3
+[1.6.2]: https://github.com/BeamoTech/Claudex/compare/v1.6.1...v1.6.2
+[1.6.1]: https://github.com/BeamoTech/Claudex/compare/v1.6.0...v1.6.1
+[1.6.0]: https://github.com/BeamoTech/Claudex/compare/v1.5.8...v1.6.0
+[1.5.8]: https://github.com/BeamoTech/Claudex/compare/v1.5.7...v1.5.8
+[1.5.7]: https://github.com/BeamoTech/Claudex/compare/v1.5.6...v1.5.7
+[1.5.6]: https://github.com/BeamoTech/Claudex/compare/v1.5.5...v1.5.6
+[1.5.5]: https://github.com/BeamoTech/Claudex/compare/v1.5.4...v1.5.5
+[1.5.4]: https://github.com/BeamoTech/Claudex/compare/v1.5.3...v1.5.4
+[1.5.3]: https://github.com/BeamoTech/Claudex/compare/v1.5.1...v1.5.3
+[1.5.1]: https://github.com/BeamoTech/Claudex/compare/v1.5.0...v1.5.1
+[1.5.0]: https://github.com/BeamoTech/Claudex/compare/v1.4.5...v1.5.0
+[1.4.5]: https://github.com/BeamoTech/Claudex/compare/v1.4.4...v1.4.5
+[1.4.4]: https://github.com/BeamoTech/Claudex/compare/v1.4.3...v1.4.4
+[1.4.3]: https://github.com/BeamoTech/Claudex/compare/v1.4.2...v1.4.3
+[1.4.2]: https://github.com/BeamoTech/Claudex/compare/v1.4.1...v1.4.2
+[1.4.1]: https://github.com/BeamoTech/Claudex/compare/v1.4.0...v1.4.1
+[1.4.0]: https://github.com/BeamoTech/Claudex/compare/v1.3.1...v1.4.0
+[1.3.1]: https://github.com/BeamoTech/Claudex/compare/v1.3.0...v1.3.1
+[1.3.0]: https://github.com/BeamoTech/Claudex/compare/v1.2.0...v1.3.0
+[1.2.0]: https://github.com/BeamoTech/Claudex/compare/v1.1.1...v1.2.0
+[1.1.1]: https://github.com/BeamoTech/Claudex/compare/v1.1.0...v1.1.1
+[1.1.0]: https://github.com/BeamoTech/Claudex/compare/v1.0.0...v1.1.0
+[1.0.0]: https://github.com/BeamoTech/Claudex/releases/tag/v1.0.0

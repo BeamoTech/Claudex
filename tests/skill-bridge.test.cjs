@@ -240,7 +240,7 @@ try {
 
   const overlaySkills = path.join(first.overlay, '.claude', 'skills');
   const alphaMarkdown = fs.readFileSync(path.join(overlaySkills, 'claude-alpha', 'SKILL.md'), 'utf8');
-  assert(alphaMarkdown.includes('model: gpt-5.6-terra'), 'Claude Sonnet skill should map to Terra');
+  assert(alphaMarkdown.includes('model: gpt-6.2-sol'), 'Claude Sonnet skill should map to Terra');
   assert(alphaMarkdown.includes('name: claude-alpha'), 'qualified aliases must have matching frontmatter identity');
   const codexAlphaMarkdown = fs.readFileSync(path.join(overlaySkills, 'codex-alpha', 'SKILL.md'), 'utf8');
   assert(codexAlphaMarkdown.includes('disable-model-invocation: true'), 'Codex manual-only policy should translate');
@@ -256,7 +256,7 @@ try {
     assert.strictEqual(fs.statSync(path.join(overlaySkills, 'codex-alpha', 'scripts', 'run.sh')).mode & 0o111, 0o111, 'script executable mode should survive copy fallback');
   }
   assert.strictEqual(digest(path.join(claudeAlpha, 'SKILL.md')), originalAlphaHash, 'source skill must never be rewritten');
-  assert(first.modelMappings.some((entry) => entry.from === 'claude-sonnet-9-9' && entry.to === 'gpt-5.6-terra'));
+  assert(first.modelMappings.some((entry) => entry.from === 'claude-sonnet-9-9' && entry.to === 'gpt-6.2-sol'));
 
   const referencePlugin = first.pluginDirs.find((directory) => {
     try { return JSON.parse(fs.readFileSync(path.join(directory, '.claude-plugin', 'plugin.json'), 'utf8')).name === 'claudex-codex-skill-references'; }
@@ -402,8 +402,8 @@ try {
   const quotedManual = api.ensureManualOnly('---\n"disable-model-invocation": false\n---\nbody');
   assert.strictEqual((quotedManual.match(/disable-model-invocation/g) || []).length, 1,
     'quoted YAML keys must be replaced rather than duplicated');
-  assert.strictEqual(api.remapClaudeModel('---\nmodel: claude-opus-4\n---\n').mappings[0].to, 'gpt-5.6-sol');
-  assert.strictEqual(api.remapClaudeModel('---\nmodel: claude-3-opus-20240229\n---\n').mappings[0].to, 'gpt-5.6-sol');
+  assert.strictEqual(api.remapClaudeModel('---\nmodel: claude-opus-4\n---\n').mappings[0].to, 'gpt-6.3-astra');
+  assert.strictEqual(api.remapClaudeModel('---\nmodel: claude-3-opus-20240229\n---\n').mappings[0].to, 'gpt-6.3-astra');
   const nestedModelMetadata = api.remapClaudeModel([
     '---',
     'name: nested-model-metadata',
@@ -428,12 +428,12 @@ try {
     '---',
     '',
   ].join('\n'));
-  assert(mixedModelMetadata.markdown.includes('model: gpt-5.6-luna'));
+  assert(mixedModelMetadata.markdown.includes('model: gpt-6-luna'));
   assert(mixedModelMetadata.markdown.includes('  model: opus'),
     'top-level model remapping must leave nested metadata unchanged');
   const quotedModelMetadata = api.remapClaudeModel('---\n"model": "opus" # quoted key\n---\n');
   assert.strictEqual(quotedModelMetadata.mappings.length, 1, 'quoted top-level YAML model keys must be remapped');
-  assert(quotedModelMetadata.markdown.includes('"model": "gpt-5.6-sol" # quoted key'));
+  assert(quotedModelMetadata.markdown.includes('"model": "gpt-6.3-astra" # quoted key'));
   for (const model of ['opus[1m]', 'sonnet[1m]', 'opusplan[1m]', 'claude-opus-4-8[1m]', 'best']) {
     const mapped = api.remapClaudeModel(`---\nmodel: ${model}\n---\n`);
     assert.strictEqual(mapped.mappings.length, 1, `${model} should map to a managed OpenAI model`);

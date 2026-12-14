@@ -38,6 +38,10 @@ printf '%s' "$url"
 EOF
 cat > "$fake_bin/brew" <<'EOF'
 #!/usr/bin/env bash
+if [[ "${1:-}" == list ]]; then
+  [[ -z "${FAKE_BREW_LIST:-}" ]] || printf '%s\n' "$FAKE_BREW_LIST"
+  exit 0
+fi
 printf '%s\n' "$*" >> "$FAKE_BREW_LOG"
 EOF
 cat > "$fake_bin/claudex" <<'EOF'
@@ -78,6 +82,23 @@ grep -F "Publish-UpdateLockFile \$compatibilityTemporary (Join-Path \$script:Loc
 
 check_output=$("$root/self-update" --check)
 [[ "$check_output" == *'Claudex 1.3.2 is available'* ]]
+
+# The fixture receipt names the former BeamoINT owner. It must remain a trusted
+# installation, but release lookups always use the canonical BeamoTech
+# repository because the former owner name is no longer controlled.
+FAKE_CURL_CALL_LOG="$temporary/repository-calls.log" "$root/self-update" --check >/dev/null
+grep -Fx 'https://api.github.com/repos/BeamoTech/Claudex/releases/latest' "$temporary/repository-calls.log" >/dev/null
+! grep -F 'BeamoINT' "$temporary/repository-calls.log" >/dev/null
+legacy_receipt=$(cat "$config/install.json")
+jq -c '.repository = "BeamoTech/Claudex"' <<< "$legacy_receipt" > "$config/install.json"
+[[ "$("$root/self-update" --check)" == *'Claudex 1.3.2 is available'* ]]
+jq -c '.repository = "Someone/Claudex"' <<< "$legacy_receipt" > "$config/install.json"
+if "$root/self-update" --check >/dev/null 2>"$temporary/untrusted-repository.err"; then
+  printf '%s\n' 'expected an unknown receipt repository to be rejected' >&2
+  exit 1
+fi
+grep -F 'install receipt names an untrusted release repository' "$temporary/untrusted-repository.err" >/dev/null
+printf '%s\n' "$legacy_receipt" > "$config/install.json"
 jq -e '.currentVersion == "1.3.1" and .availableVersion == "1.3.2" and .failureCount == 0' \
   "$config/update/claudex/state.json" >/dev/null
 
@@ -324,8 +345,15 @@ after_manager_calls=0
 [[ "$after_manager_calls" == "$before_manager_calls" ]]
 rm -rf "$config/update/claudex/lock"
 
-"$root/self-update" --apply >/dev/null
+# A tap added before the move keeps its local beamoint name and is upgraded in
+# place; otherwise the canonical BeamoTech tap is used.
+FAKE_BREW_LIST=$'other/tap/claudex\nbeamoint/tap/claudex' "$root/self-update" --apply >/dev/null
 grep -Fx 'upgrade beamoint/tap/claudex' "$temporary/brew.log" >/dev/null
+jq -c '.version = "1.3.1"' "$config/install.json" > "$config/install.json.tmp"
+mv -f "$config/install.json.tmp" "$config/install.json"
+: > "$temporary/brew.log"
+"$root/self-update" --apply >/dev/null
+grep -Fx 'upgrade beamotech/tap/claudex' "$temporary/brew.log" >/dev/null
 
 # A prerelease is never accepted on the stable channel.
 cat > "$fixtures/release.json" <<'EOF'

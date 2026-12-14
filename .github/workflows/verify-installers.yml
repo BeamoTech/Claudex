@@ -32,7 +32,7 @@ jobs:
           release_ref=$(curl -fsSL \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H 'Accept: application/vnd.github+json' \
-            https://api.github.com/repos/BeamoINT/Claudex/releases/latest | jq -r '.tag_name // empty')
+            https://api.github.com/repos/BeamoTech/Claudex/releases/latest | jq -r '.tag_name // empty')
           version=${release_ref#v}
           [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"

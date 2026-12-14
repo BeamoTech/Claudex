@@ -153,17 +153,19 @@ const resumeCommand = new RegExp(
 );
 
 const modelFooterLabels = [
-  ['/model opusplan', '/model GPT-5.6 Solplan'],
-  ['/model opus', '/model GPT-5.6 Sol'],
-  ['/model gpt-5.6-sol', '/model GPT-5.6 Sol'],
-  ['/model gpt-5.6-terra', '/model GPT-5.6 Terra'],
-  ['/model gpt-5.6-luna', '/model GPT-5.6 Luna'],
+  ['/model opusplan', '/model GPT-6.3 Astraplan'],
+  ['/model opus', '/model GPT-6.3 Astra'],
+  ['/model gpt-6.3-astra', '/model GPT-6.3 Astra'],
+  ['/model gpt-6.2-sol', '/model GPT-6.2 Sol'],
+  ['/model gpt-6.1-terra', '/model GPT-6.1 Terra'],
+  ['/model gpt-6-luna', '/model GPT-6 Luna'],
 ];
 
 const rateLimitMessages = [
-  ['gpt-5.6-sol', 'GPT-5.6 Sol'],
-  ['gpt-5.6-terra', 'GPT-5.6 Terra'],
-  ['gpt-5.6-luna', 'GPT-5.6 Luna'],
+  ['gpt-6.3-astra', 'GPT-6.3 Astra'],
+  ['gpt-6.2-sol', 'GPT-6.2 Sol'],
+  ['gpt-6.1-terra', 'GPT-6.1 Terra'],
+  ['gpt-6-luna', 'GPT-6 Luna'],
 ].flatMap(([model, label]) => {
   const replacement = `Your Codex rate limit for ${label} is exhausted. Run /usage-limit to check when it resets, or sign in to another Codex account.`;
   return [
@@ -194,10 +196,10 @@ function replaceModelFooterLabels(text) {
 function filterClaudexOutput(text) {
   let filtered = replaceModelFooterLabels(withChatGptPlanLabel(text).replace(resumeCommand, 'claudex$1'));
   for (const [phrase, replacement] of [
-    ['Opus Plan Mode', 'GPT-5.6 Solplan'],
-    ['Opus Plan', 'GPT-5.6 Solplan'],
-    ['Opus in plan mode, else Sonnet', 'GPT-5.6 Solplan'],
-    ['Use Opus in plan mode, Sonnet otherwise', 'Use GPT-5.6 Sol in plan mode, GPT-5.6 Terra otherwise'],
+    ['Opus Plan Mode', 'GPT-6.3 Astraplan'],
+    ['Opus Plan', 'GPT-6.3 Astraplan'],
+    ['Opus in plan mode, else Sonnet', 'GPT-6.3 Astraplan'],
+    ['Use Opus in plan mode, Sonnet otherwise', 'Use GPT-6.3 Astra in plan mode, GPT-6.2 Sol otherwise'],
     ...rateLimitMessages,
   ]) {
     filtered = replaceTerminalPhrase(filtered, phrase, replacement);

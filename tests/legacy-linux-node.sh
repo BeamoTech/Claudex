@@ -30,7 +30,7 @@ exit 0
 EOF
 cat > "$config/bin/cliproxyapi" <<'EOF'
 #!/usr/bin/env bash
-if [[ "${1:-}" == -version ]]; then printf '%s\n' 'Version: 7.2.80'; fi
+if [[ "${1:-}" == -version ]]; then printf '%s\n' 'Version: 8.1.27'; fi
 exit 0
 EOF
 chmod +x "$fake_bin/codex" "$fake_bin/claude" "$config/bin/cliproxyapi"

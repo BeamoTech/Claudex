@@ -13,7 +13,7 @@ fake provider commands so it never touches a developer's real sessions.
 | `codex-session*` | Authentication bridge |
 | `usage-limit*` | Detailed and cached quota reporting |
 | `statusline*` | Stable compact footer |
-| `preload.cjs` | Byte preserving Solplan input alias and one shot interactive ChatGPT plan label |
+| `preload.cjs` | Byte preserving Astraplan input alias and one shot interactive ChatGPT plan label |
 | `settings.json`, `env.example` | Reproducible configuration templates |
 | `test.zsh`, `test.ps1`, `test.sh` | Isolated cross platform regressions |
 | `scripts/check-docs.mjs` | Community file and local documentation link validation |
@@ -135,7 +135,7 @@ For a package manager release, also:
 2. verify `npm test` and `./scripts/check-release-artifacts.sh`;
 3. wait for the release assets workflow to publish both archives and
    `SHA256SUMS` from the verified tag;
-4. update and test the BeamoINT Homebrew tap and Scoop bucket with the exact
+4. update and test the BeamoTech Homebrew tap and Scoop bucket with the exact
    release asset hashes;
 5. submit the matching WinGet manifest and link its external review.
 

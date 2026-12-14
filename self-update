@@ -6,7 +6,12 @@ readonly receipt_file="$config_dir/install.json"
 readonly update_dir="$config_dir/update/claudex"
 readonly state_file="$update_dir/state.json"
 readonly lock_dir="$update_dir/lock"
-readonly repository="BeamoINT/Claudex"
+# Releases always come from the canonical repository. Receipts written before
+# the move to BeamoTech name the former BeamoINT owner; accept that spelling as
+# the same installation, but never resolve releases through the old name,
+# which is no longer owned by the project.
+readonly repository="BeamoTech/Claudex"
+readonly legacy_receipt_repository="BeamoINT/Claudex"
 readonly api_url="https://api.github.com/repos/$repository/releases/latest"
 readonly curl_bin="${CLAUDEX_CURL_BIN:-curl}"
 readonly background="${CLAUDEX_UPDATE_BACKGROUND:-0}"
@@ -65,7 +70,8 @@ version_is_newer() {
 
 parse_semver "$current" || fail "install receipt has an invalid stable version: $current"
 case "$method" in homebrew|scoop|winget|archive|git) ;; *) fail "unsupported install method in receipt: $method" ;; esac
-[[ "$receipt_repository" == "$repository" ]] || fail 'install receipt names an untrusted release repository'
+[[ "$receipt_repository" == "$repository" || "$receipt_repository" == "$legacy_receipt_repository" ]] ||
+  fail 'install receipt names an untrusted release repository'
 [[ "$bin_dir" == /* ]] || fail 'install receipt has an invalid launcher directory'
 
 mkdir -p "$update_dir"
@@ -451,7 +457,12 @@ apply_manager_update() {
   case "$method" in
     homebrew)
       command -v brew >/dev/null 2>&1 || fail 'Homebrew is not available; run: brew upgrade claudex'
-      brew upgrade beamoint/tap/claudex
+      # Taps added before the move to BeamoTech keep their local beamoint name.
+      # Upgrade whichever Claudex tap formula is installed; default to the
+      # canonical tap for new installs.
+      candidate=$(brew list --full-name --formula 2>/dev/null |
+        grep -E '^(beamotech|beamoint)/tap/claudex$' | head -n 1 || true)
+      brew upgrade "${candidate:-beamotech/tap/claudex}"
       ;;
     scoop)
       command -v scoop >/dev/null 2>&1 || fail 'Scoop is not available; run: scoop update claudex'

@@ -18,7 +18,12 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
 
-$script:Repository = 'BeamoINT/Claudex'
+# Releases always come from the canonical repository. Receipts written before
+# the move to BeamoTech name the former BeamoINT owner; accept that spelling as
+# the same installation, but never resolve releases through the old name,
+# which is no longer owned by the project.
+$script:Repository = 'BeamoTech/Claudex'
+$script:LegacyReceiptRepository = 'BeamoINT/Claudex'
 $script:ConfigDir = if ($env:CLAUDEX_CONFIG_DIR) { $env:CLAUDEX_CONFIG_DIR } else { Join-Path $env:USERPROFILE '.config\claudex' }
 $script:ReceiptPath = Join-Path $script:ConfigDir 'install.json'
 $script:UpdateDir = Join-Path $script:ConfigDir 'update\claudex'
@@ -553,6 +558,9 @@ function Receive-HttpsFile(
 ) {
     if ($env:CLAUDEX_TEST_MODE -eq '1' -and $env:CLAUDEX_TEST_UPDATE_FIXTURE_DIR) {
         Assert-AllowedUri $Uri
+        if ($env:CLAUDEX_TEST_UPDATE_REQUEST_LOG) {
+            [IO.File]::AppendAllText($env:CLAUDEX_TEST_UPDATE_REQUEST_LOG, "$($Uri.AbsoluteUri)`n", $script:Utf8)
+        }
         $leaf = [IO.Path]::GetFileName($Uri.AbsolutePath)
         if ($leaf -eq 'latest') { $leaf = 'latest.json' }
         $source = Join-Path $env:CLAUDEX_TEST_UPDATE_FIXTURE_DIR $leaf
@@ -624,7 +632,9 @@ function Get-Receipt {
     $receipt = Read-JsonFile $script:ReceiptPath
     if ($null -eq $receipt) { throw "installation receipt is missing: $($script:ReceiptPath)" }
     $repository = Get-PropertyValue $receipt @('repository')
-    if ([string]$repository -cne $script:Repository) { throw 'installation receipt names an untrusted release repository' }
+    if ([string]$repository -cne $script:Repository -and [string]$repository -cne $script:LegacyReceiptRepository) {
+        throw 'installation receipt names an untrusted release repository'
+    }
     $binDir = Get-PropertyValue $receipt @('binDir')
     if ([string]::IsNullOrWhiteSpace([string]$binDir) -or -not [IO.Path]::IsPathRooted([string]$binDir)) {
         throw 'installation receipt does not contain a valid absolute launcher directory'
@@ -940,7 +950,7 @@ function Invoke-ManagerUpdate([string] $Manager, $Receipt, $Release) {
         'homebrew' {
             $command = Get-NativeCommand @('brew.exe', 'brew')
             if (-not $command) { throw 'Homebrew-managed install cannot update because brew is not in PATH' }
-            $formula = Get-ManagerPackage $Receipt 'beamoint/tap/claudex'
+            $formula = Get-ManagerPackage $Receipt 'beamotech/tap/claudex'
             Invoke-BoundedProcess $command @('upgrade', $formula) 900
         }
         'scoop' {

@@ -10,11 +10,11 @@ problem returns on the latest release.
 
 ## Where to ask
 
-- Use [GitHub Discussions](https://github.com/BeamoINT/Claudex/discussions) for
+- Use [GitHub Discussions](https://github.com/BeamoTech/Claudex/discussions) for
   setup questions, ideas, and usage help.
-- Use the [bug report form](https://github.com/BeamoINT/Claudex/issues/new?template=bug_report.yml)
+- Use the [bug report form](https://github.com/BeamoTech/Claudex/issues/new?template=bug_report.yml)
   for reproducible Claudex defects.
-- Use the [feature request form](https://github.com/BeamoINT/Claudex/issues/new?template=feature_request.yml)
+- Use the [feature request form](https://github.com/BeamoTech/Claudex/issues/new?template=feature_request.yml)
   for scoped enhancements.
 - Use the private process in [SECURITY.md](SECURITY.md) for vulnerabilities.
 

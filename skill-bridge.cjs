@@ -684,7 +684,7 @@ function remapClaudeModel(markdown) {
     const [, whitespace, quote, model, suffix] = scalar;
     const normalized = model.toLocaleLowerCase().replace(/\[1m\]$/, '');
     if (!/(?:opus|sonnet|haiku|fable|best)/.test(normalized)) return line;
-    const family = /(?:opus|fable|best)/.test(normalized) ? 'gpt-5.6-sol' : /haiku/.test(normalized) ? 'gpt-5.6-luna' : 'gpt-5.6-terra';
+    const family = /(?:opus|fable|best)/.test(normalized) ? 'gpt-6.3-astra' : /haiku/.test(normalized) ? 'gpt-6-luna' : 'gpt-6.2-sol';
     mappings.push({ from: model, to: family });
     const valueStart = line.length - entry.value.length;
     return `${line.slice(0, valueStart)}${whitespace}${quote}${family}${quote}${suffix}`;

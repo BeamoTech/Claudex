@@ -427,7 +427,7 @@ mkdir -p "$CLAUDEX_CONFIG_DIR/usage-cache/refresh.lock"
 printf '%s\n' "$$ live-token-123" > "$CLAUDEX_CONFIG_DIR/usage-cache/refresh.lock/owner-pid"
 printf '%s\n' "$(( $(date +%s) - 121 ))" > "$CLAUDEX_CONFIG_DIR/usage-cache/last-attempt"
 statusline_refresh_exit="$tmp/statusline-refresh.exit"
-printf '%s\n' '{"session_id":"lock-test","model":{"id":"gpt-5.6-sol"},"context_window":{"used_percentage":1}}' | \
+printf '%s\n' '{"session_id":"lock-test","model":{"id":"gpt-6.3-astra"},"context_window":{"used_percentage":1}}' | \
   CLAUDEX_TEST_MODE=1 CLAUDEX_TEST_USAGE_REFRESH_EXIT_FILE="$statusline_refresh_exit" \
   CLAUDE_CONFIG_DIR="$CLAUDEX_CONFIG_DIR" CLAUDEX_USAGE_LIMIT_BIN="$root/usage-limit" "$root/statusline" >/dev/null
 [[ -d "$CLAUDEX_CONFIG_DIR/usage-cache/refresh.lock" ]]
@@ -650,7 +650,7 @@ mkdir -p "$status_cache"
 for index in {1..140}; do printf '%s\n' 1 > "$status_cache/session-$index"; done
 printf '%s\n' 1 > "$status_cache/expired-session"
 touch -t 202001010000 "$status_cache/expired-session"
-printf '%s\n' '{"session_id":"current-session","model":{"id":"gpt-5.6-sol"},"context_window":{"used_percentage":2}}' | \
+printf '%s\n' '{"session_id":"current-session","model":{"id":"gpt-6.3-astra"},"context_window":{"used_percentage":2}}' | \
   CLAUDEX_USAGE_DISPLAY=off CLAUDE_CONFIG_DIR="$CLAUDEX_CONFIG_DIR" "$root/statusline" >/dev/null
 status_count=$(find "$status_cache" -maxdepth 1 -type f ! -name '.context.tmp.*' | wc -l | tr -d ' ')
 (( status_count <= 128 ))

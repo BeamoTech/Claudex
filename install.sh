@@ -53,7 +53,7 @@ readonly self_update_target="$config_dir/self-update"
 readonly install_receipt_target="$config_dir/install.json"
 readonly proxy_config_target="$config_dir/cliproxyapi.yaml"
 readonly launcher_target="$bin_dir/claudex"
-readonly proxy_version="7.2.80"
+readonly proxy_version="8.1.27"
 readonly proxy_port="${CLAUDEX_PROXY_PORT:-8318}"
 readonly skip_deps="${CLAUDEX_SKIP_DEPENDENCY_INSTALL:-0}"
 readonly skip_service="${CLAUDEX_SKIP_SERVICE_START:-0}"
@@ -459,10 +459,10 @@ proxy_asset_details() {
     *) fail "unsupported CPU architecture: $(uname -m)" ;;
   esac
   case "${os}_${arch}" in
-    darwin_aarch64) checksum=7b13a17670a7d24318e3d6a3f24ff38696cf23ab44894fc93fbd53fbb68dfda6 ;;
-    darwin_amd64) checksum=e442331bf90e908adac1da0b5536c360318dd95708f21423705ed0ae6d311fcc ;;
-    linux_aarch64) checksum=c86b709019e6a86ca068772a1ec6f528f314030076163655789f8243be928549 ;;
-    linux_amd64) checksum=6c973562831c4ace016b057708ccb6529ba88af93fe67841ed109b81fe030b9a ;;
+    darwin_aarch64) checksum=04b2f0fba8ee619fb6b4cd23322c590f2396328282697a599d7a55eb3b21874d ;;
+    darwin_amd64) checksum=53ee6c815cd6795a9a2e7e9ed1259e711362629a406cfb7e7fc05bd2fd8aacf8 ;;
+    linux_aarch64) checksum=95752c449c7dc7d7c25ffd32ec1930e6e693b906db568c04920ab6134edc56d9 ;;
+    linux_amd64) checksum=ea650c0354225ad82502e95175d5c78eb03cb5ab50136b196b06cbaa3ee5a549 ;;
   esac
   printf '%s %s %s\n' "$os" "$arch" "$checksum"
 }
@@ -534,6 +534,14 @@ elif ! node_is_compatible && [[ "${CLAUDEX_INSTALL_METHOD:-}" == archive && -r "
   # an existing installation to acquire the newly required bridge runtime so
   # releases predating skill compatibility do not get stuck in a rollback loop.
   install_node
+fi
+
+# Archive self updates skip third party dependency installs, but this release
+# pins the managed compatibility service. Refresh an existing managed copy so a
+# new pin never leaves the previous binary running new launchers.
+if [[ "$skip_deps" == 1 && -e "$managed_proxy" ]] && ! managed_proxy_is_current; then
+  command -v curl >/dev/null 2>&1 || fail 'curl is required to refresh the compatibility service'
+  install_proxy
 fi
 
 for required_command in jq codex claude; do
@@ -642,7 +650,7 @@ install_version=$(jq -r '.version' "$root/package.json")
 [[ "$install_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'package.json contains an invalid Claudex version'
 receipt_tmp=$(mktemp "$config_dir/install.json.tmp.XXXXXX")
 jq -n --arg version "$install_version" --arg method "$install_method" --arg binDir "$bin_dir" \
-  '{schema: 1, version: $version, method: $method, binDir: $binDir, repository: "BeamoINT/Claudex"}' > "$receipt_tmp"
+  '{schema: 1, version: $version, method: $method, binDir: $binDir, repository: "BeamoTech/Claudex"}' > "$receipt_tmp"
 chmod 600 "$receipt_tmp"
 mv -f "$receipt_tmp" "$install_receipt_target"
 receipt_tmp=""

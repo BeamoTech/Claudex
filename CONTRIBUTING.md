@@ -5,19 +5,19 @@ reports, documentation fixes, tests, design discussion, and focused code
 changes are all welcome.
 
 By participating, you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
-General questions belong in [GitHub Discussions](https://github.com/BeamoINT/Claudex/discussions),
+General questions belong in [GitHub Discussions](https://github.com/BeamoTech/Claudex/discussions),
 confirmed bugs and feature proposals belong in
-[GitHub Issues](https://github.com/BeamoINT/Claudex/issues), and vulnerabilities
+[GitHub Issues](https://github.com/BeamoTech/Claudex/issues), and vulnerabilities
 must be reported through the private process in [SECURITY.md](SECURITY.md).
 
 ## Find a contribution
 
-- Browse [`good first issue`](https://github.com/BeamoINT/Claudex/labels/good%20first%20issue)
+- Browse [`good first issue`](https://github.com/BeamoTech/Claudex/labels/good%20first%20issue)
   for narrow tasks with a known approach.
-- Browse [`help wanted`](https://github.com/BeamoINT/Claudex/labels/help%20wanted)
+- Browse [`help wanted`](https://github.com/BeamoTech/Claudex/labels/help%20wanted)
   for work where maintainer guidance is available.
 - Improve documentation through the
-  [documentation issue form](https://github.com/BeamoINT/Claudex/issues/new?template=documentation.yml).
+  [documentation issue form](https://github.com/BeamoTech/Claudex/issues/new?template=documentation.yml).
 - Read the [roadmap](ROADMAP.md) and start an Ideas discussion before building a
   large or cross cutting feature.
 
@@ -127,4 +127,4 @@ substantial automated assistance in the pull request when it affects review,
 and provide the same tests and reasoning expected for manually written code.
 Accepted contributions are credited through Git history, release notes when
 user visible, and the repository's
-[contributors page](https://github.com/BeamoINT/Claudex/graphs/contributors).
+[contributors page](https://github.com/BeamoTech/Claudex/graphs/contributors).

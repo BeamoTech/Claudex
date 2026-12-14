@@ -90,7 +90,7 @@ Claudex applies only the compatibility adaptations that are necessary:
   becomes Claude Code `disable-model-invocation: true` while explicit
   invocation remains available.
 - Claude skill model pins using Opus, Fable, Best, Sonnet, or Haiku family IDs,
-  including `[1m]` selectors, map to Sol, Sol, Sol, Terra, or Luna for bridged
+  including `[1m]` selectors, map to Astra, Astra, Astra, Sol, or Luna for bridged
   personal, legacy command, and plugin sources. Native project skills remain
   source exact; Claudex's Claude family runtime aliases still route their
   requests through the Codex/OpenAI gateway.

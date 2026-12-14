@@ -21,7 +21,7 @@ User
   `-- Fableplan route
         native Fable read only planner
              -> validated plan text in private temporary file
-             -> isolated managed Terra implementer
+             -> isolated managed Sol implementer
 ```
 
 Each running process belongs to one provider route. Native Claude and managed
@@ -29,7 +29,7 @@ GPT processes can run concurrently, but their provider environments,
 credentials, profiles, sessions, and billing contexts are never combined.
 
 The preload module runs inside Claude Code's JavaScript runtime only for Claudex
-sessions backed by GPT models. It translates the exact `/model solplan` input alias
+sessions backed by GPT models. It translates the exact `/model astraplan` and `/model solplan` input aliases
 and performs one width preserving replacement of Claude Code's hardcoded
 startup billing field with the account bound ChatGPT plan label. The native
 stdout writer is restored before the next fullscreen frame; stderr, print
@@ -45,9 +45,9 @@ native argument control.
 Fableplan enters a small coordinator before either provider starts. It launches
 Fable through the native route with read only tools and captures a bounded plan
 in a fresh private workspace. A nonempty valid UTF-8 plan without NUL bytes is
-then exposed to a new Terra process through that workspace. Terra
+then exposed to a new Sol process through that workspace. Sol
 receives an explicit instruction to treat the plan as untrusted guidance. If
-the planner fails or validation fails, Terra does not start. Cleanup removes
+the planner fails or validation fails, Sol does not start. Cleanup removes
 the plan file and workspace after completion or interruption.
 
 ## Components
@@ -59,7 +59,7 @@ the plan file and workspace after completion or interruption.
 | Auth bridge | `codex-session` | `codex-session.ps1` | Validate Codex login and atomically synchronize the minimum credential fields |
 | Usage helper | `usage-limit` | `usage-limit.ps1` | Fetch, sanitize, cache, and display usage limits |
 | Status line | `statusline` | `statusline.ps1` | Render model, effort, stable context, and cached usage status |
-| Terminal preload | `preload.cjs` | shared | Translate Solplan input and replace only the interactive startup billing field without modifying Claude Code or machine output |
+| Terminal preload | `preload.cjs` | shared | Translate Astraplan input and replace only the interactive startup billing field without modifying Claude Code or machine output |
 | Skill bridge | `skill-bridge.cjs` | shared | Discover existing Claude and Codex skills, preserve project scope, adapt provider specific policy/model metadata, and build an immutable private overlay |
 | Settings template | `settings.json` | shared | Provide isolated default Claude Code settings |
 

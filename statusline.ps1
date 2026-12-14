@@ -208,19 +208,23 @@ if ($usageDisplay -ne 'off' -and (Test-Path -LiteralPath $usageHelper -PathType 
 $usageSummary = ConvertTo-TerminalSafeText $usageSummary
 
 $modelName = switch -Wildcard ($modelId) {
+    'gpt-6.3-astra' { 'GPT-6.3 Astra'; break }
+    'gpt-6.2-sol' { 'GPT-6.2 Sol'; break }
+    'gpt-6.1-terra' { 'GPT-6.1 Terra'; break }
+    'gpt-6-luna' { 'GPT-6 Luna'; break }
     'gpt-5.6-sol' { 'GPT-5.6 Sol'; break }
     'gpt-5.6-terra' { 'GPT-5.6 Terra'; break }
     'gpt-5.6-luna' { 'GPT-5.6 Luna'; break }
-    'claude-fable-*' { 'GPT-5.6 Sol'; break }
-    'claude-opus-*' { 'GPT-5.6 Sol'; break }
-    'claude-sonnet-*' { 'GPT-5.6 Terra'; break }
-    'claude-haiku-*' { 'GPT-5.6 Luna'; break }
+    'claude-fable-*' { 'GPT-6.3 Astra'; break }
+    'claude-opus-*' { 'GPT-6.3 Astra'; break }
+    'claude-sonnet-*' { 'GPT-6.2 Sol'; break }
+    'claude-haiku-*' { 'GPT-6 Luna'; break }
     default {
         switch -Wildcard ($displayName) {
-            '*Fable*' { 'GPT-5.6 Sol'; break }
-            '*Opus*' { 'GPT-5.6 Sol'; break }
-            '*Sonnet*' { 'GPT-5.6 Terra'; break }
-            '*Haiku*' { 'GPT-5.6 Luna'; break }
+            '*Fable*' { 'GPT-6.3 Astra'; break }
+            '*Opus*' { 'GPT-6.3 Astra'; break }
+            '*Sonnet*' { 'GPT-6.2 Sol'; break }
+            '*Haiku*' { 'GPT-6 Luna'; break }
             default { if ($modelId) { $modelId } elseif ($displayName) { $displayName } else { 'Unknown model' } }
         }
     }
@@ -235,7 +239,9 @@ if (-not $selectedModelMode) {
         } catch { }
     }
 }
-if ($selectedModelMode -eq 'solplan') { $modelName = 'GPT-5.6 Solplan' }
+# The plan route alternates between Astra and Sol. After a mid-session /model
+# switch to another model, show that model instead of a stale plan label.
+if ($selectedModelMode -eq 'solplan' -and $modelName -in @('GPT-6.3 Astra', 'GPT-6.2 Sol')) { $modelName = 'GPT-6.3 Astraplan' }
 $modelName = ConvertTo-TerminalSafeLabel $modelName
 
 $statuslineColumns = 0

@@ -164,10 +164,10 @@ assert.deepEqual(
 // survive it. Only the known malformed no-ESC SGR token is discarded.
 assert.equal(
   filterClaudexOutput('\x1b[31m/model opus\x1b[0m normal'),
-  '\x1b[31m/model GPT-5.6 Sol\x1b[0m normal',
+  '\x1b[31m/model GPT-6.3 Astra\x1b[0m normal',
 );
-assert.equal(filterClaudexOutput('/model opus[1m normal'), '/model GPT-5.6 Sol normal');
-assert.equal(filterClaudexOutput('Opus Plan Mode'), 'GPT-5.6 Solplan');
+assert.equal(filterClaudexOutput('/model opus[1m normal'), '/model GPT-6.3 Astra normal');
+assert.equal(filterClaudexOutput('Opus Plan Mode'), 'GPT-6.3 Astraplan');
 assert.equal(filterClaudexOutput('· API Usage Billing'), '· ChatGPT');
 assert.equal(chatGptPlanLabel('ChatGPT Pro'), 'ChatGPT Pro');
 assert.equal(chatGptPlanLabel('ChatGPT Pro\x1b[2J'), 'ChatGPT');

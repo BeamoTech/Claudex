@@ -56,14 +56,14 @@ For the simplest verified source installation on macOS, Linux, or WSL:
 ```bash
 curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
   --output /tmp/claudex-bootstrap.sh \
-  https://raw.githubusercontent.com/BeamoINT/Claudex/main/bootstrap.sh
+  https://raw.githubusercontent.com/BeamoTech/Claudex/main/bootstrap.sh
 bash /tmp/claudex-bootstrap.sh
 ```
 
 Windows PowerShell:
 
 ```powershell
-Invoke-WebRequest -UseBasicParsing https://raw.githubusercontent.com/BeamoINT/Claudex/main/bootstrap.ps1 -OutFile "$env:TEMP\claudex-bootstrap.ps1"
+Invoke-WebRequest -UseBasicParsing https://raw.githubusercontent.com/BeamoTech/Claudex/main/bootstrap.ps1 -OutFile "$env:TEMP\claudex-bootstrap.ps1"
 powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\claudex-bootstrap.ps1"
 ```
 
@@ -73,14 +73,14 @@ then runs the platform installer. To inspect the installable runtime or obtain
 a complete contributor checkout, choose the appropriate method:
 
 1. Download the platform release archive from the
-   [latest release](https://github.com/BeamoINT/Claudex/releases/latest) and
+   [latest release](https://github.com/BeamoTech/Claudex/releases/latest) and
    extract it to inspect or run the shipped installer and runtime files. Release
    archives intentionally omit the repository's tests, CI configuration, and
    maintainer only development files.
 2. Clone the complete repository for development, tests, or contributions:
 
    ```bash
-   git clone https://github.com/BeamoINT/Claudex.git
+   git clone https://github.com/BeamoTech/Claudex.git
    cd Claudex
    ```
 
@@ -156,8 +156,8 @@ claudex --doctor
 claudex --usage-limit
 ```
 
-`--doctor` must report a healthy loopback proxy and advertise Sol, Terra, and
-Luna. If the account does not provide one of those models, Claudex exits with
+`--doctor` must report a healthy loopback proxy and advertise Astra, Sol, Terra,
+and Luna. If the account does not provide one of those models, Claudex exits with
 an actionable error instead of silently substituting a model.
 
 Native Claude selectors use the caller owned Claude Code profile and do not

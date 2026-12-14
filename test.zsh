@@ -73,7 +73,7 @@ if [[ -n "${FAKE_ONLY_MODEL:-}" ]]; then
   printf '{"data":[{"id":"%s"}]}\n' "$FAKE_ONLY_MODEL"
   exit
 fi
-printf '%s\n' '{"data":[{"id":"gpt-5.6-sol"},{"id":"gpt-5.6-terra"},{"id":"gpt-5.6-luna"}]}'
+printf '%s\n' '{"data":[{"id":"gpt-6.3-astra"},{"id":"gpt-6.2-sol"},{"id":"gpt-6.1-terra"},{"id":"gpt-6-luna"}]}'
 EOF
 cat > "$tmp/bin/claude" <<'EOF'
 #!/usr/bin/env bash
@@ -379,7 +379,7 @@ managed_preload="--preload $tmp/home/.config/claudex/preload.cjs"
 native_claude_output=$(HOME="$tmp/home" PATH="$tmp/bin:$PATH" CLAUDEX_NODE_BIN=/missing/node \
   CLAUDEX_CLAUDE_CONFIG_DIR="$native_claude_profile" CLAUDE_CONFIG_DIR=/managed/profile \
   ANTHROPIC_BASE_URL=https://managed.invalid ANTHROPIC_AUTH_TOKEN=managed-secret \
-  ANTHROPIC_DEFAULT_OPUS_MODEL=gpt-5.6-sol CLAUDE_CODE_AUTO_MODE_MODEL=gpt-5.6-terra \
+  ANTHROPIC_DEFAULT_OPUS_MODEL=gpt-6.3-astra CLAUDE_CODE_AUTO_MODE_MODEL=gpt-6.2-sol \
   CLAUDEX_INTERACTIVE_TUI=1 CLAUDEX_MANAGED_SESSION=1 BUN_OPTIONS="$managed_preload --preload /user/preload.cjs" \
   "$root/claudex" claude native-test 'arg with spaces')
 [[ "$native_claude_output" == *'ARGC=2'* && "$native_claude_output" == *'ARGS=native-test arg with spaces'* ]]
@@ -576,10 +576,10 @@ interactive_auth_output=$(
     CLAUDEX_CODEX_SESSION_HELPER="$auth_recovery_helper" \
     CLAUDEX_TEST_AUTH_RECOVERY_LOG="$auth_recovery_log" CLAUDEX_TEST_AUTH_RECOVERY_MARKER="$auth_recovery_marker" \
     CLAUDEX_TEST_TTY_INPUT=1 CLAUDEX_TEST_TTY_OUTPUT=1 \
-    "$root/claudex" --terra auth-recovery-test 2>&1
+    "$root/claudex" --sol auth-recovery-test 2>&1
 )
 [[ "$interactive_auth_output" == *'Codex sign-in is required. Opening the official Codex browser login'* ]]
-[[ "$interactive_auth_output" == *'AUTO=gpt-5.6-terra'* ]]
+[[ "$interactive_auth_output" == *'AUTO=gpt-6.2-sol'* ]]
 [[ "$(grep -c '^sync$' "$auth_recovery_log")" == 2 ]]
 [[ "$(grep -c '^login$' "$auth_recovery_log")" == 1 ]]
 
@@ -589,7 +589,7 @@ if noninteractive_auth_output=$(
     CLAUDEX_SKIP_AUTH_WATCHER=1 CLAUDEX_SKIP_PROXY_WATCHER=1 \
     CLAUDEX_CODEX_SESSION_HELPER="$auth_recovery_helper" \
     CLAUDEX_TEST_AUTH_RECOVERY_LOG="$auth_recovery_log" CLAUDEX_TEST_AUTH_RECOVERY_MARKER="$auth_recovery_marker" \
-    "$root/claudex" --terra auth-recovery-test 2>&1
+    "$root/claudex" --sol auth-recovery-test 2>&1
 ); then
   printf '%s\n' 'expected noninteractive Codex auth failure to remain prompt-free' >&2
   exit 1
@@ -606,7 +606,7 @@ if ci_auth_output=$(
     CLAUDEX_CODEX_SESSION_HELPER="$auth_recovery_helper" \
     CLAUDEX_TEST_AUTH_RECOVERY_LOG="$auth_recovery_log" CLAUDEX_TEST_AUTH_RECOVERY_MARKER="$auth_recovery_marker" \
     CLAUDEX_TEST_TTY_INPUT=1 CLAUDEX_TEST_TTY_OUTPUT=1 \
-    "$root/claudex" --terra auth-recovery-test 2>&1
+    "$root/claudex" --sol auth-recovery-test 2>&1
 ); then
   printf '%s\n' 'expected CI Codex auth failure to remain prompt-free' >&2
   exit 1
@@ -627,14 +627,14 @@ jq -e '
   and .permissions.defaultMode == "auto"
   and (.autoMode | not)
   and .autoCompactEnabled == true
-  and .autoCompactWindow == 280000
+  and .autoCompactWindow == 200000
   and .precomputeCompactionEnabled == true
   and .verbose == false
   and .tui == "fullscreen"
   and (.modelOverrides | not)
-  and (.availableModels | index("gpt-5.6-sol") != null)
-  and (.availableModels | index("gpt-5.6-terra") != null)
-  and (.availableModels | index("gpt-5.6-luna") != null)
+  and (.availableModels | index("gpt-6.3-astra") != null)
+  and (.availableModels | index("gpt-6.2-sol") != null)
+  and (.availableModels | index("gpt-6-luna") != null)
   and (.availableModels | index("opusplan") != null)
   and .statusLine.command == "__CLAUDEX_STATUSLINE_COMMAND__"
   and (.env | not)
@@ -674,43 +674,50 @@ jq '.autoMode = {
   }' \
   "$tmp/home/.config/claudex/settings.json" > "$tmp/custom-auto-mode-settings.json"
 mv "$tmp/custom-auto-mode-settings.json" "$tmp/home/.config/claudex/settings.json"
-default_output=$(run_wrapper --terra test-prompt)
+default_output=$(run_wrapper --sol test-prompt)
 state_file="$tmp/home/.config/claudex/.claude.json"
 jq -e '
-  any(.additionalModelOptionsCache[]?; .value == "gpt-5.6-sol" and .label == "GPT-5.6 Sol")
-  and any(.additionalModelOptionsCache[]?; .value == "gpt-5.6-terra" and .label == "GPT-5.6 Terra")
-  and any(.additionalModelOptionsCache[]?; .value == "gpt-5.6-luna" and .label == "GPT-5.6 Luna")
-  and any(.additionalModelOptionsCache[]?; .value == "opusplan" and .label == "GPT-5.6 Solplan")
+  any(.additionalModelOptionsCache[]?; .value == "gpt-6.3-astra" and .label == "GPT-6.3 Astra")
+  and any(.additionalModelOptionsCache[]?; .value == "gpt-6.2-sol" and .label == "GPT-6.2 Sol")
+  and any(.additionalModelOptionsCache[]?; .value == "gpt-6.1-terra" and .label == "GPT-6.1 Terra")
+  and any(.additionalModelOptionsCache[]?; .value == "gpt-6-luna" and .label == "GPT-6 Luna")
+  and any(.additionalModelOptionsCache[]?; .value == "opusplan" and .label == "GPT-6.3 Astraplan")
 ' "$state_file" >/dev/null
-jq '.additionalModelOptionsCache += [{"value":"gpt-5.6-sol","label":"GPT-5.6 Sol","description":"stale duplicate"}]' \
+jq '.additionalModelOptionsCache += [{"value":"gpt-6.3-astra","label":"GPT-6.3 Astra","description":"stale duplicate"}]' \
   "$state_file" > "$tmp/duplicated-model-cache.json"
 mv "$tmp/duplicated-model-cache.json" "$state_file"
 run_wrapper --version >/dev/null
-jq -e '[.additionalModelOptionsCache[] | select(.value == "gpt-5.6-sol")] as $sol
+jq -e '[.additionalModelOptionsCache[] | select(.value == "gpt-6.3-astra")] as $sol
   | ($sol | length) == 1
-  and $sol[0].description == "Frontier capability for planning and the hardest engineering work"' \
+  and $sol[0].description == "Most capable model for planning and the hardest engineering work"' \
   "$state_file" >/dev/null
-[[ "$default_output" == *'AUTO=gpt-5.6-terra'* ]]
-[[ "$default_output" == *'BG=gpt-5.6-luna'* ]]
+# Releases before GPT-6 seeded GPT-5.6 picker rows; they must not linger.
+jq '.additionalModelOptionsCache += [{"value":"gpt-5.6-sol","label":"GPT-5.6 Sol","description":"retired"},{"value":"gpt-5.6-luna","label":"GPT-5.6 Luna","description":"retired"}]' \
+  "$state_file" > "$tmp/retired-model-cache.json"
+mv "$tmp/retired-model-cache.json" "$state_file"
+run_wrapper --version >/dev/null
+jq -e '[.additionalModelOptionsCache[]? | select(.value | startswith("gpt-5.6-"))] | length == 0' "$state_file" >/dev/null
+[[ "$default_output" == *'AUTO=gpt-6.2-sol'* ]]
+[[ "$default_output" == *'BG=gpt-6-luna'* ]]
 [[ "$default_output" == *$'SUBAGENT=\n'* ]]
 [[ "$default_output" == *'ADDITIONAL_CLAUDE_MD=1'* ]]
 [[ "$default_output" == *'INSTRUCTION_BRIDGE=on'* ]]
 [[ "$default_output" == *'CONCURRENCY=3'* ]]
 [[ "$default_output" == *'RETRIES=15'* ]]
-[[ "$default_output" == *'CONTEXT=400000'* ]]
-[[ "$default_output" == *'COMPACT=280000'* ]]
+[[ "$default_output" == *'CONTEXT=272000'* ]]
+[[ "$default_output" == *'COMPACT=200000'* ]]
 [[ "$default_output" == *'NO_FLICKER=1'* ]]
 [[ "$default_output" == *'ACCESSIBILITY=1'* ]]
 [[ "$default_output" == *'DISABLE_1M=1'* ]]
-[[ "$default_output" == *'OPUS=gpt-5.6-sol'* ]]
-[[ "$default_output" == *'OPUS_NAME=GPT-5.6 Sol'* ]]
-[[ "$default_output" == *'FABLE=gpt-5.6-sol'* ]]
-[[ "$default_output" == *'FABLE_NAME=GPT-5.6 Sol'* ]]
+[[ "$default_output" == *'OPUS=gpt-6.3-astra'* ]]
+[[ "$default_output" == *'OPUS_NAME=GPT-6.3 Astra'* ]]
+[[ "$default_output" == *'FABLE=gpt-6.3-astra'* ]]
+[[ "$default_output" == *'FABLE_NAME=GPT-6.3 Astra'* ]]
 [[ "$default_output" == *'BASE=http://127.0.0.1:8318'* ]]
 [[ "$default_output" == *"BUN=--preload $tmp/home/.config/claudex/preload.cjs"* ]]
 [[ "$default_output" == *$'INTERACTIVE=\n'* ]]
 [[ "$default_output" == *'--permission-mode auto'* ]]
-[[ "$default_output" == *'--model gpt-5.6-terra'* ]]
+[[ "$default_output" == *'--model gpt-6.2-sol'* ]]
 [[ "$default_output" == *'--add-dir '*'/skill-bridge/generations/'* ]]
 [[ "$default_output" == *'--plugin-dir '*'/claudex-codex-skill-references'* ]]
 [[ "$default_output" == *'Do not spawn or delegate to additional agents'* ]]
@@ -722,16 +729,16 @@ jq -e '[.additionalModelOptionsCache[] | select(.value == "gpt-5.6-sol")] as $so
 [[ "$default_output" == *'Ask as few questions as possible'* ]]
 [[ "$default_output" == *'Never repeat a question the user already answered'* ]]
 [[ "$default_output" == *'Do not call EnterPlanMode'* ]]
-[[ "$default_output" == *'"Terra (high)"'* ]]
+[[ "$default_output" == *'"Sol (high)"'* ]]
 [[ "$default_output" == *'"Luna (medium)"'* ]]
-[[ "$default_output" == *'Terra (high) - Audit JSON parser bugs'* ]]
+[[ "$default_output" == *'Sol (high) - Audit JSON parser bugs'* ]]
 [[ "$default_output" != *'"claudex-deep"'* ]]
 [[ "$default_output" != *'"claudex-builder"'* ]]
 [[ "$default_output" != *'"claudex-fast"'* ]]
-[[ "$default_output" == *'Sol capacity is reserved for the leader'* ]]
+[[ "$default_output" == *'Astra capacity is reserved for the leader'* ]]
 [[ "$default_output" == *'Create a native Agent Team only when the user explicitly requests one'* ]]
 [[ "$default_output" == *'outside an explicitly requested native Agent Team'* ]]
-[[ "$default_output" != *'"model":"gpt-5.6-sol"'* ]]
+[[ "$default_output" != *'"model":"gpt-6.3-astra"'* ]]
 
 managed_provider_output=$(CLAUDE_CODE_USE_BEDROCK=1 CLAUDE_CODE_USE_VERTEX=1 CLAUDE_CODE_USE_FOUNDRY=1 \
   ANTHROPIC_BEDROCK_BASE_URL=https://bedrock.invalid ANTHROPIC_VERTEX_BASE_URL=https://vertex.invalid \
@@ -770,11 +777,11 @@ if CLAUDEX_PROXY_URL=http://proxy.example.test CLAUDEX_ALLOW_REMOTE_PROXY=1 run_
   exit 1
 fi
 
-interactive_wrapper_output=$(CLAUDEX_TEST_TTY_OUTPUT=1 run_wrapper --terra interactive-render-test)
+interactive_wrapper_output=$(CLAUDEX_TEST_TTY_OUTPUT=1 run_wrapper --sol interactive-render-test)
 [[ "$interactive_wrapper_output" == *'INTERACTIVE=1'* ]]
 [[ "$interactive_wrapper_output" == *'CHATGPT_PLAN=ChatGPT Pro'* ]]
 printf '%s\n' '{malformed' > "$tmp/home/.config/claudex/usage-cache/limits.json"
-repaired_plan_output=$(CLAUDEX_TEST_TTY_OUTPUT=1 run_wrapper --terra repaired-plan-cache-test)
+repaired_plan_output=$(CLAUDEX_TEST_TTY_OUTPUT=1 run_wrapper --sol repaired-plan-cache-test)
 [[ "$repaired_plan_output" == *'CHATGPT_PLAN=ChatGPT Pro'* ]]
 jq -e '.plan_type == "pro"' "$tmp/home/.config/claudex/usage-cache/limits.json" >/dev/null
 
@@ -817,7 +824,7 @@ jq -e '
     and contains("Claudex scoped private development transfer exception:")
     and contains("public destination") and contains("credentials or secrets") and contains("different host")))
 ' "$tmp/home/.config/claudex/settings.json" >/dev/null
-FAKE_AUTO_MODE_DEFAULT_VERSION=2 run_wrapper --terra test-prompt >/dev/null
+FAKE_AUTO_MODE_DEFAULT_VERSION=2 run_wrapper --sol test-prompt >/dev/null
 jq -e '
   (.autoMode.allow | index("Default allow rule") == null)
   and (.autoMode.allow | index("Updated default allow rule") != null)
@@ -1100,7 +1107,7 @@ done
 state=$(<"$FAKE_PROXY_HEALTH_STATE")
 case "$state" in
   healthy)
-    printf '%s\n' '{"data":[{"id":"gpt-5.6-sol"},{"id":"gpt-5.6-terra"},{"id":"gpt-5.6-luna"}]}' > "$output"
+    printf '%s\n' '{"data":[{"id":"gpt-6.3-astra"},{"id":"gpt-6.2-sol"},{"id":"gpt-6.1-terra"},{"id":"gpt-6-luna"}]}' > "$output"
     printf '%s' 200
     ;;
   unauthorized) printf '%s\n' '{}' > "$output"; printf '%s' 401 ;;
@@ -1188,17 +1195,38 @@ fi
 
 auto_output=$(run_wrapper --auto --luna test-prompt)
 [[ "$auto_output" == *'--permission-mode auto'* ]]
-[[ "$auto_output" == *'--model gpt-5.6-luna'* ]]
-configured_model_output=$(CLAUDEX_MODEL=gpt-5.6-luna run_wrapper test-prompt)
-[[ "$configured_model_output" == *'--model gpt-5.6-luna'* ]]
-configured_model_override=$(CLAUDEX_MODEL=gpt-5.6-luna run_wrapper --terra test-prompt)
-[[ "$configured_model_override" == *'--model gpt-5.6-terra'* ]]
+[[ "$auto_output" == *'--model gpt-6-luna'* ]]
+configured_model_output=$(CLAUDEX_MODEL=gpt-6-luna run_wrapper test-prompt)
+[[ "$configured_model_output" == *'--model gpt-6-luna'* ]]
+configured_model_override=$(CLAUDEX_MODEL=gpt-6-luna run_wrapper --sol test-prompt)
+[[ "$configured_model_override" == *'--model gpt-6.2-sol'* ]]
 if CLAUDEX_MODEL=claude-sonnet-5 run_wrapper test-prompt >/dev/null 2>&1; then
   printf '%s\n' 'expected invalid default model to fail before proxy startup' >&2
   exit 1
 fi
+default_model_output=$(run_wrapper test-prompt)
+[[ "$default_model_output" == *'--model gpt-6.3-astra'* ]]
+astra_output=$(run_wrapper --astra test-prompt)
+[[ "$astra_output" == *'--model gpt-6.3-astra'* ]]
+terra_output=$(run_wrapper --terra test-prompt)
+[[ "$terra_output" == *'--model gpt-6.1-terra'* ]]
+astraplan_output=$(run_wrapper --astraplan test-prompt)
+[[ "$astraplan_output" == *'--model opusplan'* ]]
+[[ "$astraplan_output" == *'MODEL_MODE=solplan'* ]]
+retired_model_output=$(CLAUDEX_MODEL=gpt-5.6-sol CLAUDEX_AUTO_MODE_MODEL=gpt-5.6-terra \
+  CLAUDEX_BACKGROUND_MODEL=gpt-5.6-luna run_wrapper test-prompt 2>&1)
+[[ "$retired_model_output" == *'--model gpt-6.3-astra'* ]]
+[[ "$retired_model_output" == *'AUTO=gpt-6.2-sol'* ]]
+[[ "$retired_model_output" == *'BG=gpt-6-luna'* ]]
+[[ "$retired_model_output" == *'CLAUDEX_MODEL=gpt-5.6-sol is retired; using gpt-6.3-astra.'* ]]
+[[ "$retired_model_output" == *'CLAUDEX_BACKGROUND_MODEL=gpt-5.6-luna is retired; using gpt-6-luna.'* ]]
+if retired_forwarded_output=$(run_wrapper --model gpt-5.6-terra test-prompt 2>&1); then
+  printf '%s\n' 'retired explicit --model unexpectedly launched' >&2
+  exit 1
+fi
+[[ "$retired_forwarded_output" == *'--model gpt-5.6-terra is retired; use --model gpt-6.2-sol.'* ]]
 
-ultracode_output=$(run_wrapper --ultracode --sol test-prompt)
+ultracode_output=$(run_wrapper --ultracode --astra test-prompt)
 [[ "$ultracode_output" == *'MODE=ultracode'* ]]
 [[ "$ultracode_output" == *'--effort xhigh'* ]]
 [[ "$ultracode_output" == *'"ultracode":true'* ]]
@@ -1208,19 +1236,19 @@ max_output=$(run_wrapper --max-effort test-prompt)
 [[ "$max_output" == *'MODE=max'* ]]
 [[ "$max_output" == *'--effort max'* ]]
 
-explicit_forwarded_model=$(run_wrapper --model gpt-5.6-luna test-prompt)
-[[ "$explicit_forwarded_model" == *'--model gpt-5.6-luna test-prompt'* ]]
-[[ "$explicit_forwarded_model" != *'--model gpt-5.6-luna --model gpt-5.6-luna'* ]]
+explicit_forwarded_model=$(run_wrapper --model gpt-6-luna test-prompt)
+[[ "$explicit_forwarded_model" == *'--model gpt-6-luna test-prompt'* ]]
+[[ "$explicit_forwarded_model" != *'--model gpt-6-luna --model gpt-6-luna'* ]]
 explicit_forwarded_alias=$(run_wrapper --model sonnet test-prompt)
 [[ "$explicit_forwarded_alias" == *'--model sonnet test-prompt'* ]]
-[[ "$explicit_forwarded_alias" != *'--model gpt-5.6-terra --model sonnet'* ]]
+[[ "$explicit_forwarded_alias" != *'--model gpt-6.2-sol --model sonnet'* ]]
 explicit_forwarded_solplan=$(run_wrapper --model opusplan test-prompt)
 [[ "$explicit_forwarded_solplan" == *'--model opusplan test-prompt'* ]]
 [[ "$explicit_forwarded_solplan" == *'MODEL_MODE=solplan'* ]]
-fallback_launch=$(FAKE_ONLY_MODEL=gpt-5.6-luna run_wrapper --model gpt-5.6-sol --fallback-model haiku fallback-test)
-[[ "$fallback_launch" == *'--model gpt-5.6-sol --fallback-model haiku fallback-test'* ]]
-fallback_equals=$(FAKE_ONLY_MODEL=gpt-5.6-terra run_wrapper --model=gpt-5.6-sol --fallback-model=sonnet fallback-equals)
-[[ "$fallback_equals" == *'--model=gpt-5.6-sol --fallback-model=sonnet fallback-equals'* ]]
+fallback_launch=$(FAKE_ONLY_MODEL=gpt-6-luna run_wrapper --model gpt-6.3-astra --fallback-model haiku fallback-test)
+[[ "$fallback_launch" == *'--model gpt-6.3-astra --fallback-model haiku fallback-test'* ]]
+fallback_equals=$(FAKE_ONLY_MODEL=gpt-6.2-sol run_wrapper --model=gpt-6.3-astra --fallback-model=sonnet fallback-equals)
+[[ "$fallback_equals" == *'--model=gpt-6.3-astra --fallback-model=sonnet fallback-equals'* ]]
 if run_wrapper --model= >/dev/null 2>&1; then
   printf '%s\n' 'empty explicit model unexpectedly launched' >&2
   exit 1
@@ -1229,7 +1257,7 @@ if run_wrapper --model solplan >/dev/null 2>&1; then
   printf '%s\n' 'unsupported CLI solplan alias unexpectedly launched' >&2
   exit 1
 fi
-if run_wrapper --terra --model gpt-5.6-luna >/dev/null 2>&1; then
+if run_wrapper --sol --model gpt-6-luna >/dev/null 2>&1; then
   printf '%s\n' 'conflicting model selectors unexpectedly launched' >&2
   exit 1
 fi
@@ -1242,7 +1270,7 @@ delimiter_permission=$(run_wrapper -- --permission-mode)
 
 model_shaped_prompt_value=$(run_wrapper --append-system-prompt --model literal-prompt-value)
 [[ "$model_shaped_prompt_value" == *'--append-system-prompt --model literal-prompt-value'* ]]
-[[ "$model_shaped_prompt_value" == *'--model gpt-5.6-sol'* ]]
+[[ "$model_shaped_prompt_value" == *'--model gpt-6.3-astra'* ]]
 settings_shaped_prompt_value=$(run_wrapper --max-effort --append-system-prompt --settings literal-prompt)
 [[ "$settings_shaped_prompt_value" == *'--effort max'* ]]
 [[ "$settings_shaped_prompt_value" == *'--append-system-prompt --settings literal-prompt'* ]]
@@ -1264,7 +1292,7 @@ no_persistence_launch=$(run_wrapper --no-session-persistence --print test-prompt
 
 solplan_output=$(run_wrapper --solplan test-prompt)
 [[ "$solplan_output" == *'--model opusplan'* ]]
-[[ "$solplan_output" == *'OPUS=gpt-5.6-sol'* ]]
+[[ "$solplan_output" == *'OPUS=gpt-6.3-astra'* ]]
 [[ "$solplan_output" == *$'SUBAGENT=\n'* ]]
 
 fableplan_dir="$tmp/fableplan"
@@ -1321,7 +1349,7 @@ else
   fableplan_failure_status=$?
 fi
 [[ $fableplan_failure_status -eq 23 ]]
-[[ "$fableplan_failure" == *'Fable planner failed with exit code 23; Terra was not started.'* ]]
+[[ "$fableplan_failure" == *'Fable planner failed with exit code 23; Sol was not started.'* ]]
 [[ ! -e "$fableplan_dir/terra-prompt" ]]
 [[ -z "$(find "$fableplan_tmp" -mindepth 1 -maxdepth 1 -print -quit)" ]]
 
@@ -1339,10 +1367,10 @@ for rejected_output in empty nul invalid oversized; do
   fi
   [[ $rejected_status -eq 1 ]]
   case "$rejected_output" in
-    empty) [[ "$rejected_message" == *'Fable planner returned an empty plan; Terra was not started.'* ]] ;;
-    nul) [[ "$rejected_message" == *'Fable planner returned a NUL byte; Terra was not started.'* ]] ;;
-    invalid) [[ "$rejected_message" == *'Fable planner returned invalid UTF-8; Terra was not started.'* ]] ;;
-    oversized) [[ "$rejected_message" == *'Fable planner output exceeded the 1048576 byte limit; Terra was not started.'* ]] ;;
+    empty) [[ "$rejected_message" == *'Fable planner returned an empty plan; Sol was not started.'* ]] ;;
+    nul) [[ "$rejected_message" == *'Fable planner returned a NUL byte; Sol was not started.'* ]] ;;
+    invalid) [[ "$rejected_message" == *'Fable planner returned invalid UTF-8; Sol was not started.'* ]] ;;
+    oversized) [[ "$rejected_message" == *'Fable planner output exceeded the 1048576 byte limit; Sol was not started.'* ]] ;;
   esac
   [[ ! -e "$fableplan_dir/terra-prompt" ]]
   [[ -z "$(find "$fableplan_tmp" -mindepth 1 -maxdepth 1 -print -quit)" ]]
@@ -1414,9 +1442,9 @@ bare_output=$(run_wrapper --bare --print test-prompt)
 trailing_bare_output=$(run_wrapper literal-prompt --bare --print)
 [[ "$trailing_bare_output" != *'--agents'* && "$trailing_bare_output" != *'--add-dir'* ]]
 [[ "$trailing_bare_output" != *'--append-system-prompt'* && "$trailing_bare_output" != *'--permission-mode'* ]]
-trailing_model_output=$(run_wrapper literal-prompt --model gpt-5.6-luna)
-[[ "$trailing_model_output" == *'literal-prompt --model gpt-5.6-luna'* ]]
-[[ "$trailing_model_output" != *'--model gpt-5.6-sol literal-prompt --model gpt-5.6-luna'* ]]
+trailing_model_output=$(run_wrapper literal-prompt --model gpt-6-luna)
+[[ "$trailing_model_output" == *'literal-prompt --model gpt-6-luna'* ]]
+[[ "$trailing_model_output" != *'--model gpt-6.3-astra literal-prompt --model gpt-6-luna'* ]]
 
 prose_only_capabilities=$(FAKE_CLAUDE_HELP_PROSE_ONLY=1 CLAUDEX_SKILL_BRIDGE=off \
   run_wrapper --print prose-capability-test)
@@ -1502,13 +1530,13 @@ explicit_permission_output=$(run_wrapper --permission-mode plan test-prompt)
 
 explicit_agents_output=$(run_wrapper --agents '{}' test-prompt)
 [[ "$explicit_agents_output" == *'--agents {}'* ]]
-[[ "$explicit_agents_output" != *'"Terra (high)"'* ]]
+[[ "$explicit_agents_output" != *'"Sol (high)"'* ]]
 [[ "$explicit_agents_output" == *'Ask as few questions as possible'* ]]
 [[ "$explicit_agents_output" == *'Never repeat a question the user already answered'* ]]
 [[ "$explicit_agents_output" == *'Treat the user'"'"'s explicit approval as decisive'* ]]
 explicit_agent_output=$(run_wrapper --agent reviewer test-prompt)
 [[ "$explicit_agent_output" == *'--agent reviewer test-prompt'* ]]
-[[ "$explicit_agent_output" != *'"Terra (high)"'* ]]
+[[ "$explicit_agent_output" != *'"Sol (high)"'* ]]
 [[ "$explicit_agent_output" != *'Before every final answer, call TaskList'* ]]
 explicit_permission_equals=$(run_wrapper --permission-mode=plan test-prompt)
 [[ "$explicit_permission_equals" == *'--permission-mode=plan test-prompt'* ]]
@@ -1529,12 +1557,12 @@ chrome_output=$(CLAUDE_CODE_DISABLE_1M_CONTEXT=inherited run_wrapper --claude-ch
 [[ "$chrome_output" == *$'FABLE=\n'* ]]
 [[ "$chrome_output" == *$'ADDITIONAL_CLAUDE_MD=\n'* ]]
 [[ "$chrome_output" == *$'PROXY_TOKEN_SET=\n'* ]]
-chrome_configured_model=$(CLAUDEX_MODEL=gpt-5.6-luna run_wrapper --claude-chrome --print chrome-test)
-[[ "$chrome_configured_model" != *'--model gpt-5.6-luna'* ]]
+chrome_configured_model=$(CLAUDEX_MODEL=gpt-6-luna run_wrapper --claude-chrome --print chrome-test)
+[[ "$chrome_configured_model" != *'--model gpt-6-luna'* ]]
 
-inherited_chrome=$(ANTHROPIC_DEFAULT_OPUS_MODEL=gpt-5.6-sol \
-  ANTHROPIC_DEFAULT_FABLE_MODEL=gpt-5.6-sol CLAUDE_CODE_AUTO_MODE_MODEL=gpt-5.6-terra \
-  CLAUDE_CODE_BG_CLASSIFIER_MODEL=gpt-5.6-luna CLAUDE_CODE_SUBAGENT_MODEL=gpt-5.6-terra \
+inherited_chrome=$(ANTHROPIC_DEFAULT_OPUS_MODEL=gpt-6.3-astra \
+  ANTHROPIC_DEFAULT_FABLE_MODEL=gpt-6.3-astra CLAUDE_CODE_AUTO_MODE_MODEL=gpt-6.2-sol \
+  CLAUDE_CODE_BG_CLASSIFIER_MODEL=gpt-6-luna CLAUDE_CODE_SUBAGENT_MODEL=gpt-6.2-sol \
   CLAUDE_CODE_USE_BEDROCK=1 CLAUDE_CODE_USE_VERTEX=1 CLAUDE_CODE_USE_FOUNDRY=1 \
   ANTHROPIC_BEDROCK_BASE_URL=https://bedrock.invalid ANTHROPIC_VERTEX_BASE_URL=https://vertex.invalid \
   ANTHROPIC_FOUNDRY_BASE_URL=https://foundry.invalid \
@@ -1565,24 +1593,24 @@ fi
 [[ "$self_update_status_code" == 1 ]]
 [[ "$self_update_status" != *'CLAUDEX_NODE_BIN'* ]]
 
-prompt_flag_output=$(run_wrapper --print --terra)
-[[ "$prompt_flag_output" == *' --print --terra'* ]]
-[[ "$prompt_flag_output" != *'--model gpt-5.6-terra'* ]]
+prompt_flag_output=$(run_wrapper --print --sol)
+[[ "$prompt_flag_output" == *' --print --sol'* ]]
+[[ "$prompt_flag_output" != *'--model gpt-6.2-sol'* ]]
 option_value_output=$(run_wrapper --append-system-prompt --manual --print test-prompt)
 [[ "$option_value_output" == *'--append-system-prompt --manual --print test-prompt'* ]]
 
 doctor_output=$(run_wrapper --doctor)
 [[ "$doctor_output" == *'CLIProxyAPI: CLIProxyAPI test'* ]]
 [[ "$doctor_output" == *'Default permission mode: auto'* ]]
-[[ "$doctor_output" == *'Auto mode classifier: gpt-5.6-terra'* ]]
+[[ "$doctor_output" == *'Auto mode classifier: gpt-6.2-sol'* ]]
 [[ "$doctor_output" == *'Auto mode provider: Codex/OpenAI through the authenticated loopback bridge'* ]]
-[[ "$doctor_output" == *'Delegated models: native routing for each agent (Sol is reserved for the leader)'* ]]
-[[ "$doctor_output" == *'Managed agents: Terra (high), Luna (medium)'* ]]
+[[ "$doctor_output" == *'Delegated models: native routing for each agent (Astra is reserved for the leader)'* ]]
+[[ "$doctor_output" == *'Managed agents: Sol (high), Luna (medium)'* ]]
 [[ "$doctor_output" == *'Agent concurrency: 3'* ]]
-[[ "$doctor_output" == *'Task lifecycle: owned by Sol with final response reconciliation'* ]]
+[[ "$doctor_output" == *'Task lifecycle: owned by the leader with final response reconciliation'* ]]
 [[ "$doctor_output" == *'API retries: 15'* ]]
-[[ "$doctor_output" == *'Context window: 400000 tokens'* ]]
-[[ "$doctor_output" == *'Automatic compaction window: 280000 tokens (precompute enabled)'* ]]
+[[ "$doctor_output" == *'Context window: 272000 tokens'* ]]
+[[ "$doctor_output" == *'Automatic compaction window: 200000 tokens (precompute enabled)'* ]]
 [[ "$doctor_output" == *'Context status: stable session (transient zero suppressed)'* ]]
 [[ "$doctor_output" == *'Codex usage: status line refresh every 300s'* ]]
 [[ "$doctor_output" == *'Rendering: stable mode with native terminal cursor'* ]]
@@ -1590,9 +1618,9 @@ doctor_output=$(run_wrapper --doctor)
 [[ "$doctor_output" == *'Claude Code updates: on'* ]]
 [[ "$doctor_output" == *'Plan mode policy: conservative'* ]]
 [[ "$doctor_output" == *'Terminal UI: fullscreen (launch command hidden while Claudex is open)'* ]]
-[[ "$doctor_output" == *'Header model name: GPT-5.6 Sol'* ]]
+[[ "$doctor_output" == *'Header model name: GPT-6.3 Astra'* ]]
 [[ "$doctor_output" == *'Mouse pointer: pointer'* ]]
-[[ "$doctor_output" == *'gpt-5.6-terra: advertised'* ]]
+[[ "$doctor_output" == *'gpt-6.2-sol: advertised'* ]]
 [[ "$doctor_output" != *'extra version detail'* ]]
 
 cp "$tmp/home/.config/claudex/settings.json" "$tmp/settings-before-unknown.json"
@@ -1698,10 +1726,10 @@ if [[ "$(uname -s)" == Darwin ]]; then
   [[ "$cursor_output" == *$'\033]22;default\033\\'* ]]
 fi
 
-status_output=$(printf '%s\n' '{"session_id":"stable-session","model":{"id":"gpt-5.6-sol"},"effort":{"level":"xhigh"},"context_window":{"used_percentage":42.9,"total_input_tokens":171600,"context_window_size":400000}}' | \
+status_output=$(printf '%s\n' '{"session_id":"stable-session","model":{"id":"gpt-6.3-astra"},"effort":{"level":"xhigh"},"context_window":{"used_percentage":42.9,"total_input_tokens":171600,"context_window_size":400000}}' | \
   CLAUDE_CONFIG_DIR="$tmp/home/.config/claudex" "$root/statusline" 2>"$tmp/statusline.stderr")
 [[ ! -s "$tmp/statusline.stderr" ]]
-[[ "$status_output" == *'GPT-5.6 Sol'* ]]
+[[ "$status_output" == *'GPT-6.3 Astra'* ]]
 [[ "$status_output" == *'xhigh effort'* ]]
 [[ "$status_output" == *'42% context'* ]]
 [[ "$status_output" == *'Codex 7d 16% left'* ]]
@@ -1721,7 +1749,7 @@ safe_unicode_status=$(printf '%s\n' '{"session_id":"safe-label-session","model":
   CLAUDEX_USAGE_DISPLAY=off CLAUDE_CONFIG_DIR="$tmp/home/.config/claudex" "$root/statusline")
 [[ "$safe_unicode_status" == *$'\033[1msafe-模型\033[0m · future-tier effort · 6% context' ]]
 
-suffix_only_status=$(printf '%s\n' '{"session_id":"suffix-only-session","model":{"id":"\u001b]0;ignored\u0007gpt-5.6-sol","display_name":"safe fallback"},"effort":{"level":"\u001b]0;ignored\u0007max"},"context_window":{"used_percentage":7}}' | \
+suffix_only_status=$(printf '%s\n' '{"session_id":"suffix-only-session","model":{"id":"\u001b]0;ignored\u0007gpt-6.3-astra","display_name":"safe fallback"},"effort":{"level":"\u001b]0;ignored\u0007max"},"context_window":{"used_percentage":7}}' | \
   CLAUDEX_USAGE_DISPLAY=off CLAUDE_CONFIG_DIR="$tmp/home/.config/claudex" "$root/statusline")
 [[ "$suffix_only_status" == $'\033[38;5;81mClaudex\033[0m · \033[1msafe fallback\033[0m · adaptive effort · 7% context' ]]
 
@@ -1731,7 +1759,7 @@ suffix_only_status=$(printf '%s\n' '{"session_id":"suffix-only-session","model":
 printf '%s\n' $'safe summary \033]0;CACHE-OSC\007 \302\2350;CACHE-C1-OSC\302\234 \033[31mCACHE-CSI\033[0m \302\23331mCACHE-C1 \342\200\256CACHE-BIDI' \
   > "$tmp/home/.config/claudex/usage-cache/summary"
 date +%s > "$tmp/home/.config/claudex/usage-cache/last-success"
-hostile_cache_status=$(printf '%s\n' '{"session_id":"hostile-cache","model":{"id":"gpt-5.6-sol"},"context_window":{"used_percentage":5}}' | \
+hostile_cache_status=$(printf '%s\n' '{"session_id":"hostile-cache","model":{"id":"gpt-6.3-astra"},"context_window":{"used_percentage":5}}' | \
   CLAUDE_CONFIG_DIR="$tmp/home/.config/claudex" "$root/statusline")
 [[ "$hostile_cache_status" == *'safe summary'* ]]
 [[ "$hostile_cache_status" != *'CACHE-OSC'* && "$hostile_cache_status" != *'CACHE-C1-OSC'* ]]
@@ -1754,7 +1782,7 @@ printf '%s\n' \
   > "$STATUS_REFRESH_PRIVATE_ENV_LOG"
 EOF
 chmod +x "$status_refresh_helper"
-printf '%s\n' '{"session_id":"private-refresh","model":{"id":"gpt-5.6-sol"},"context_window":{"used_percentage":5}}' | \
+printf '%s\n' '{"session_id":"private-refresh","model":{"id":"gpt-6.3-astra"},"context_window":{"used_percentage":5}}' | \
   CLAUDE_CONFIG_DIR="$status_refresh_config" CLAUDEX_USAGE_LIMIT_BIN="$status_refresh_helper" \
   STATUS_REFRESH_PRIVATE_ENV_LOG="$status_refresh_log" \
   ANTHROPIC_BEDROCK_MANTLE_BASE_URL='https://mantle.private.invalid' \
@@ -1775,17 +1803,17 @@ done
 printf '%s\n' 'Codex 7d 16% left · Review 7d 9% left · Extra-long-capacity-window 30d 8% left' \
   > "$tmp/home/.config/claudex/usage-cache/summary"
 date +%s > "$tmp/home/.config/claudex/usage-cache/last-success"
-narrow_status=$(printf '%s\n' '{"session_id":"narrow-session","model":{"id":"gpt-5.6-sol"},"effort":{"level":"xhigh"},"context_window":{"used_percentage":42.9}}' | \
+narrow_status=$(printf '%s\n' '{"session_id":"narrow-session","model":{"id":"gpt-6.3-astra"},"effort":{"level":"xhigh"},"context_window":{"used_percentage":42.9}}' | \
   CLAUDEX_STATUSLINE_COLUMNS=40 CLAUDE_CONFIG_DIR="$tmp/home/.config/claudex" "$root/statusline")
 narrow_plain=$(printf '%s' "$narrow_status" | sed $'s/\033\\[[0-9;]*m//g')
 narrow_length=$(printf '%s' "$narrow_plain" | jq -Rrs 'length')
 [[ $narrow_length -le 40 ]]
-[[ "$narrow_plain" == *'GPT-5.6 Sol'* ]]
+[[ "$narrow_plain" == *'GPT-6.3 Astra'* ]]
 [[ "$narrow_plain" == *'42% context'* ]]
 [[ "$narrow_plain" != *'Extra-long-capacity-window'* ]]
 [[ "$narrow_status" == *$'\033[38;5;81mClaudex\033[0m'* ]]
 
-tiny_status=$(printf '%s\n' '{"session_id":"tiny-session","model":{"id":"gpt-5.6-sol"},"context_window":{"used_percentage":42.9}}' | \
+tiny_status=$(printf '%s\n' '{"session_id":"tiny-session","model":{"id":"gpt-6.3-astra"},"context_window":{"used_percentage":42.9}}' | \
   CLAUDEX_STATUSLINE_COLUMNS=18 CLAUDE_CONFIG_DIR="$tmp/home/.config/claudex" "$root/statusline")
 tiny_plain=$(printf '%s' "$tiny_status" | sed $'s/\033\\[[0-9;]*m//g')
 tiny_length=$(printf '%s' "$tiny_plain" | jq -Rrs 'length')
@@ -1795,11 +1823,11 @@ tiny_length=$(printf '%s' "$tiny_plain" | jq -Rrs 'length')
 # Bash uses byte-oriented string lengths in the C locale. Status layout must
 # still use Unicode character counts so Linux C, UTF-8 Linux, and macOS select
 # the same fallback and truncate at the same character boundary.
-locale_parity_input='{"session_id":"locale-parity","model":{"id":"gpt-5.6-terra"},"effort":{"level":"high"},"context_window":{"used_percentage":12}}'
+locale_parity_input='{"session_id":"locale-parity","model":{"id":"gpt-6.2-sol"},"effort":{"level":"high"},"context_window":{"used_percentage":12}}'
 locale_context_status=$(printf '%s\n' "$locale_parity_input" | LC_ALL=C \
   CLAUDEX_USAGE_DISPLAY=off CLAUDEX_STATUSLINE_COLUMNS=37 \
   CLAUDE_CONFIG_DIR="$tmp/home/.config/claudex" "$root/statusline")
-[[ "$locale_context_status" == $'\033[38;5;81mClaudex\033[0m · \033[1mGPT-5.6 Terra\033[0m · 12% context' ]]
+[[ "$locale_context_status" == $'\033[38;5;81mClaudex\033[0m · \033[1mGPT-6.2 Sol\033[0m · 12% context' ]]
 locale_tiny_status=$(printf '%s\n' "$locale_parity_input" | LC_ALL=C \
   CLAUDEX_USAGE_DISPLAY=off CLAUDEX_STATUSLINE_COLUMNS=12 \
   CLAUDE_CONFIG_DIR="$tmp/home/.config/claudex" "$root/statusline")
@@ -1809,32 +1837,35 @@ solplan_settings="$tmp/home/.config/claudex/settings.json"
 solplan_settings_backup="$tmp/settings-before-solplan.json"
 cp "$solplan_settings" "$solplan_settings_backup"
 jq '.model = "opusplan"' "$solplan_settings_backup" > "$solplan_settings"
-solplan_status=$(printf '%s\n' '{"session_id":"solplan-session","model":{"id":"gpt-5.6-terra"},"effort":{"level":"high"},"context_window":{"used_percentage":12}}' | \
+solplan_status=$(printf '%s\n' '{"session_id":"solplan-session","model":{"id":"gpt-6.2-sol"},"effort":{"level":"high"},"context_window":{"used_percentage":12}}' | \
   CLAUDE_CONFIG_DIR="$tmp/home/.config/claudex" "$root/statusline")
-[[ "$solplan_status" == *'GPT-5.6 Solplan'* ]]
+[[ "$solplan_status" == *'GPT-6.3 Astraplan'* ]]
+switched_plan_status=$(printf '%s\n' '{"session_id":"switched-plan-session","model":{"id":"gpt-6-luna"},"effort":{"level":"high"},"context_window":{"used_percentage":12}}' | \
+  CLAUDEX_MODEL_MODE=solplan CLAUDE_CONFIG_DIR="$tmp/home/.config/claudex" "$root/statusline")
+[[ "$switched_plan_status" == *'GPT-6 Luna'* && "$switched_plan_status" != *'Astraplan'* ]]
 mv "$solplan_settings_backup" "$solplan_settings"
 
-ultracode_status=$(printf '%s\n' '{"session_id":"ultracode-session","model":{"id":"gpt-5.6-sol"},"effort":{"level":"xhigh"},"context_window":{"used_percentage":10,"total_input_tokens":40000,"context_window_size":400000}}' | \
+ultracode_status=$(printf '%s\n' '{"session_id":"ultracode-session","model":{"id":"gpt-6.3-astra"},"effort":{"level":"xhigh"},"context_window":{"used_percentage":10,"total_input_tokens":40000,"context_window_size":400000}}' | \
   CLAUDEX_SESSION_MODE=ultracode CLAUDE_CONFIG_DIR="$tmp/home/.config/claudex" "$root/statusline")
 [[ "$ultracode_status" == *'ultracode effort'* ]]
 
-transient_status=$(printf '%s\n' '{"session_id":"stable-session","model":{"id":"gpt-5.6-sol"},"context_window":{"used_percentage":0,"total_input_tokens":0,"context_window_size":400000,"current_usage":null}}' | \
+transient_status=$(printf '%s\n' '{"session_id":"stable-session","model":{"id":"gpt-6.3-astra"},"context_window":{"used_percentage":0,"total_input_tokens":0,"context_window_size":400000,"current_usage":null}}' | \
   CLAUDE_CONFIG_DIR="$tmp/home/.config/claudex" "$root/statusline")
 [[ "$transient_status" == *'42% context'* ]]
 [[ "$transient_status" != *'0% context'* ]]
 
-nonpersistent_status=$(printf '%s\n' '{"session_id":"stable-session","model":{"id":"gpt-5.6-sol"},"context_window":{"used_percentage":0,"total_input_tokens":0,"context_window_size":400000,"current_usage":null}}' | \
+nonpersistent_status=$(printf '%s\n' '{"session_id":"stable-session","model":{"id":"gpt-6.3-astra"},"context_window":{"used_percentage":0,"total_input_tokens":0,"context_window_size":400000,"current_usage":null}}' | \
   CLAUDEX_NO_SESSION_PERSISTENCE=1 CLAUDE_CONFIG_DIR="$tmp/home/.config/claudex" "$root/statusline")
 [[ "$nonpersistent_status" != *'% context'* ]]
-printf '%s\n' '{"session_id":"ephemeral-session","model":{"id":"gpt-5.6-sol"},"context_window":{"used_percentage":25}}' | \
+printf '%s\n' '{"session_id":"ephemeral-session","model":{"id":"gpt-6.3-astra"},"context_window":{"used_percentage":25}}' | \
   CLAUDEX_NO_SESSION_PERSISTENCE=1 CLAUDE_CONFIG_DIR="$tmp/home/.config/claudex" "$root/statusline" >/dev/null
 [[ ! -e "$tmp/home/.config/claudex/statusline-cache/ephemeral-session" ]]
 
-fresh_status=$(printf '%s\n' '{"session_id":"fresh-session","model":{"id":"gpt-5.6-sol"},"context_window":{"used_percentage":0,"total_input_tokens":0,"context_window_size":400000,"current_usage":null}}' | \
+fresh_status=$(printf '%s\n' '{"session_id":"fresh-session","model":{"id":"gpt-6.3-astra"},"context_window":{"used_percentage":0,"total_input_tokens":0,"context_window_size":400000,"current_usage":null}}' | \
   CLAUDE_CONFIG_DIR="$tmp/home/.config/claudex" "$root/statusline")
 [[ "$fresh_status" != *'% context'* ]]
 
-small_status=$(printf '%s\n' '{"session_id":"small-session","model":{"id":"gpt-5.6-sol"},"context_window":{"used_percentage":0,"total_input_tokens":100,"context_window_size":400000}}' | \
+small_status=$(printf '%s\n' '{"session_id":"small-session","model":{"id":"gpt-6.3-astra"},"context_window":{"used_percentage":0,"total_input_tokens":100,"context_window_size":400000}}' | \
   CLAUDE_CONFIG_DIR="$tmp/home/.config/claudex" "$root/statusline")
 [[ "$small_status" == *'<1% context'* ]]
 
@@ -1849,7 +1880,7 @@ const assert = require('node:assert/strict');
 const preload = require(process.argv[2]);
 assert.equal(preload.rewriteSolplanInput('/model solplan \r'), '/model opusplan\r');
 assert.equal(process.env.CLAUDEX_MODEL_MODE, 'solplan');
-assert.equal(preload.rewriteSolplanInput('/model gpt-5.6-terra\r'), '/model gpt-5.6-terra\r');
+assert.equal(preload.rewriteSolplanInput('/model gpt-6.2-sol\r'), '/model gpt-6.2-sol\r');
 assert.equal(process.env.CLAUDEX_MODEL_MODE, undefined);
 preload.rewriteSolplanInput('/model solplan');
 preload.rewriteSolplanInput('\x03');
@@ -1897,7 +1928,7 @@ installed_env=$(<"$install_home/.config/claudex/env")
 [[ "$(<"$install_home/.config/claudex/cliproxyapi.yaml")" == *'transient-error-cooldown-seconds: 1'* ]]
 [[ "$(<"$install_home/.config/claudex/cliproxyapi.yaml")" == *'bootstrap-retries: 2'* ]]
 jq -e --arg version "$(node -p "require('$root/package.json').version")" \
-  '.schema == 1 and .version == $version and .method == "git" and .repository == "BeamoINT/Claudex"' \
+  '.schema == 1 and .version == $version and .method == "git" and .repository == "BeamoTech/Claudex"' \
   "$install_home/.config/claudex/install.json" >/dev/null
 
 # An explicit installer login always opens Codex login, even when the existing
@@ -2076,7 +2107,7 @@ chmod +x "$prefix/bin/codex"
 EOF
 cat > "$codex_install_home/.config/claudex/bin/cliproxyapi" <<'EOF'
 #!/usr/bin/env bash
-[[ "${1:-}" == -version ]] && { printf '%s\n' 'Version: 7.2.80'; exit; }
+[[ "${1:-}" == -version ]] && { printf '%s\n' 'Version: 8.1.27'; exit; }
 exit 0
 EOF
 chmod +x "$codex_install_bin/npm" "$codex_install_home/.config/claudex/bin/cliproxyapi"
@@ -2212,7 +2243,7 @@ HOME="$tmp/home" PATH="$tmp/bin:$PATH" CLAUDEX_CODEX_AUTH_DIR="$tmp/home/.cli-pr
   "$tmp/home/.config/claudex/codex-session" sync
 
 if HOME="$tmp/home" PATH="$tmp/bin:$PATH" CLAUDEX_CURL_BIN="$tmp/bin/curl" CLAUDEX_SKIP_AUTO_UPDATE=1 FAKE_CODEX_LOGGED_OUT=1 \
-  "$root/claudex" --sol test-prompt >"$tmp/logged-out.stdout" 2>"$tmp/logged-out.stderr"; then
+  "$root/claudex" --astra test-prompt >"$tmp/logged-out.stdout" 2>"$tmp/logged-out.stderr"; then
   printf '%s\n' 'expected logged-out Codex session to fail' >&2
   exit 1
 fi

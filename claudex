@@ -68,7 +68,7 @@ classify_claude_argv() {
     token="${argv[$index]}"
     [[ "$token" != -- ]] || return 0
     case "$token" in
-      --sol|--terra|--luna|--solplan|--manual|--auto|--accept-edits|--ultracode|--max-effort|--claude-chrome)
+      --astra|--sol|--terra|--luna|--astraplan|--solplan|--manual|--auto|--accept-edits|--ultracode|--max-effort|--claude-chrome)
         index=$((index + 1)); continue ;;
       --help|-h|--version|-v)
         claude_maintenance_command="$token"; return 0 ;;
@@ -282,27 +282,27 @@ run_fableplan() {
   planner_status=("${PIPESTATUS[@]}")
   set -e
   if (( $(LC_ALL=C wc -c < "$plan_file") > max_plan_bytes )); then
-    printf 'claudex: Fable planner output exceeded the %s byte limit; Terra was not started.\n' "$max_plan_bytes" >&2
+    printf 'claudex: Fable planner output exceeded the %s byte limit; Sol was not started.\n' "$max_plan_bytes" >&2
     exit 1
   fi
   if (( planner_status[0] != 0 )); then
-    printf 'claudex: Fable planner failed with exit code %s; Terra was not started.\n' "${planner_status[0]}" >&2
+    printf 'claudex: Fable planner failed with exit code %s; Sol was not started.\n' "${planner_status[0]}" >&2
     exit "${planner_status[0]}"
   fi
   if (( planner_status[1] != 0 )); then
-    printf '%s\n' 'claudex: could not capture the Fable plan; Terra was not started.' >&2
+    printf '%s\n' 'claudex: could not capture the Fable plan; Sol was not started.' >&2
     exit 1
   fi
   if [[ ! -s "$plan_file" ]]; then
-    printf '%s\n' 'claudex: Fable planner returned an empty plan; Terra was not started.' >&2
+    printf '%s\n' 'claudex: Fable planner returned an empty plan; Sol was not started.' >&2
     exit 1
   fi
   if ! iconv -f UTF-8 -t UTF-8 "$plan_file" >/dev/null 2>&1; then
-    printf '%s\n' 'claudex: Fable planner returned invalid UTF-8; Terra was not started.' >&2
+    printf '%s\n' 'claudex: Fable planner returned invalid UTF-8; Sol was not started.' >&2
     exit 1
   fi
   if ! LC_ALL=C tr -d '\000' < "$plan_file" | cmp -s - "$plan_file"; then
-    printf '%s\n' 'claudex: Fable planner returned a NUL byte; Terra was not started.' >&2
+    printf '%s\n' 'claudex: Fable planner returned a NUL byte; Sol was not started.' >&2
     exit 1
   fi
 
@@ -316,7 +316,7 @@ run_fableplan() {
     scrub_managed_session_environment
     scrub_third_party_claude_routing
     unset CLAUDE_CONFIG_DIR CLAUDEX_CLAUDE_CONFIG_DIR
-    exec "$self_path" --terra --add-dir "$temp_dir" -- "$implementer_prompt"
+    exec "$self_path" --sol --add-dir "$temp_dir" -- "$implementer_prompt"
   )
   implementation_status=$?
   set -e
@@ -356,7 +356,7 @@ if [[ -n "$claude_maintenance_command" ]]; then early_runtime_bypass=1; fi
 for early_argument in "$@"; do
   case "$early_argument" in
     --claude-chrome) early_runtime_bypass=1; break ;;
-    --sol|--terra|--luna|--solplan|--manual|--auto|--accept-edits|--ultracode|--max-effort) ;;
+    --astra|--sol|--terra|--luna|--astraplan|--solplan|--manual|--auto|--accept-edits|--ultracode|--max-effort) ;;
     *) break ;;
   esac
 done
@@ -427,15 +427,15 @@ fi
 : "${CLAUDEX_PROXY_TOKEN:=}"
 : "${CLAUDEX_PROXY_URL:=http://127.0.0.1:8318}"
 : "${CLAUDEX_ALLOW_REMOTE_PROXY:=0}"
-: "${CLAUDEX_MODEL:=gpt-5.6-sol}"
+: "${CLAUDEX_MODEL:=gpt-6.3-astra}"
 : "${CLAUDEX_PERMISSION_MODE:=auto}"
-: "${CLAUDEX_AUTO_MODE_MODEL:=gpt-5.6-terra}"
-: "${CLAUDEX_BACKGROUND_MODEL:=gpt-5.6-luna}"
+: "${CLAUDEX_AUTO_MODE_MODEL:=gpt-6.2-sol}"
+: "${CLAUDEX_BACKGROUND_MODEL:=gpt-6-luna}"
 : "${CLAUDEX_MAX_TOOL_USE_CONCURRENCY:=3}"
 : "${CLAUDEX_MAX_AGENT_CONCURRENCY:=3}"
 : "${CLAUDEX_MAX_RETRIES:=15}"
-: "${CLAUDEX_CONTEXT_WINDOW:=400000}"
-: "${CLAUDEX_AUTO_COMPACT_WINDOW:=280000}"
+: "${CLAUDEX_CONTEXT_WINDOW:=272000}"
+: "${CLAUDEX_AUTO_COMPACT_WINDOW:=200000}"
 : "${CLAUDEX_MOUSE_POINTER_SHAPE:=pointer}"
 : "${CLAUDEX_USAGE_DISPLAY:=on}"
 : "${CLAUDEX_USAGE_REFRESH_SECONDS:=300}"
@@ -502,13 +502,41 @@ if (( ! early_runtime_bypass )); then case "$CLAUDEX_PROXY_TOKEN" in
     ;;
 esac; fi
 
-if (( ! early_runtime_bypass )); then case "$CLAUDEX_MODEL" in
-  gpt-5.6-sol|gpt-5.6-terra|gpt-5.6-luna) ;;
-  *)
-    printf '%s\n' "claudex: CLAUDEX_MODEL must be a managed Codex model (gpt-5.6-sol, gpt-5.6-terra, or gpt-5.6-luna)." >&2
+# GPT-5.6 was Claudex's managed family before GPT-6. Keep configurations that
+# pinned it working by moving each retired ID to the successor with the same
+# role, and say so instead of switching models silently.
+migrate_retired_managed_model() {
+  case "$1" in
+    gpt-5.6-sol) printf '%s\n' gpt-6.3-astra ;;
+    gpt-5.6-terra) printf '%s\n' gpt-6.2-sol ;;
+    gpt-5.6-luna) printf '%s\n' gpt-6-luna ;;
+    *) printf '%s\n' "$1" ;;
+  esac
+}
+
+is_managed_codex_model() {
+  case "$1" in
+    gpt-6.3-astra|gpt-6.2-sol|gpt-6.1-terra|gpt-6-luna) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+readonly managed_codex_model_list='gpt-6.3-astra, gpt-6.2-sol, gpt-6.1-terra, or gpt-6-luna'
+
+if (( ! early_runtime_bypass )); then for codex_model_setting in CLAUDEX_MODEL CLAUDEX_AUTO_MODE_MODEL CLAUDEX_BACKGROUND_MODEL; do
+  codex_model_value="${!codex_model_setting}"
+  migrated_model_value=$(migrate_retired_managed_model "$codex_model_value")
+  if [[ "$migrated_model_value" != "$codex_model_value" ]]; then
+    printf 'claudex: %s=%s is retired; using %s. Update %s to keep this choice.\n' \
+      "$codex_model_setting" "$codex_model_value" "$migrated_model_value" "$claudex_config_dir/env" >&2
+    printf -v "$codex_model_setting" '%s' "$migrated_model_value"
+    codex_model_value="$migrated_model_value"
+  fi
+  if ! is_managed_codex_model "$codex_model_value"; then
+    printf 'claudex: %s must be a managed Codex model (%s).\n' "$codex_model_setting" "$managed_codex_model_list" >&2
     exit 2
-    ;;
-esac; fi
+  fi
+done; fi
 
 if (( ! early_runtime_bypass )); then case "$CLAUDEX_PERMISSION_MODE" in
   manual|auto|acceptEdits|dontAsk|plan) ;;
@@ -518,17 +546,6 @@ if (( ! early_runtime_bypass )); then case "$CLAUDEX_PERMISSION_MODE" in
     exit 2
     ;;
 esac; fi
-
-if (( ! early_runtime_bypass )); then for codex_model_setting in CLAUDEX_AUTO_MODE_MODEL CLAUDEX_BACKGROUND_MODEL; do
-  codex_model_value="${!codex_model_setting}"
-  case "$codex_model_value" in
-    gpt-5.6-sol|gpt-5.6-terra|gpt-5.6-luna) ;;
-    *)
-      printf 'claudex: %s must be a managed Codex model (gpt-5.6-sol, gpt-5.6-terra, or gpt-5.6-luna).\n' "$codex_model_setting" >&2
-      exit 2
-      ;;
-  esac
-done; fi
 
 if (( ! early_runtime_bypass )); then
 if [[ ! "$CLAUDEX_MAX_TOOL_USE_CONCURRENCY" =~ ^[0-9]+$ ]] || (( CLAUDEX_MAX_TOOL_USE_CONCURRENCY < 1 )); then
@@ -1201,16 +1218,21 @@ ensure_model_display_names() {
   local state_file="$CLAUDE_CONFIG_DIR/.claude.json"
   local tmp_file lock_dir="$CLAUDE_CONFIG_DIR/run/model-display.lock"
   local managed_options='[
-    {"value":"opusplan","label":"GPT-5.6 Solplan","description":"GPT-5.6 Sol in plan mode, GPT-5.6 Terra for implementation"},
-    {"value":"gpt-5.6-sol","label":"GPT-5.6 Sol","description":"Frontier capability for planning and the hardest engineering work"},
-    {"value":"gpt-5.6-terra","label":"GPT-5.6 Terra","description":"Balanced intelligence, speed, and cost for everyday coding"},
-    {"value":"gpt-5.6-luna","label":"GPT-5.6 Luna","description":"Fast, efficient model for search, triage, and mechanical tasks"}
+    {"value":"opusplan","label":"GPT-6.3 Astraplan","description":"GPT-6.3 Astra in plan mode, GPT-6.2 Sol for implementation"},
+    {"value":"gpt-6.3-astra","label":"GPT-6.3 Astra","description":"Most capable model for planning and the hardest engineering work"},
+    {"value":"gpt-6.2-sol","label":"GPT-6.2 Sol","description":"Fast go-to model for everyday coding"},
+    {"value":"gpt-6.1-terra","label":"GPT-6.1 Terra","description":"Efficient model for visual understanding and computer use"},
+    {"value":"gpt-6-luna","label":"GPT-6 Luna","description":"Fast, affordable model for search, triage, and mechanical tasks"}
   ]'
+  # Earlier releases seeded these IDs. Drop them so the picker never offers a
+  # retired family next to the current one.
+  local retired_options='["gpt-5.6-sol","gpt-5.6-terra","gpt-5.6-luna"]'
 
   acquire_state_lock "$lock_dir" || return 0
-  if [[ -s "$state_file" ]] && jq -e --argjson managed "$managed_options" '
+  if [[ -s "$state_file" ]] && jq -e --argjson managed "$managed_options" --argjson retired "$retired_options" '
     . as $root
-    | all($managed[] as $expected;
+    | ([$root.additionalModelOptionsCache[]? | select(.value as $value | ($retired | index($value)) != null)] | length) == 0
+    and all($managed[] as $expected;
         [$root.additionalModelOptionsCache[]? | select(.value == $expected.value)] as $matches
         | ($matches | length) == 1
         and $matches[0].label == $expected.label
@@ -1223,8 +1245,8 @@ ensure_model_display_names() {
   mkdir -p "$CLAUDE_CONFIG_DIR"
   tmp_file=$(mktemp "$CLAUDE_CONFIG_DIR/.claude.json.tmp.XXXXXX")
   if [[ -s "$state_file" ]] && jq -e 'type == "object"' "$state_file" >/dev/null 2>&1; then
-    if ! jq --argjson managed "$managed_options" '
-      ($managed | map(.value)) as $managed_ids
+    if ! jq --argjson managed "$managed_options" --argjson retired "$retired_options" '
+      (($managed | map(.value)) + $retired) as $managed_ids
       | .additionalModelOptionsCache = (
           ((.additionalModelOptionsCache // [])
             | map(.value as $value | select(($managed_ids | index($value)) == null)))
@@ -1314,7 +1336,7 @@ proxy_ready() {
 model_is_advertised() {
   local selected_model="$1" models="$2" required_models
   case "$selected_model" in
-    opusplan) required_models='["gpt-5.6-sol", "gpt-5.6-terra"]' ;;
+    opusplan) required_models='["gpt-6.3-astra", "gpt-6.2-sol"]' ;;
     *) required_models=$(printf '["%s"]' "$selected_model") ;;
   esac
   printf '%s\n' "$models" | jq -e --argjson required "$required_models" '
@@ -1326,9 +1348,10 @@ model_is_advertised() {
 
 normalize_managed_model() {
   case "$1" in
-    gpt-5.6-sol|opus|fable) printf '%s\n' gpt-5.6-sol ;;
-    gpt-5.6-terra|sonnet) printf '%s\n' gpt-5.6-terra ;;
-    gpt-5.6-luna|haiku) printf '%s\n' gpt-5.6-luna ;;
+    gpt-6.3-astra|opus|fable) printf '%s\n' gpt-6.3-astra ;;
+    gpt-6.2-sol|sonnet) printf '%s\n' gpt-6.2-sol ;;
+    gpt-6.1-terra) printf '%s\n' gpt-6.1-terra ;;
+    gpt-6-luna|haiku) printf '%s\n' gpt-6-luna ;;
     opusplan) printf '%s\n' opusplan ;;
     *) return 1 ;;
   esac
@@ -2030,10 +2053,11 @@ ensure_auto_mode_rules() {
 
 model_name() {
   case "$1" in
-    opusplan|solplan) printf '%s\n' "GPT-5.6 Solplan" ;;
-    gpt-5.6-sol|opus|fable) printf '%s\n' "GPT-5.6 Sol" ;;
-    gpt-5.6-terra|sonnet) printf '%s\n' "GPT-5.6 Terra" ;;
-    gpt-5.6-luna|haiku) printf '%s\n' "GPT-5.6 Luna" ;;
+    opusplan|solplan|astraplan) printf '%s\n' "GPT-6.3 Astraplan" ;;
+    gpt-6.3-astra|opus|fable) printf '%s\n' "GPT-6.3 Astra" ;;
+    gpt-6.2-sol|sonnet) printf '%s\n' "GPT-6.2 Sol" ;;
+    gpt-6.1-terra) printf '%s\n' "GPT-6.1 Terra" ;;
+    gpt-6-luna|haiku) printf '%s\n' "GPT-6 Luna" ;;
     *) printf '%s\n' "${1:-Unknown model}" ;;
   esac
 }
@@ -2044,7 +2068,7 @@ doctor() {
   ensure_proxy
 
   local saved_model models proxy_version missing=0 model
-  saved_model=$(jq -r '.model // "gpt-5.6-sol"' "$settings_file")
+  saved_model=$(jq -r '.model // "gpt-6.3-astra"' "$settings_file")
   models=$(fetch_models 5)
   local proxy_bin
   proxy_bin=$(proxy_executable) || proxy_bin=""
@@ -2064,11 +2088,11 @@ doctor() {
   printf '%s\n' "Default permission mode: ${CLAUDEX_PERMISSION_MODE}"
   printf '%s\n' "Auto mode classifier: ${CLAUDEX_AUTO_MODE_MODEL} (only used when auto mode is selected)"
   printf '%s\n' "Auto mode provider: Codex/OpenAI through the authenticated loopback bridge"
-  printf '%s\n' 'Delegated models: native routing for each agent (Sol is reserved for the leader)'
-  printf '%s\n' 'Managed agents: Terra (high), Luna (medium)'
+  printf '%s\n' 'Delegated models: native routing for each agent (Astra is reserved for the leader)'
+  printf '%s\n' 'Managed agents: Sol (high), Luna (medium)'
   printf '%s\n' "Tool concurrency: ${CLAUDEX_MAX_TOOL_USE_CONCURRENCY}"
   printf '%s\n' "Agent concurrency: ${CLAUDEX_MAX_AGENT_CONCURRENCY}"
-  printf '%s\n' "Task lifecycle: owned by Sol with final response reconciliation"
+  printf '%s\n' "Task lifecycle: owned by the leader with final response reconciliation"
   printf '%s\n' "API retries: ${CLAUDEX_MAX_RETRIES}"
   printf '%s\n' "Context window: ${CLAUDEX_CONTEXT_WINDOW} tokens"
   printf '%s\n' "Automatic compaction window: ${CLAUDEX_AUTO_COMPACT_WINDOW} tokens (precompute enabled)"
@@ -2087,7 +2111,7 @@ doctor() {
   printf '%s\n' "Mouse pointer: ${CLAUDEX_MOUSE_POINTER_SHAPE}"
   printf '%s\n' "Isolation: Claudex config at ${CLAUDE_CONFIG_DIR}; normal Claude config is untouched"
 
-  for model in gpt-5.6-sol gpt-5.6-terra gpt-5.6-luna; do
+  for model in gpt-6.3-astra gpt-6.2-sol gpt-6.1-terra gpt-6-luna; do
     if printf '%s\n' "$models" | jq -e --arg model "$model" \
       'any(.data[]?; .id == $model)' >/dev/null 2>&1; then
       printf '%s\n' "${model}: advertised"
@@ -2146,10 +2170,11 @@ direct_chrome=0
 forwarded_args=()
 while (( $# > 0 )); do
   case "$1" in
-    --sol) start_model="gpt-5.6-sol"; start_model_explicit=1 ;;
-    --terra) start_model="gpt-5.6-terra"; start_model_explicit=1 ;;
-    --luna) start_model="gpt-5.6-luna"; start_model_explicit=1 ;;
-    --solplan) start_model="opusplan"; start_model_explicit=1 ;;
+    --astra) start_model="gpt-6.3-astra"; start_model_explicit=1 ;;
+    --sol) start_model="gpt-6.2-sol"; start_model_explicit=1 ;;
+    --terra) start_model="gpt-6.1-terra"; start_model_explicit=1 ;;
+    --luna) start_model="gpt-6-luna"; start_model_explicit=1 ;;
+    --astraplan|--solplan) start_model="opusplan"; start_model_explicit=1 ;;
     --manual) permission_mode="manual" ;;
     --auto) permission_mode="auto" ;;
     --accept-edits) permission_mode="acceptEdits" ;;
@@ -2234,7 +2259,7 @@ fi
 
 if (( direct_chrome )); then
   (( ! start_model_explicit )) || {
-    printf '%s\n' 'claudex: --sol, --terra, --luna, and --solplan cannot be combined with --claude-chrome because Chrome requires a first-party Anthropic model.' >&2
+    printf '%s\n' 'claudex: --astra, --sol, --terra, --luna, and --astraplan cannot be combined with --claude-chrome because Chrome requires a first-party Anthropic model.' >&2
     exit 2
   }
   use_proxy=0
@@ -2273,9 +2298,14 @@ if (( forwarded_fallback_model_specified )) && [[ -z "$forwarded_fallback_model"
 fi
 if (( use_proxy )) && (( forwarded_model_specified )); then
   case "$forwarded_model" in
-    gpt-5.6-sol|opus|fable) start_model="gpt-5.6-sol" ;;
-    gpt-5.6-terra|sonnet) start_model="gpt-5.6-terra" ;;
-    gpt-5.6-luna|haiku) start_model="gpt-5.6-luna" ;;
+    gpt-6.3-astra|opus|fable) start_model="gpt-6.3-astra" ;;
+    gpt-6.2-sol|sonnet) start_model="gpt-6.2-sol" ;;
+    gpt-6.1-terra) start_model="gpt-6.1-terra" ;;
+    gpt-6-luna|haiku) start_model="gpt-6-luna" ;;
+    gpt-5.6-sol|gpt-5.6-terra|gpt-5.6-luna)
+      printf 'claudex: --model %s is retired; use --model %s.\n' "$forwarded_model" "$(migrate_retired_managed_model "$forwarded_model")" >&2
+      exit 2
+      ;;
     opusplan) start_model="opusplan" ;;
     *)
       printf 'claudex: --model must select a managed Codex model or alias; got %s.\n' "$forwarded_model" >&2
@@ -2480,29 +2510,30 @@ if (( use_proxy )); then
   export ANTHROPIC_BASE_URL="$CLAUDEX_PROXY_URL"
   export ANTHROPIC_AUTH_TOKEN="$CLAUDEX_PROXY_TOKEN"
 
-# Map one Claude Code selector alias onto each GPT-5.6 model. Registering the
+# Map one Claude Code selector alias onto each GPT-6 model. Registering the
 # same model through Fable, Opus, and the custom slot creates duplicate rows.
-  export ANTHROPIC_DEFAULT_OPUS_MODEL="gpt-5.6-sol"
-  export ANTHROPIC_DEFAULT_FABLE_MODEL="gpt-5.6-sol"
-  export ANTHROPIC_DEFAULT_SONNET_MODEL="gpt-5.6-terra"
-  export ANTHROPIC_DEFAULT_HAIKU_MODEL="gpt-5.6-luna"
-  export ANTHROPIC_DEFAULT_OPUS_MODEL_NAME="GPT-5.6 Sol"
-  export ANTHROPIC_DEFAULT_FABLE_MODEL_NAME="GPT-5.6 Sol"
-  export ANTHROPIC_DEFAULT_SONNET_MODEL_NAME="GPT-5.6 Terra"
-  export ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME="GPT-5.6 Luna"
-  export ANTHROPIC_DEFAULT_OPUS_MODEL_DESCRIPTION="Frontier capability for planning and the hardest engineering work"
-  export ANTHROPIC_DEFAULT_FABLE_MODEL_DESCRIPTION="Frontier capability for planning and the hardest engineering work"
-  export ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION="Balanced intelligence, speed, and cost for everyday coding"
-  export ANTHROPIC_DEFAULT_HAIKU_MODEL_DESCRIPTION="Fast, efficient model for search, triage, and mechanical tasks"
+# GPT-6.1 Terra has no alias slot; it stays selectable by its full ID.
+  export ANTHROPIC_DEFAULT_OPUS_MODEL="gpt-6.3-astra"
+  export ANTHROPIC_DEFAULT_FABLE_MODEL="gpt-6.3-astra"
+  export ANTHROPIC_DEFAULT_SONNET_MODEL="gpt-6.2-sol"
+  export ANTHROPIC_DEFAULT_HAIKU_MODEL="gpt-6-luna"
+  export ANTHROPIC_DEFAULT_OPUS_MODEL_NAME="GPT-6.3 Astra"
+  export ANTHROPIC_DEFAULT_FABLE_MODEL_NAME="GPT-6.3 Astra"
+  export ANTHROPIC_DEFAULT_SONNET_MODEL_NAME="GPT-6.2 Sol"
+  export ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME="GPT-6 Luna"
+  export ANTHROPIC_DEFAULT_OPUS_MODEL_DESCRIPTION="Most capable model for planning and the hardest engineering work"
+  export ANTHROPIC_DEFAULT_FABLE_MODEL_DESCRIPTION="Most capable model for planning and the hardest engineering work"
+  export ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION="Fast go-to model for everyday coding"
+  export ANTHROPIC_DEFAULT_HAIKU_MODEL_DESCRIPTION="Fast, affordable model for search, triage, and mechanical tasks"
 
-  readonly gpt56_capabilities="effort,xhigh_effort,max_effort,thinking,adaptive_thinking,interleaved_thinking"
-  export ANTHROPIC_DEFAULT_OPUS_MODEL_SUPPORTED_CAPABILITIES="$gpt56_capabilities"
-  export ANTHROPIC_DEFAULT_FABLE_MODEL_SUPPORTED_CAPABILITIES="$gpt56_capabilities"
-  export ANTHROPIC_DEFAULT_SONNET_MODEL_SUPPORTED_CAPABILITIES="$gpt56_capabilities"
-  export ANTHROPIC_DEFAULT_HAIKU_MODEL_SUPPORTED_CAPABILITIES="$gpt56_capabilities"
+  readonly managed_model_capabilities="effort,xhigh_effort,max_effort,thinking,adaptive_thinking,interleaved_thinking"
+  export ANTHROPIC_DEFAULT_OPUS_MODEL_SUPPORTED_CAPABILITIES="$managed_model_capabilities"
+  export ANTHROPIC_DEFAULT_FABLE_MODEL_SUPPORTED_CAPABILITIES="$managed_model_capabilities"
+  export ANTHROPIC_DEFAULT_SONNET_MODEL_SUPPORTED_CAPABILITIES="$managed_model_capabilities"
+  export ANTHROPIC_DEFAULT_HAIKU_MODEL_SUPPORTED_CAPABILITIES="$managed_model_capabilities"
 
 # Claude Code otherwise chooses Sonnet 5 for an external-provider auto mode classifier,
-# which Claudex maps to Terra. Pinning the classifier prevents misleading Terra outages.
+# which Claudex maps to Sol. Pinning the classifier prevents misleading Sol outages.
   export CLAUDE_CODE_AUTO_MODE_MODEL="$CLAUDEX_AUTO_MODE_MODEL"
   export CLAUDE_CODE_BG_CLASSIFIER_MODEL="$CLAUDEX_BACKGROUND_MODEL"
   # Named managed agents carry their own model. Leave an explicit caller model
@@ -2513,7 +2544,7 @@ if (( use_proxy )); then
   export CLAUDE_CODE_MAX_RETRIES="$CLAUDEX_MAX_RETRIES"
 
 # Claude Code assumes unknown custom models have a 200k context window. Claudex's
-# GPT-5.6 backend supports a larger window, so make the meter accurate and force
+# GPT-6 backend supports a larger window, so make the meter accurate and force
 # client-side summarization before the session grows without bound.
   export CLAUDE_CODE_MAX_CONTEXT_TOKENS="$CLAUDEX_CONTEXT_WINDOW"
   export CLAUDE_CODE_AUTO_COMPACT_WINDOW="$CLAUDEX_AUTO_COMPACT_WINDOW"
@@ -2532,10 +2563,10 @@ export CLAUDE_CODE_ACCESSIBILITY=1
 
 # One proxy credential backs all three aliases. Custom agents must not recursively
 # spawn more agents, or a small parallel batch becomes a retry/429 storm.
-readonly no_nested_agents="Do not spawn or delegate to additional agents, or send intermediate progress messages to the parent. Unless you are a teammate in a native Agent Team that the user explicitly requested, do not create, claim, or update entries in a shared task list; ordinary Agent task lifecycle belongs to the Sol leader. Complete the assigned task yourself and return one final result through the normal agent result channel. If the provider reports a 429 or model cooldown, do not launch a replacement agent or start a retry loop."
-readonly claudex_agents="{\"Terra (high)\":{\"description\":\"Terra at high reasoning effort for delegated architecture, debugging, implementation, testing, security review, and other substantial engineering work.\",\"prompt\":\"You are GPT-5.6 Terra running at high reasoning effort. Investigate thoroughly, make robust focused progress, verify the result, and return concise findings backed by evidence. ${no_nested_agents}\",\"model\":\"gpt-5.6-terra\",\"effort\":\"high\"},\"Luna (medium)\":{\"description\":\"Luna at medium reasoning effort for delegated search, triage, inventory, and bounded mechanical tasks.\",\"prompt\":\"You are GPT-5.6 Luna running at medium reasoning effort. Complete the scoped task efficiently and report only relevant verified findings. ${no_nested_agents}\",\"model\":\"gpt-5.6-luna\",\"effort\":\"medium\"}}"
-readonly claudex_capacity_guard="Claudex capacity rule: keep at most ${CLAUDEX_MAX_AGENT_CONCURRENCY} delegated workers active at once across Agent tasks and native Agent Teams. For ordinary delegation, launch no more than ${CLAUDEX_MAX_AGENT_CONCURRENCY} named agents in a wave and wait for one to finish before starting another. Create a native Agent Team only when the user explicitly requests one, and keep its active teammates within the same ${CLAUDEX_MAX_AGENT_CONCURRENCY}-worker limit. Sol capacity is reserved for the leader; use the named Terra (high) or Luna (medium) agents for delegated work. For every Agent call, make its description '- <concise task>' so the activity list renders labels such as 'Terra (high) - Audit JSON parser bugs'. If a model reports a 429 or cooldown, do not launch replacement agents or create a retry storm; continue useful local work and retry at most once after active agents settle."
-readonly claudex_task_guard="Claudex task lifecycle rule: outside an explicitly requested native Agent Team, the Sol leader is the sole owner of the shared task list. Keep it compact and create only tasks that represent real remaining deliverables, not duplicate discovery lanes or speculative work. Mark a task in_progress only while the leader or a currently active agent is working on it; queued or blocked work stays pending. After every agent result, immediately reconcile its parent task and mark it completed once its outcome is integrated and verified. Before every final answer, call TaskList and reconcile every entry: completed work must be completed, inactive work must not remain in_progress, and genuinely unfinished pending work must be explicitly reported instead of being hidden behind a completion claim. Never leave stale in_progress tasks after their work is done."
+readonly no_nested_agents="Do not spawn or delegate to additional agents, or send intermediate progress messages to the parent. Unless you are a teammate in a native Agent Team that the user explicitly requested, do not create, claim, or update entries in a shared task list; ordinary Agent task lifecycle belongs to the leader. Complete the assigned task yourself and return one final result through the normal agent result channel. If the provider reports a 429 or model cooldown, do not launch a replacement agent or start a retry loop."
+readonly claudex_agents="{\"Sol (high)\":{\"description\":\"Sol at high reasoning effort for delegated architecture, debugging, implementation, testing, security review, and other substantial engineering work.\",\"prompt\":\"You are GPT-6.2 Sol running at high reasoning effort. Investigate thoroughly, make robust focused progress, verify the result, and return concise findings backed by evidence. ${no_nested_agents}\",\"model\":\"gpt-6.2-sol\",\"effort\":\"high\"},\"Luna (medium)\":{\"description\":\"Luna at medium reasoning effort for delegated search, triage, inventory, and bounded mechanical tasks.\",\"prompt\":\"You are GPT-6 Luna running at medium reasoning effort. Complete the scoped task efficiently and report only relevant verified findings. ${no_nested_agents}\",\"model\":\"gpt-6-luna\",\"effort\":\"medium\"}}"
+readonly claudex_capacity_guard="Claudex capacity rule: keep at most ${CLAUDEX_MAX_AGENT_CONCURRENCY} delegated workers active at once across Agent tasks and native Agent Teams. For ordinary delegation, launch no more than ${CLAUDEX_MAX_AGENT_CONCURRENCY} named agents in a wave and wait for one to finish before starting another. Create a native Agent Team only when the user explicitly requests one, and keep its active teammates within the same ${CLAUDEX_MAX_AGENT_CONCURRENCY}-worker limit. Astra capacity is reserved for the leader; use the named Sol (high) or Luna (medium) agents for delegated work. For every Agent call, make its description '- <concise task>' so the activity list renders labels such as 'Sol (high) - Audit JSON parser bugs'. If a model reports a 429 or cooldown, do not launch replacement agents or create a retry storm; continue useful local work and retry at most once after active agents settle."
+readonly claudex_task_guard="Claudex task lifecycle rule: outside an explicitly requested native Agent Team, the leader is the sole owner of the shared task list. Keep it compact and create only tasks that represent real remaining deliverables, not duplicate discovery lanes or speculative work. Mark a task in_progress only while the leader or a currently active agent is working on it; queued or blocked work stays pending. After every agent result, immediately reconcile its parent task and mark it completed once its outcome is integrated and verified. Before every final answer, call TaskList and reconcile every entry: completed work must be completed, inactive work must not remain in_progress, and genuinely unfinished pending work must be explicitly reported instead of being hidden behind a completion claim. Never leave stale in_progress tasks after their work is done."
 readonly claudex_codex_guard="Claudex Codex model rule: operate as a Codex coding agent inside Claude Code's interface. Treat the available Claude Code tools and their schemas as the authoritative execution protocol. Prefer direct implementation and verification for concrete change requests. Ask as few questions as possible: inspect available context first, make safe reasonable assumptions, and continue without confirmation for routine, reversible work inside the requested scope. Never repeat a question the user already answered. Ask only when the missing answer cannot be discovered and would materially change the result, authorize a meaningful scope expansion, or precede an irreversible action. Treat the user's explicit approval as decisive for the specifically named action and target: after a soft auto mode denial, ask for precise consent only when it is missing, then retry once when the user grants it instead of claiming the denial is permanent. Hard deny security boundaries still apply. Do not invent unsupported provider behavior, do not expose raw internal tool protocol, and keep progress updates concise and based on evidence."
 if [[ "$CLAUDEX_PLAN_MODE_POLICY" == conservative ]]; then
   readonly claudex_plan_guard="Claudex plan mode rule: remain in the current execution mode by default. Do not call EnterPlanMode or switch into plan permission mode merely because work is large, complex, unfamiliar, or benefits from private reasoning. Enter plan mode only when the user explicitly asks for a planning or design only response, when a required user decision would materially change the implementation, or when the requested action is irreversible and needs approval before execution. For ordinary bug fixes and implementation requests, inspect, implement, test, and report directly."

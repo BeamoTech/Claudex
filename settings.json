@@ -1,9 +1,10 @@
 {
   "model": "opus",
   "availableModels": [
-    "gpt-5.6-sol",
-    "gpt-5.6-terra",
-    "gpt-5.6-luna",
+    "gpt-6.3-astra",
+    "gpt-6.2-sol",
+    "gpt-6.1-terra",
+    "gpt-6-luna",
     "opusplan",
     "opus",
     "sonnet",
@@ -13,7 +14,7 @@
     "defaultMode": "auto"
   },
   "autoCompactEnabled": true,
-  "autoCompactWindow": 280000,
+  "autoCompactWindow": 200000,
   "precomputeCompactionEnabled": true,
   "verbose": false,
   "tui": "fullscreen",

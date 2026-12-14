@@ -123,7 +123,7 @@ if (releaseHeadings.length === 0) {
   if (latestVersion !== manifest.version) {
     failures.push(`CHANGELOG latest released version ${latestVersion} does not match package version ${manifest.version}`);
   }
-  const expectedUnreleased = `https://github.com/BeamoINT/Claudex/compare/v${latestVersion}...HEAD`;
+  const expectedUnreleased = `https://github.com/BeamoTech/Claudex/compare/v${latestVersion}...HEAD`;
   if (releaseLinks.get('Unreleased') !== expectedUnreleased) {
     failures.push(`CHANGELOG Unreleased link must compare v${latestVersion} to HEAD`);
   }
@@ -132,8 +132,8 @@ if (releaseHeadings.length === 0) {
     const version = releaseHeadings[index];
     const previousVersion = releaseHeadings[index + 1];
     const expected = previousVersion
-      ? `https://github.com/BeamoINT/Claudex/compare/v${previousVersion}...v${version}`
-      : `https://github.com/BeamoINT/Claudex/releases/tag/v${version}`;
+      ? `https://github.com/BeamoTech/Claudex/compare/v${previousVersion}...v${version}`
+      : `https://github.com/BeamoTech/Claudex/releases/tag/v${version}`;
     if (releaseLinks.get(version) !== expected) {
       failures.push(`CHANGELOG link for ${version} must be ${expected}`);
     }

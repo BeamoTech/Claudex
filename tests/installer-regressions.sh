@@ -54,7 +54,7 @@ exec "$CLAUDEX_TEST_REAL_STAT" "$@"
 EOF
 cat > "$config/bin/cliproxyapi" <<'EOF'
 #!/usr/bin/env bash
-[[ "${1:-}" == -version ]] && { printf '%s\n' 'Version: 7.2.80'; exit 0; }
+[[ "${1:-}" == -version ]] && { printf '%s\n' 'Version: 8.1.27'; exit 0; }
 exit 0
 EOF
 chmod +x "$fake_bin/codex" "$fake_bin/claude" "$fake_bin/stat" "$config/bin/cliproxyapi"
@@ -207,7 +207,7 @@ exec "$(command -v npm)" "\$@"
 EOF
 cat > "$managed_config/bin/cliproxyapi" <<'EOF'
 #!/usr/bin/env bash
-[[ "${1:-}" == -version ]] && { printf '%s\n' 'Version: 7.2.80'; exit 0; }
+[[ "${1:-}" == -version ]] && { printf '%s\n' 'Version: 8.1.27'; exit 0; }
 exit 0
 EOF
 cat > "$managed_config/install.json" <<EOF
@@ -313,6 +313,64 @@ if (
 fi
 grep -F 'install.sh: could not determine the absolute installer invocation directory' \
   "$temporary/deleted-cwd.err" >/dev/null
+
+# Archive self updates skip third party dependency installs, yet a new release
+# can pin a newer managed compatibility service. A stale managed copy must be
+# refreshed through the same verified download, and a failed or mismatched
+# download must roll back without replacing the previous binary.
+refresh_home="$temporary/proxy-refresh-home"
+refresh_config="$refresh_home/.config/claudex"
+refresh_bin="$temporary/proxy-refresh-bin"
+refresh_curl_log="$temporary/proxy-refresh-curl.log"
+mkdir -p "$refresh_config/bin" "$refresh_home/.codex" "$refresh_bin"
+cp "$home/.codex/auth.json" "$refresh_home/.codex/auth.json"
+cat > "$refresh_bin/curl" <<'EOF'
+#!/usr/bin/env bash
+output="" url=""
+while (( $# )); do
+  case "$1" in --output) output="$2"; shift 2 ;; *) url="$1"; shift ;; esac
+done
+printf '%s\n' "$url" >> "$CLAUDEX_TEST_CURL_LOG"
+[[ -z "$output" ]] || printf '%s' 'not the pinned archive' > "$output"
+EOF
+chmod +x "$refresh_bin/curl"
+refresh_env=(
+  HOME="$refresh_home"
+  PATH="$refresh_bin:$fake_bin:$PATH"
+  CLAUDEX_SKIP_DEPENDENCY_INSTALL=1
+  CLAUDEX_SKIP_SERVICE_START=1
+  CLAUDEX_INSTALL_METHOD=archive
+  CLAUDEX_BIN_DIR="$refresh_home/.local/bin"
+  CLAUDEX_TEST_REAL_STAT="$real_stat"
+  CLAUDEX_TEST_CURL_LOG="$refresh_curl_log"
+)
+pinned_proxy_version=$(sed -n 's/^readonly proxy_version="\(.*\)"$/\1/p' "$root/install.sh")
+[[ "$pinned_proxy_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+write_refresh_proxy() {
+  printf '%s\n' '#!/usr/bin/env bash' \
+    "[[ \"\${1:-}\" == -version ]] && printf '%s\\n' 'Version: $1'" 'exit 0' \
+    > "$refresh_config/bin/cliproxyapi"
+  chmod +x "$refresh_config/bin/cliproxyapi"
+}
+# No managed copy: the dependency skip still applies and nothing is fetched.
+env "${refresh_env[@]}" "$root/install.sh" >/dev/null
+[[ ! -e "$refresh_curl_log" && ! -e "$refresh_config/bin/cliproxyapi" ]]
+# A current managed copy is reused without a download.
+write_refresh_proxy "$pinned_proxy_version"
+env "${refresh_env[@]}" "$root/install.sh" >/dev/null
+[[ ! -e "$refresh_curl_log" ]]
+# A superseded managed copy triggers the pinned, checksum verified download.
+write_refresh_proxy 7.2.80
+if env "${refresh_env[@]}" "$root/install.sh" >"$temporary/proxy-refresh.out" 2>"$temporary/proxy-refresh.err"; then
+  printf '%s\n' 'expected a mismatched compatibility service download to fail the update' >&2
+  exit 1
+fi
+case "$(uname -s)" in Darwin) refresh_os=darwin ;; *) refresh_os=linux ;; esac
+case "$(uname -m)" in x86_64|amd64) refresh_arch=amd64 ;; *) refresh_arch=aarch64 ;; esac
+grep -Fx "https://github.com/router-for-me/CLIProxyAPI/releases/download/v$pinned_proxy_version/CLIProxyAPI_${pinned_proxy_version}_${refresh_os}_${refresh_arch}.tar.gz" \
+  "$refresh_curl_log" >/dev/null
+grep -F 'compatibility service checksum mismatch' "$temporary/proxy-refresh.err" >/dev/null
+[[ "$("$refresh_config/bin/cliproxyapi" -version)" == 'Version: 7.2.80' ]]
 
 # Cross-platform source checks enforce the Windows installer ACL policy even on
 # Unix CI: direct/archive bin directories are private, while package-manager
