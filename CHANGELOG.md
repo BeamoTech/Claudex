@@ -5,6 +5,8 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-14
+
 ### Changed
 
 - Moved managed sessions to the GPT-6 model family. GPT-6.3 Astra is the new
@@ -681,7 +683,8 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
 - Claude in Chrome first party profile support.
 - Cross platform regression coverage in GitHub Actions.
 
-[Unreleased]: https://github.com/BeamoTech/Claudex/compare/v1.6.4...HEAD
+[Unreleased]: https://github.com/BeamoTech/Claudex/compare/v1.7.0...HEAD
+[1.7.0]: https://github.com/BeamoTech/Claudex/compare/v1.6.4...v1.7.0
 [1.6.4]: https://github.com/BeamoTech/Claudex/compare/v1.6.3...v1.6.4
 [1.6.3]: https://github.com/BeamoTech/Claudex/compare/v1.6.2...v1.6.3
 [1.6.2]: https://github.com/BeamoTech/Claudex/compare/v1.6.1...v1.6.2
