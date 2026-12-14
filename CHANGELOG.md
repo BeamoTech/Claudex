@@ -13,7 +13,8 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
   `--terra`, and GPT-6 Luna backs `--luna`, the background classifier and the
   `Luna (medium)` agent.
 - Renamed the combined plan mode to Astraplan (`--astraplan`), where Astra
-  plans and Sol implements; `--solplan` remains an alias.
+  plans and Sol implements; `/model astraplan` selects it inside a session,
+  and `--solplan` and `/model solplan` remain aliases.
 - Lowered the default context window to 272k tokens with automatic compaction
   at 200k to match GPT-6.3 Astra.
 - Retired GPT-5.6 model IDs in private configuration now move to their GPT-6
@@ -31,6 +32,19 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
 - Refreshed the managed compatibility service during archive self updates so a
   new pin is installed instead of leaving the previous binary in place, or on
   Windows, pointing the launcher at a missing versioned binary.
+- Preserved expandable user PATH entries on Windows; installs no longer rewrite
+  the user PATH as a literal string, and test runs no longer touch it.
+- Recovered Windows installs interrupted under an earlier compatibility
+  service pin instead of failing every later install.
+- Recorded failed Unix update applies so `claudex self-update --status` shows
+  the reason, matching Windows.
+- Fixed skill bridge snapshot retention for live sessions, collision suffixes,
+  frontmatter fences with trailing spaces, exact `SKILL.md` publication,
+  locale dependent names under Turkish and other locales, and credential
+  filtering through symbolic links.
+- Kept typed input in sync after a lone Escape or application cursor keys, kept
+  the welcome plan label intact across split writes, and stopped rewriting
+  `/model solplan` on a continuation line.
 
 ### Security
 
