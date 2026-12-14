@@ -294,7 +294,7 @@ claim against current source before acting on it.
 - Bash and PowerShell parity differences (case insensitive flag matching in
   PowerShell, multi value option parsing, the private env file readers, and
   leader guard prompt wording): resolved on `t3/improvement-sweep`, see
-  CLX-2026-12-14-03.
+  CLX-2026-12-14-05.
 
 ### UW-1 resolution, 2026-12-14
 
@@ -305,5 +305,5 @@ claim against current source before acting on it.
 - Also found: a stray `Microsoft/Windows/PowerShell/ModuleAnalysisCache` file
   appears in the checkout root during `test.ps1`, which means some test child
   starts PowerShell without `LOCALAPPDATA`. It is harmless test noise. Resolved in
-  CLX-2026-12-14-03: the writer is the long running
+  CLX-2026-12-14-05: the writer is the long running
   `windows-lock-forced-publication-failure-test` launcher child.
