@@ -62,6 +62,36 @@ claim against current source before acting on it.
   updated with tests passing; PR opened only with owner approval.
 - Next action: see the latest checkpoint below.
 
+### Checkpoint 2026-12-14 (final local state)
+
+- Status: source work complete and verified locally; waiting on owner
+  approval for push, PR, release and website deploy. Nothing is pushed.
+- Head `df04183` (25 commits over `main`). All three child branches are
+  merged; the helper audit follow ups are fixed with regressions.
+- Passing on `df04183`: full `test.ps1` (Windows PowerShell 5.1), full
+  `./test.sh` (WSL Ubuntu), `npm test`, `check-docs`, `bash -n` on every
+  shell entry point, `git diff --check` against `main`.
+- Not run: hosted CI matrix (macOS, Ubuntu, Windows, Node 18, legacy Linux,
+  package artifacts). It runs automatically on the PR; do not trigger it
+  manually.
+- Next actions, each needing owner approval:
+  1. Push the branch and open a PR to `main`; follow the Greptile rules.
+  2. After merge, release: bump `package.json`, turn Unreleased into the new
+     SemVer in the CHANGELOG, tag, publish the GitHub Release, update
+     Homebrew and Scoop with exact asset hashes.
+  3. Then deploy the website branch `feat/gpt6-model-lineup` (`845ac73`).
+- Owner decisions still open: CODEOWNERS and MAINTAINERS still name the
+  retired BeamoINT owner; LICENSE holder name; WinGet ID `BeamoINT.Claudex`;
+  registering the free BeamoINT name defensively (its old repository URL
+  redirects, which is a repository takeover risk); a release approval gate.
+- Deferred engineering items: the stray `ModuleAnalysisCache` from
+  `test.ps1` (USERPROFILE points at a fake home, so the local app data
+  folder resolves empty; not reproduced in isolation); UW-3 parity items;
+  installer items (unbounded backups, install lock stale reclaim race, `cp -p`
+  rollback while a binary runs, Node checksums fetched from the same moving
+  location, unpinned Claude installer and Codex npm package, untested in
+  repository bootstraps).
+
 ### Checkpoint 2026-12-14 (evening)
 
 - Local head `6dbc00b` on `fix/gpt6-models-and-production-audit`; not pushed.
