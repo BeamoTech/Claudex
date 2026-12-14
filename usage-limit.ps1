@@ -423,6 +423,12 @@ function Recover-RefreshLockBarriers {
         $nonce = Get-RefreshLockField $owner 'nonce'; $generation = Get-RefreshGenerationNonce $barrier
         $legacy = Get-LegacyRefreshOwnerRecord $barrier
         $age = Get-RefreshLockAgeSeconds $barrier
+        # A live owner releasing its own generation renames it to a release
+        # barrier and deletes it a moment later. Restoring it as the canonical
+        # lock would leave that lock behind the exiting owner, so wait out the
+        # release grace first.
+        if ($info.Name.StartsWith('refresh.lock.quarantine.release.', [StringComparison]::Ordinal) -and
+            $nonce -and $age -lt 2 -and (Test-RefreshOwnerCurrent $owner)) { continue }
         if ($nonce -and (Test-RefreshOwnerCurrent $owner)) {
             if (-not (Test-Path -LiteralPath $refreshLock)) { try { Move-Item -LiteralPath $barrier -Destination $refreshLock -ErrorAction Stop } catch { } }
         } elseif ($legacy -and (Test-LegacyRefreshOwnerCurrent $legacy)) {
@@ -436,12 +442,19 @@ function Recover-RefreshLockBarriers {
     }
 }
 
-function Remove-OwnedRefreshGeneration([string] $ExpectedNonce) {
+function Remove-OwnedRefreshGeneration([string] $ExpectedNonce, [string] $Purpose = '') {
     if ([string]::IsNullOrWhiteSpace($ExpectedNonce)) { return $false }
     $currentGeneration = Get-RefreshGenerationNonce
     $currentOwner = Get-RefreshLockField $refreshOwnerFile 'nonce'
     if ($currentGeneration -ne $ExpectedNonce -and $currentOwner -ne $ExpectedNonce) { return $false }
-    $quarantine = $refreshLock + '.quarantine.' + $PID + '.' + [guid]::NewGuid().ToString('N')
+    if ($Purpose -eq 'release') {
+        # Renaming keeps the directory time, so refresh it first: contenders
+        # measure the release grace from now, not from the acquisition.
+        try { [IO.Directory]::SetLastWriteTimeUtc($refreshLock, [DateTime]::UtcNow) } catch { }
+        $quarantine = $refreshLock + '.quarantine.release.' + $PID + '.' + [guid]::NewGuid().ToString('N')
+    } else {
+        $quarantine = $refreshLock + '.quarantine.' + $PID + '.' + [guid]::NewGuid().ToString('N')
+    }
     Invoke-RefreshLockTestPause 'BEFORE_RENAME'
     try { Move-Item -LiteralPath $refreshLock -Destination $quarantine -ErrorAction Stop } catch { return $false }
     Invoke-RefreshLockTestPause 'AFTER_RENAME'
@@ -1214,8 +1227,17 @@ try {
     $refreshFailed = $true
     if ($RefreshCache) { [Console]::Error.WriteLine("usage-limit: $($_.Exception.Message)") }
 } finally {
-    if ($ownsRefreshLock -and (Test-Path -LiteralPath $refreshLock -PathType Container)) {
-        if ($ownedRefreshToken) { [void] (Remove-OwnedRefreshGeneration $ownedRefreshToken) }
+    if ($ownsRefreshLock -and $ownedRefreshToken -and (Test-Path -LiteralPath $refreshLock -PathType Container)) {
+        foreach ($releaseAttempt in 1..50) {
+            if (Remove-OwnedRefreshGeneration $ownedRefreshToken 'release') { break }
+            # A contender from an older release can still restore this live
+            # owner's release barrier as the canonical lock. Release again only
+            # while the canonical generation is still exactly this one.
+            $currentReleaseNonce = Get-RefreshGenerationNonce
+            if (-not $currentReleaseNonce) { $currentReleaseNonce = Get-RefreshLockField $refreshOwnerFile 'nonce' }
+            if ($currentReleaseNonce -ne $ownedRefreshToken) { break }
+            Start-Sleep -Milliseconds 20
+        }
     }
     if ($env:CLAUDEX_TEST_MODE -eq '1' -and $env:CLAUDEX_TEST_USAGE_REFRESH_EXIT_FILE) {
         [IO.File]::WriteAllText($env:CLAUDEX_TEST_USAGE_REFRESH_EXIT_FILE, "exited`n", $utf8)

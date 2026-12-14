@@ -230,6 +230,40 @@ case_appserver_window_without_duration() {
   fi
 }
 
+# 1b. The usage refresh lock had the same release race as the credential
+# lock: a contender restored the releasing refresher's quarantine as the
+# canonical lock, which then outlived the refresher.
+case_usage_refresh_lock_release_race() {
+  local name=usage-refresh-lock-release-race lock a_pid b_pid a_status=0 b_status=0 restored=0
+  new_home "$name"
+  mkdir -p "$tmp/$name"
+  lock="$CLAUDEX_CONFIG_DIR/usage-cache/refresh.lock"
+  CLAUDEX_TEST_MODE=1 CLAUDEX_USAGE_SOURCE=app-server \
+    CLAUDEX_TEST_REFRESH_LOCK_AFTER_RENAME_READY_FILE="$tmp/$name/released" \
+    CLAUDEX_TEST_REFRESH_LOCK_AFTER_RENAME_CONTINUE_FILE="$tmp/$name/continue" \
+    "$root/usage-limit" --refresh-cache >/dev/null 2>"$tmp/$name/a.err" &
+  a_pid=$!
+  wait_file "$tmp/$name/released" || { failed "$name" "refresher never released: $(<"$tmp/$name/a.err")"; kill "$a_pid"; return; }
+  CLAUDEX_TEST_MODE=1 CLAUDEX_USAGE_SOURCE=app-server \
+    CLAUDEX_TEST_REFRESH_LOCK_CONTENDED_READY_FILE="$tmp/$name/contended" \
+    "$root/usage-limit" --refresh-cache >/dev/null 2>"$tmp/$name/b.err" &
+  b_pid=$!
+  wait_file "$tmp/$name/contended" || true
+  [[ ! -d "$lock" ]] || restored=1
+  : > "$tmp/$name/continue"
+  wait "$a_pid" || a_status=$?
+  wait "$b_pid" || b_status=$?
+  if (( restored )); then
+    failed "$name" "contender restored the releasing owner's barrier as the canonical lock"
+  elif (( a_status != 0 || b_status != 0 )); then
+    failed "$name" "refresh failed (A $a_status, B $b_status): $(<"$tmp/$name/a.err") $(<"$tmp/$name/b.err")"
+  elif [[ -e "$lock" ]] || compgen -G "$lock.quarantine.*" >/dev/null; then
+    failed "$name" 'lock or quarantine remained after both refreshers exited'
+  else
+    pass "$name"
+  fi
+}
+
 write_proxy_credential() {
   printf '%s\n' '{"type":"codex","access_token":"secret-usage-token","refresh_token":"r","account_id":"workspace-1","email":"one@example.com"}' \
     > "$CLAUDEX_CODEX_AUTH_DIR/codex-one.json"
@@ -320,6 +354,7 @@ case_statusline_current_usage_fallback() {
 
 for case_name in \
   case_lock_release_race \
+  case_usage_refresh_lock_release_race \
   case_relaxed_auth_validation \
   case_same_workspace_member_switch \
   case_watcher_invalid_backoff \

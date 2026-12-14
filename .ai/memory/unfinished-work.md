@@ -5,7 +5,8 @@ claim against current source before acting on it.
 
 ## CLX-2026-12-14-02: helper script audit fixes (child branch)
 
-- Status: in progress (fixes committed and verified locally; awaiting parent merge)
+- Status: merged locally into `fix/gpt6-models-and-production-audit` as
+  `5a0304c`; follow ups below are fixed there
 - Date/author: 2026-12-14, Claude Code implementation subagent for the
   repository owner
 - Repo/branch: BeamoTech/Claudex, `t3/fix-helper-script-bugs` from `c474897`
@@ -30,6 +31,12 @@ claim against current source before acting on it.
   Windows rejects the whole refresh; a full `./test.ps1` run leaves an
   untracked `Microsoft/Windows/PowerShell/ModuleAnalysisCache` in the
   repository root (source step not yet identified).
+- Follow ups, done by the parent on the audit branch: `4f13074` drops an app
+  server window without a duration on Windows as on Unix; the next commit
+  gives the usage refresh lock the same release barrier as the credential
+  lock on both platforms. Each has a regression in both helper audit suites
+  that failed before the fix. The `ModuleAnalysisCache` item stays open
+  under CLX-2026-12-14-01.
 
 ## CLX-2026-12-14-01: production audit, GPT-6 model migration, bug sweep
 

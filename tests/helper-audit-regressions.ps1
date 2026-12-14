@@ -27,7 +27,8 @@ $script:managedVariables = @(
     'CLAUDEX_TEST_SESSION_SYNC_LOCK_WAIT_READY_FILE', 'CLAUDEX_AUTH_WATCH_SECONDS', 'CLAUDEX_AUTH_WATCH_READY_FILE',
     'FAKE_CODEX_STATUS_LOG', 'CLAUDEX_CURL_BIN', 'CLAUDEX_USAGE_SOURCE', 'CLAUDEX_INSECURE_TEST_ALLOW_USAGE_URL',
     'CLAUDEX_USAGE_URL', 'FAKE_CURL_RESPONSE', 'CLAUDEX_USAGE_DISPLAY', 'CLAUDEX_STATUSLINE_COLUMNS', 'CLAUDEX_CODEX_AUTH_FILE',
-    'FAKE_APPSERVER_RESPONSE'
+    'FAKE_APPSERVER_RESPONSE', 'CLAUDEX_TEST_REFRESH_LOCK_AFTER_RENAME_READY_FILE',
+    'CLAUDEX_TEST_REFRESH_LOCK_AFTER_RENAME_CONTINUE_FILE', 'CLAUDEX_TEST_REFRESH_LOCK_CONTENDED_READY_FILE'
 )
 $savedEnvironment = @{}
 foreach ($name in $script:managedVariables + @('PATH')) { $savedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
@@ -303,6 +304,45 @@ function Test-NullWindowsAccepted {
     Write-Pass $name
 }
 
+# 1b. The usage refresh lock had the same release race as the credential
+# lock: a contender restored the releasing refresher's quarantine as the
+# canonical lock, which then outlived the refresher.
+function Test-UsageRefreshLockReleaseRace {
+    $name = 'usage-refresh-lock-release-race'
+    $caseRoot = Use-TestHome $name
+    $lock = Join-Path $env:CLAUDEX_CONFIG_DIR 'usage-cache\refresh.lock'
+    $responseFile = Join-Path $caseRoot 'appserver.json'
+    [IO.File]::WriteAllText($responseFile, '{"rateLimits":{"limitId":"codex","planType":"plus","primary":{"usedPercent":25,"windowDurationMins":300,"resetsAt":0}},"rateLimitsByLimitId":{}}', $utf8)
+    $env:FAKE_APPSERVER_RESPONSE = $responseFile
+    $env:CLAUDEX_USAGE_SOURCE = 'app-server'
+    $env:CLAUDEX_TEST_MODE = '1'
+    $released = Join-Path $caseRoot 'released'; $continue = Join-Path $caseRoot 'continue'; $contended = Join-Path $caseRoot 'contended'
+    $env:CLAUDEX_TEST_REFRESH_LOCK_AFTER_RENAME_READY_FILE = $released
+    $env:CLAUDEX_TEST_REFRESH_LOCK_AFTER_RENAME_CONTINUE_FILE = $continue
+    $owner = $null; $contender = $null
+    try {
+        $owner = Start-Helper $usageHelper @('-RefreshCache') (Join-Path $caseRoot 'a')
+        Remove-Item Env:CLAUDEX_TEST_REFRESH_LOCK_AFTER_RENAME_READY_FILE, Env:CLAUDEX_TEST_REFRESH_LOCK_AFTER_RENAME_CONTINUE_FILE -ErrorAction SilentlyContinue
+        if (-not (Wait-TestPath $released)) { Write-Fail $name 'refresher never released its lock'; return }
+        $env:CLAUDEX_TEST_REFRESH_LOCK_CONTENDED_READY_FILE = $contended
+        $contender = Start-Helper $usageHelper @('-RefreshCache') (Join-Path $caseRoot 'b')
+        Remove-Item Env:CLAUDEX_TEST_REFRESH_LOCK_CONTENDED_READY_FILE -ErrorAction SilentlyContinue
+        [void] (Wait-TestPath $contended)
+        $restored = Test-Path -LiteralPath $lock -PathType Container
+        [IO.File]::WriteAllText($continue, "continue`n", $utf8)
+        $ownerExited = $owner.WaitForExit(30000); $contenderExited = $contender.WaitForExit(30000)
+        $leftovers = @(Get-ChildItem -LiteralPath (Split-Path $lock) -Directory -Filter 'refresh.lock*' -ErrorAction SilentlyContinue)
+        if ($restored) { Write-Fail $name "contender restored the releasing owner's barrier as the canonical lock" }
+        elseif (-not $ownerExited -or -not $contenderExited) { Write-Fail $name 'a refresher did not exit' }
+        elseif ($owner.ExitCode -ne 0 -or $contender.ExitCode -ne 0) { Write-Fail $name "refresh failed (A $($owner.ExitCode), B $($contender.ExitCode))" }
+        elseif ($leftovers.Count -gt 0) { Write-Fail $name "lock or quarantine remained: $(($leftovers | ForEach-Object Name) -join ', ')" }
+        else { Write-Pass $name }
+    } finally {
+        if (-not (Test-Path -LiteralPath $continue)) { [IO.File]::WriteAllText($continue, "continue`n", $utf8) }
+        Stop-Helper $owner; Stop-Helper $contender
+    }
+}
+
 # An app-server window without a positive duration cannot be labeled. Unix
 # drops just that window; Windows must not reject the whole refresh.
 function Test-AppServerWindowWithoutDuration {
@@ -354,7 +394,7 @@ function Test-StatuslineCurrentUsage {
 }
 
 $cases = @(
-    'Test-LockReleaseRace', 'Test-RelaxedAuthValidation', 'Test-SameWorkspaceMemberSwitch', 'Test-WatcherInvalidBackoff',
+    'Test-LockReleaseRace', 'Test-UsageRefreshLockReleaseRace', 'Test-RelaxedAuthValidation', 'Test-SameWorkspaceMemberSwitch', 'Test-WatcherInvalidBackoff',
     'Test-LastRefreshPreserved', 'Test-UsageLimitArgumentBinding', 'Test-NullWindowsAccepted', 'Test-AppServerWindowWithoutDuration', 'Test-MissingUsedPercentUnknown',
     'Test-StatuslineCurrentUsage'
 )
