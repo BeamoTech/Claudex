@@ -18,6 +18,19 @@ failures=0
 pass() { printf 'ok   %s\n' "$1"; }
 failed() { printf 'FAIL %s: %s\n' "$1" "$2" >&2; failures=$(( failures + 1 )); }
 
+# Print what a failing identity case saw, so a platform specific failure in CI
+# can be diagnosed from the log. Test tokens and accounts are fixtures.
+dump_identity_state() {
+  local name="$1" token="${2:-}"
+  {
+    printf -- '--- %s diagnostics (bash %s, %s)\n' "$name" "$BASH_VERSION" "$(jq --version 2>&1)"
+    [[ -z "$token" ]] || printf 'token payload: %s\n' "$(printf '%s' "$token" | cut -d. -f2)"
+    [[ ! -r "$tmp/$name/err" ]] || printf 'stderr: %s\n' "$(<"$tmp/$name/err")"
+    ls -la "$CLAUDEX_CODEX_AUTH_DIR" "$CLAUDEX_CONFIG_DIR" 2>&1
+    jq -c 'del(.access_token, .refresh_token)' "$CLAUDEX_CODEX_AUTH_DIR/codex-claudex-managed.json" 2>&1
+  } >&2
+}
+
 wait_file() {
   local path="$1" deadline=$(( SECONDS + 20 ))
   while [[ ! -e "$path" ]]; do
@@ -124,6 +137,7 @@ case_relaxed_auth_validation() {
   fi
   if ! jq -e '.account_id == "workspace-1" and .email == "one@example.com"' \
       "$CLAUDEX_CODEX_AUTH_DIR/codex-claudex-managed.json" >/dev/null; then
+    dump_identity_state "$name" "$token"
     failed "$name" 'account_id was not derived from the ID token'
     return
   fi
@@ -160,6 +174,7 @@ case_same_workspace_member_switch() {
   write_auth "{\"auth_mode\":\"chatgpt\",\"tokens\":{\"id_token\":\"$second\",\"access_token\":\"access-2\",\"refresh_token\":\"refresh-2\",\"account_id\":\"workspace-1\"}}"
   "$root/codex-session" sync >/dev/null 2>&1 || { failed "$name" 'second sync failed'; return; }
   if [[ -e "$CLAUDEX_CONFIG_DIR/usage-cache/summary" || -e "$CLAUDEX_CONFIG_DIR/codex-usage-account" ]]; then
+    dump_identity_state "$name" "$second"
     failed "$name" 'cached usage or account selection survived a member switch'
     return
   fi
