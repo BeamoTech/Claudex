@@ -443,6 +443,145 @@ try {
   write(path.join(commentedPolicy, 'agents', 'openai.yaml'), '# policy: { allow_implicit_invocation: false }\n');
   assert.strictEqual(api.codexPolicyDisablesImplicit(commentedPolicy), false, 'commented policy must stay inactive');
 
+  const isolated = (name) => {
+    const isolatedHome = path.join(temporary, name, 'home');
+    const isolatedRepo = path.join(temporary, name, 'repo');
+    const isolatedInventory = path.join(temporary, name, 'plugins.json');
+    fs.mkdirSync(path.join(isolatedRepo, '.git'), { recursive: true });
+    write(isolatedInventory, '[]\n');
+    return {
+      home: isolatedHome,
+      claudeHome: path.join(isolatedHome, '.claude'),
+      repo: isolatedRepo,
+      environment: {
+        ...environment,
+        HOME: isolatedHome,
+        USERPROFILE: isolatedHome,
+        CLAUDEX_CONFIG_DIR: path.join(isolatedHome, '.config', 'claudex'),
+        CLAUDEX_CLAUDE_CONFIG_DIR: path.join(isolatedHome, '.claude'),
+        CODEX_HOME: path.join(isolatedHome, '.codex'),
+        CLAUDEX_TEST_CODEX_PLUGIN_LIST_FILE: isolatedInventory,
+      },
+    };
+  };
+  const manifestOf = (result) => JSON.parse(fs.readFileSync(path.join(result.overlay, 'manifest.json'), 'utf8'));
+
+  // Collision suffixes must already be normalized aliases. A truncated base
+  // ending in a hyphen used to produce `...a--2`, which failed manifest
+  // validation and forced a rebuild (and deletion) on every launch.
+  const suffixFixture = isolated('normalized-collision-suffix');
+  const longCommand = `${'a'.repeat(45)}-${'b'.repeat(10)}`;
+  for (const folder of ['first', 'second', 'third']) {
+    write(path.join(suffixFixture.claudeHome, 'commands', folder, `${longCommand}.md`),
+      `---\ndescription: ${folder} long command\n---\n\nRun ${folder}.\n`);
+  }
+  const suffixFirst = invoke('sync', suffixFixture.environment, suffixFixture.repo);
+  for (const entry of suffixFirst.skills) {
+    assert.strictEqual(api.skillAlias(entry.alias), entry.alias, `collision alias is not normalized: ${entry.alias}`);
+  }
+  assert.strictEqual(suffixFirst.skills.filter((entry) => entry.kind === 'claude-command').length, 4,
+    'every colliding command needs a published alias');
+  const suffixSecond = invoke('sync', suffixFixture.environment, suffixFixture.repo);
+  assert.strictEqual(suffixSecond.overlay, suffixFirst.overlay);
+  assert.strictEqual(manifestOf(suffixSecond).publishedAt, manifestOf(suffixFirst).publishedAt,
+    'an unchanged snapshot with long collision aliases must be reused rather than rebuilt');
+
+  // Frontmatter fences may carry trailing whitespace and the block may be
+  // empty. Neither may cause a second frontmatter block to be prepended.
+  assert(api.frontmatter('--- \nname: spaced\n---  \nbody\n'), 'trailing whitespace on fences must be accepted');
+  assert(api.frontmatter('---\r\n---\r\nbody\r\n'), 'an empty CRLF frontmatter block must be accepted');
+  assert(api.frontmatter('---\n---\nbody\n'), 'an empty frontmatter block must be accepted');
+  assert(api.frontmatter('﻿---\t\n---\n'), 'a BOM and tab padded fence must be accepted');
+  assert.strictEqual(api.frontmatter('---\n---\nbody\n').rest, 'body\n');
+  const spacedManual = api.ensureManualOnly('--- \ndescription: spaced\n---\nbody\n');
+  assert.strictEqual(spacedManual, '---\ndisable-model-invocation: true\ndescription: spaced\n---\nbody\n');
+  assert.strictEqual(api.ensureManualOnly('---\n---\nbody\n'), '---\ndisable-model-invocation: true\n---\nbody\n');
+  const fenceFixture = isolated('frontmatter-fences');
+  write(path.join(fenceFixture.claudeHome, 'skills', 'spaced-fence', 'SKILL.md'),
+    '--- \ndescription: SPACED_FENCE_DESCRIPTION\nallowed-tools: Read\nmodel: opus\n---   \n\nSpaced body.\n');
+  write(path.join(fenceFixture.claudeHome, 'commands', 'empty-fence.md'), '---\n---\n\nEMPTY_FENCE_BODY\n');
+  const fenceResult = invoke('sync', fenceFixture.environment, fenceFixture.repo);
+  const fenceSkills = path.join(fenceResult.overlay, '.claude', 'skills');
+  for (const [alias, expected] of [
+    ['spaced-fence', ['name: spaced-fence', 'description: SPACED_FENCE_DESCRIPTION', 'allowed-tools: Read']],
+    ['empty-fence', ['name: empty-fence', 'description: Imported Claude command empty-fence']],
+  ]) {
+    const published = fs.readFileSync(path.join(fenceSkills, alias, 'SKILL.md'), 'utf8');
+    const parsed = api.frontmatter(published);
+    assert(parsed, `${alias} lost its frontmatter`);
+    for (const field of expected) {
+      assert(parsed.body.split('\n').includes(field), `${alias} frontmatter is missing ${field}: ${JSON.stringify(published)}`);
+    }
+    assert(!api.frontmatter(parsed.rest.replace(/^\s+/, '')), `${alias} received a second frontmatter block`);
+    if (alias === 'spaced-fence') {
+      assert(parsed.body.split('\n').some((line) => /^model: \S/.test(line) && line !== 'model: opus'),
+        'a model pin behind a spaced fence must be remapped inside the frontmatter');
+    }
+  }
+  assert(fenceResult.modelMappings.some((entry) => entry.from === 'opus'), 'model pins behind a spaced fence must be remapped');
+
+  // The published SKILL.md must be the exact file that discovery validated.
+  // On a case-sensitive filesystem a stray lowercase skill.md sorts first.
+  const caseFixture = isolated('skill-file-case');
+  const caseSkill = path.join(caseFixture.home, '.agents', 'skills', 'case-skill');
+  skill(caseSkill, 'case-skill', 'VALIDATED_SKILL_BODY');
+  write(path.join(caseSkill, 'skill.md'), '---\nname: stray\ndescription: stray file\n---\n\nSTRAY_SKILL_BODY\n');
+  if (fs.readdirSync(caseSkill).length === 2) {
+    const caseResult = invoke('sync', caseFixture.environment, caseFixture.repo);
+    const published = fs.readFileSync(path.join(caseResult.overlay, '.claude', 'skills', 'case-skill', 'SKILL.md'), 'utf8');
+    assert(published.includes('VALIDATED_SKILL_BODY') && !published.includes('STRAY_SKILL_BODY'),
+      'a stray lowercase skill.md replaced the validated SKILL.md');
+  }
+  assert.strictEqual(api.primarySkillFile([
+    { relative: 'skill.md' }, { relative: 'SKILL.md' }, { relative: 'Skill.md' },
+  ]).relative, 'SKILL.md', 'the exact SKILL.md entry must be preferred');
+  assert.strictEqual(api.primarySkillFile([{ relative: 'notes/SKILL.md' }, { relative: 'Skill.md' }]).relative, 'Skill.md',
+    'a case-insensitive filesystem spelling remains usable when it is the only root skill file');
+
+  // Alias normalization and ordering must not depend on the host locale.
+  // Simulate a default locale by routing locale-sensitive String methods
+  // called without an explicit locale through the requested one.
+  const localeShim = path.join(temporary, 'locale-shim.cjs');
+  write(localeShim, [
+    "'use strict';",
+    'const locale = process.env.CLAUDEX_TEST_DEFAULT_LOCALE;',
+    'const lower = String.prototype.toLocaleLowerCase;',
+    'const upper = String.prototype.toLocaleUpperCase;',
+    'const compare = String.prototype.localeCompare;',
+    'String.prototype.toLocaleLowerCase = function (locales) { return lower.call(this, locales === undefined ? locale : locales); };',
+    'String.prototype.toLocaleUpperCase = function (locales) { return upper.call(this, locales === undefined ? locale : locales); };',
+    'String.prototype.localeCompare = function (other, locales, options) { return compare.call(this, other, locales === undefined ? locale : locales, options); };',
+    '',
+  ].join('\n'));
+  if ('I'.toLocaleLowerCase('tr') === 'ı' && 'ö'.localeCompare('z', 'sv') > 0 && 'ö'.localeCompare('z', 'en') < 0) {
+    const localeFixture = isolated('locale-independence');
+    write(path.join(localeFixture.claudeHome, 'skills', 'ISSUE', 'SKILL.md'), '---\ndescription: uppercase skill\n---\n\nIssue body.\n');
+    write(path.join(localeFixture.claudeHome, 'skills', 'ISSUE', 'zeta.txt'), 'zeta\n');
+    write(path.join(localeFixture.claudeHome, 'skills', 'ISSUE', 'öst.txt'), 'ost\n');
+    write(path.join(localeFixture.claudeHome, 'commands', 'zeta', 'deploy.md'), '---\ndescription: zeta deploy\n---\n\nZeta.\n');
+    write(path.join(localeFixture.claudeHome, 'commands', 'öst', 'deploy.md'), '---\ndescription: ost deploy\n---\n\nOst.\n');
+    const syncWithLocale = (locale) => {
+      const result = childProcess.spawnSync(process.execPath, ['-r', localeShim, helper, 'sync', '--project', localeFixture.repo], {
+        encoding: 'utf8', env: { ...process.env, ...localeFixture.environment, CLAUDEX_TEST_DEFAULT_LOCALE: locale },
+        maxBuffer: 16 * 1024 * 1024,
+      });
+      assert.strictEqual(result.status, 0, result.stderr || result.stdout);
+      return JSON.parse(result.stdout);
+    };
+    const describe = (result) => result.skills.map((entry) => `${entry.alias}=${path.resolve(entry.source)}`).sort();
+    const english = syncWithLocale('en-US');
+    assert(english.skills.some((entry) => entry.alias === 'issue'), 'uppercase skill name lost its letters');
+    for (const locale of ['tr-TR', 'sv-SE']) {
+      const localized = syncWithLocale(locale);
+      assert.deepStrictEqual(describe(localized), describe(english), `${locale} changed published aliases or their sources`);
+      assert.strictEqual(localized.overlay, english.overlay, `${locale} changed the snapshot identity`);
+      assert.strictEqual(manifestOf(localized).publishedAt, manifestOf(english).publishedAt,
+        `${locale} invalidated a snapshot published under another locale`);
+    }
+  } else {
+    process.stdout.write('skill bridge locale independence skipped (Intl locale data unavailable)\n');
+  }
+
   process.stdout.write('skill bridge tests passed\n');
 } finally {
   fs.rmSync(temporary, { recursive: true, force: true });

@@ -8,7 +8,7 @@ const crypto = require('crypto');
 const childProcess = require('child_process');
 
 const BRIDGE_SCHEMA = 3;
-const BRIDGE_FORMAT = 'skills-v7-plugin-aliases-20260722';
+const BRIDGE_FORMAT = 'skills-v8-stable-snapshots-20261214';
 const MAX_FILES = 4096;
 const MAX_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_TREE_BYTES = 64 * 1024 * 1024;
@@ -17,8 +17,15 @@ const MAX_GENERATIONS_PER_PROJECT = 8;
 const MAX_TOTAL_GENERATIONS = 256;
 const MAX_STAGE_DIRECTORIES = 8;
 const STALE_STAGE_MS = 24 * 60 * 60 * 1000;
+// A staging folder younger than this may belong to a launch that is still
+// writing it, so the count limit never removes it.
+const ACTIVE_STAGE_MS = 60 * 60 * 1000;
+// Every launch refreshes the timestamp of the generation it uses. Nothing
+// tracks live sessions, so a generation used within this window is retained
+// even beyond the per-project count limit.
+const RECENT_GENERATION_MS = 24 * 60 * 60 * 1000;
 const STALE_GC_LOCK_MS = 10 * 60 * 1000;
-const FILE_FINGERPRINT_VERSION = 2;
+const FILE_FINGERPRINT_VERSION = 3;
 const DEFAULT_MAX_INSTRUCTION_BYTES = 32 * 1024;
 const MAX_WARNING_COUNT = 128;
 const MAX_WARNING_BYTES = 2048;
@@ -96,6 +103,12 @@ function saveDigestCache() {
   finally { if (temporary) fs.rmSync(temporary, { force: true }); }
 }
 
+// Ordinal UTF-16 comparison: aliases, snapshot signatures, and published
+// inventories must not depend on the host locale's collation rules.
+function compareOrdinal(left, right) {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
 function canonical(candidate) {
   try { return fs.realpathSync.native(candidate); } catch { return path.resolve(candidate); }
 }
@@ -138,9 +151,9 @@ function boundedWarnings(values) {
 }
 
 function skillAlias(value, fallback = 'skill') {
-  let name = String(value || '').normalize('NFKD').toLocaleLowerCase();
+  let name = String(value || '').normalize('NFKD').toLowerCase();
   name = name.replace(/[^a-z0-9]+/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '').slice(0, 64);
-  name = name || safeName(fallback).toLocaleLowerCase().replace(/[^a-z0-9-]/g, '-') || 'skill';
+  name = name || safeName(fallback).toLowerCase().replace(/[^a-z0-9-]/g, '-') || 'skill';
   if (/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:-|$)/i.test(name)) name = `skill-${name}`.slice(0, 64);
   return name;
 }
@@ -279,11 +292,13 @@ function decodeQuotedScalar(raw) {
   return (comment >= 0 ? value.slice(0, comment) : value).trim();
 }
 
+// Fence lines may carry trailing spaces or tabs, and the block may be empty.
+// Rewritten documents use a normalized opening fence without that padding.
 function frontmatter(markdown) {
-  const match = String(markdown).match(/^(\uFEFF?---)(\r?\n)([\s\S]*?)(\r?\n)---[ \t]*(\r?\n|$)/);
+  const match = String(markdown).match(/^(\uFEFF?---)[ \t]*(\r?\n)(?:([\s\S]*?)(\r?\n))?---[ \t]*(\r?\n|$)/);
   if (!match) return null;
   return {
-    open: match[1], eol: match[2], body: match[3], closePrefix: match[4], closeEol: match[5],
+    open: match[1], eol: match[2], body: match[3] || '', closePrefix: match[4] || '', closeEol: match[5],
     full: match[0], rest: markdown.slice(match[0].length),
   };
 }
@@ -678,11 +693,11 @@ function remapClaudeModel(markdown) {
   const mappings = [];
   const replaced = parsed.body.split(/\r?\n/).map((line) => {
     const entry = yamlMappingEntry(line);
-    if (!entry || entry.indent !== 0 || entry.key.toLocaleLowerCase() !== 'model') return line;
+    if (!entry || entry.indent !== 0 || entry.key.toLowerCase() !== 'model') return line;
     const scalar = entry.value.match(/^(\s*)(["']?)([^\s#"']+)\2(\s*(?:#.*)?)$/);
     if (!scalar) return line;
     const [, whitespace, quote, model, suffix] = scalar;
-    const normalized = model.toLocaleLowerCase().replace(/\[1m\]$/, '');
+    const normalized = model.toLowerCase().replace(/\[1m\]$/, '');
     if (!/(?:opus|sonnet|haiku|fable|best)/.test(normalized)) return line;
     const family = /(?:opus|fable|best)/.test(normalized) ? 'gpt-5.6-sol' : /haiku/.test(normalized) ? 'gpt-5.6-luna' : 'gpt-5.6-terra';
     mappings.push({ from: model, to: family });
@@ -844,7 +859,7 @@ function discoverNativeNamesAt(root, names) {
     try {
       for (const entry of fs.readdirSync(skills, { withFileTypes: true })) {
         if ((entry.isDirectory() || entry.isSymbolicLink()) && existsFile(path.join(skills, entry.name, 'SKILL.md'))) {
-          names.add(skillAlias(entry.name).toLocaleLowerCase());
+          names.add(skillAlias(entry.name).toLowerCase());
         }
       }
     } catch { }
@@ -853,7 +868,7 @@ function discoverNativeNamesAt(root, names) {
   if (existsDirectory(commands)) {
     try {
       for (const entry of fs.readdirSync(commands, { withFileTypes: true })) {
-        if (entry.isFile() && /\.md$/i.test(entry.name)) names.add(skillAlias(entry.name.replace(/\.md$/i, '')).toLocaleLowerCase());
+        if (entry.isFile() && /\.md$/i.test(entry.name)) names.add(skillAlias(entry.name.replace(/\.md$/i, '')).toLowerCase());
       }
     } catch { }
   }
@@ -877,7 +892,7 @@ function discoverNativeReservedNames() {
 
 function pluginInstallApplies(install, projectDir, globalOnly = false) {
   if (!install || typeof install !== 'object') return false;
-  const scope = String(install.scope || 'user').toLocaleLowerCase();
+  const scope = String(install.scope || 'user').toLowerCase();
   if (scope === 'user' || scope === 'managed') return true;
   if (globalOnly || typeof install.projectPath !== 'string') return false;
   return isWithin(projectDir, install.projectPath);
@@ -1184,8 +1199,8 @@ function discoverCodexPlugins(candidates, disabled, warnings, globalOnly = false
 function uniqueCandidates(candidates) {
   const seen = new Set();
   const result = [];
-  for (const candidate of candidates.sort((a, b) => a.priority - b.priority || a.source.localeCompare(b.source))) {
-    const key = `${candidate.realSource}\u0000${candidate.namespace || ''}\u0000${candidate.baseName.toLocaleLowerCase()}`;
+  for (const candidate of candidates.sort((a, b) => a.priority - b.priority || compareOrdinal(a.source, b.source))) {
+    const key = `${candidate.realSource}\u0000${candidate.namespace || ''}\u0000${candidate.baseName.toLowerCase()}`;
     if (seen.has(key)) continue;
     seen.add(key);
     result.push(candidate);
@@ -1197,15 +1212,19 @@ function allocateAlias(used, requested) {
   const base = skillAlias(requested);
   let alias = base;
   let suffix = 2;
-  while (used.has(alias.toLocaleLowerCase())) alias = `${base.slice(0, Math.max(1, 62 - String(suffix).length))}-${suffix++}`;
-  used.add(alias.toLocaleLowerCase());
+  // Truncation can leave a trailing hyphen; trim it so `prefix-N` is already
+  // a normalized alias and validates unchanged when the snapshot is reused.
+  while (used.has(alias.toLowerCase())) {
+    alias = `${base.slice(0, Math.max(1, 62 - String(suffix).length)).replace(/-+$/, '')}-${suffix++}`;
+  }
+  used.add(alias.toLowerCase());
   return alias;
 }
 
 function assignAliases(candidates, nativeNames) {
   const groups = new Map();
   for (const candidate of candidates.filter((item) => !item.namespace)) {
-    const key = candidate.baseName.toLocaleLowerCase();
+    const key = candidate.baseName.toLowerCase();
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(candidate);
   }
@@ -1213,7 +1232,7 @@ function assignAliases(candidates, nativeNames) {
   const mappings = [];
   for (const group of groups.values()) {
     const preferred = group[0].baseName;
-    const nativeCollision = nativeNames.has(preferred.toLocaleLowerCase());
+    const nativeCollision = nativeNames.has(preferred.toLowerCase());
     if (!nativeCollision) mappings.push({ alias: allocateAlias(used, preferred), candidate: group[0], collisionAlias: false });
     if (nativeCollision || group.length > 1) {
       for (const candidate of group) {
@@ -1221,7 +1240,7 @@ function assignAliases(candidates, nativeNames) {
       }
     }
   }
-  return mappings.sort((a, b) => a.alias.localeCompare(b.alias));
+  return mappings.sort((a, b) => compareOrdinal(a.alias, b.alias));
 }
 
 function assignPluginAliases(candidates, nativePluginNames = new Set()) {
@@ -1239,7 +1258,7 @@ function assignPluginAliases(candidates, nativePluginNames = new Set()) {
     const used = new Set();
     const groups = new Map();
     for (const candidate of entries) {
-      const key = candidate.baseName.toLocaleLowerCase();
+      const key = candidate.baseName.toLowerCase();
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key).push(candidate);
     }
@@ -1252,12 +1271,12 @@ function assignPluginAliases(candidates, nativePluginNames = new Set()) {
       }
     }
   }
-  return mappings.sort((a, b) => `${a.namespace}:${a.alias}`.localeCompare(`${b.namespace}:${b.alias}`));
+  return mappings.sort((a, b) => compareOrdinal(`${a.namespace}:${a.alias}`, `${b.namespace}:${b.alias}`));
 }
 
 function assignPluginShortcuts(mappings, standaloneMappings, nativeNames) {
   const used = new Set(nativeNames);
-  for (const mapping of standaloneMappings) used.add(mapping.alias.toLocaleLowerCase());
+  for (const mapping of standaloneMappings) used.add(mapping.alias.toLowerCase());
   const namespaces = new Map();
   for (const mapping of mappings) {
     if (!namespaces.has(mapping.namespace)) namespaces.set(mapping.namespace, []);
@@ -1268,8 +1287,8 @@ function assignPluginShortcuts(mappings, standaloneMappings, nativeNames) {
     if (entries.length !== 1) continue;
     const mapping = entries[0];
     const sourceNamespace = skillAlias(mapping.candidate.namespace, 'plugin');
-    if (mapping.alias.toLocaleLowerCase() !== sourceNamespace.toLocaleLowerCase()) continue;
-    const shortcut = namespace.toLocaleLowerCase();
+    if (mapping.alias.toLowerCase() !== sourceNamespace.toLowerCase()) continue;
+    const shortcut = namespace.toLowerCase();
     if (used.has(shortcut)) continue;
     used.add(shortcut);
     shortcuts.push({
@@ -1279,11 +1298,11 @@ function assignPluginShortcuts(mappings, standaloneMappings, nativeNames) {
       shortcutFor: `${namespace}:${mapping.alias}`,
     });
   }
-  return shortcuts.sort((a, b) => a.alias.localeCompare(b.alias));
+  return shortcuts.sort((a, b) => compareOrdinal(a.alias, b.alias));
 }
 
 function sensitivePath(relative) {
-  const normalized = relative.replace(/\\/g, '/').toLocaleLowerCase();
+  const normalized = relative.replace(/\\/g, '/').toLowerCase();
   const base = path.posix.basename(normalized);
   const matches = (suffix) => normalized === suffix || normalized.endsWith(`/${suffix}`);
   if (base === '.env' || (/^\.env\./.test(base) && !/\.(?:example|sample|template)$/.test(base))) return true;
@@ -1298,7 +1317,7 @@ function sensitivePath(relative) {
 }
 
 function sensitiveContent(buffer) {
-  return /-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----/.test(buffer.toString('utf8'));
+  return /-----BEGIN (?:(?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----/.test(buffer.toString('utf8'));
 }
 
 function scanTree(sourceRoot, excludePluginRuntime = false, allowedBoundary = sourceRoot) {
@@ -1318,12 +1337,12 @@ function scanTree(sourceRoot, excludePluginRuntime = false, allowedBoundary = so
     if (activeDirectories.has(realDirectory)) throw new Error(`skill tree contains a directory cycle: ${logicalPrefix || '.'}`);
     activeDirectories.add(realDirectory);
     let entries = fs.readdirSync(physicalDirectory, { withFileTypes: true });
-    entries = entries.sort((a, b) => a.name.localeCompare(b.name));
+    entries = entries.sort((a, b) => compareOrdinal(a.name, b.name));
     for (const entry of entries) {
       const logical = logicalPrefix ? path.join(logicalPrefix, entry.name) : entry.name;
       if (excludePluginRuntime && !logicalPrefix && [
         '.claude-plugin', '.codex-plugin', '.mcp.json', 'agents', 'commands', 'hooks', 'settings.json', 'skills',
-      ].includes(entry.name.toLocaleLowerCase())) continue;
+      ].includes(entry.name.toLowerCase())) continue;
       const physical = path.join(physicalDirectory, entry.name);
       const stat = fs.lstatSync(physical);
       let resolved = physical;
@@ -1338,7 +1357,12 @@ function scanTree(sourceRoot, excludePluginRuntime = false, allowedBoundary = so
         continue;
       }
       if (!targetStat.isFile()) throw new Error(`skill tree contains unsupported file type: ${logical}`);
-      if (sensitivePath(logical)) throw new Error(`skill tree contains a sensitive file: ${logical}`);
+      // A harmless link name (or a file below a linked directory) may resolve
+      // to a credential file elsewhere inside the trust boundary, so the
+      // resolved real path is filtered as well as the published name.
+      if (sensitivePath(logical) || sensitivePath(resolved)) {
+        throw new Error(`skill tree contains a sensitive file: ${logical}`);
+      }
       if (targetStat.size > MAX_FILE_BYTES) throw new Error(`skill file exceeds ${MAX_FILE_BYTES} bytes: ${logical}`);
       if (files.length + 1 > MAX_FILES) throw new Error(`skill tree exceeds ${MAX_FILES} files`);
       totalBytes += targetStat.size;
@@ -1393,11 +1417,31 @@ function writeExclusive(file, bytes, mode) {
   if (!isWindows) fs.chmodSync(file, mode || 0o600);
 }
 
+// Discovery validates <root>/SKILL.md. On a case-sensitive filesystem a stray
+// skill.md may also exist and sort first, so publish the exact spelling and
+// fall back to another case only where it is the file the OS resolved.
+function primarySkillFile(files) {
+  return files.find((file) => file.relative === 'SKILL.md')
+    || files.find((file) => file.relative.toLowerCase() === 'skill.md');
+}
+
 function adaptedMarkdown(candidate, alias, modelMappings) {
-  const skillEntry = candidate.tree.files.find((file) => file.relative.toLocaleLowerCase() === 'skill.md');
+  const skillEntry = primarySkillFile(candidate.tree.files);
   if (!skillEntry) throw new Error(`skill has no SKILL.md snapshot: ${candidate.source}`);
   let markdown = verifiedBytes(skillEntry).toString('utf8');
-  if (candidate.commandFile && !frontmatter(markdown)) markdown = `---\ndescription: Imported Claude command ${alias}\n---\n\n${markdown}`;
+  if (candidate.provider === 'codex' && !candidate.commandFile) {
+    // The alias came from the identity discovery validated; publish only the
+    // same document, never one that changed or differs since discovery.
+    const identity = codexSkillIdentity(markdown);
+    if (!identity.valid || skillAlias(identity.name) !== candidate.baseName) {
+      throw new SourceChangedError(`skill identity changed after discovery: ${candidate.source}`);
+    }
+  }
+  if (candidate.commandFile) {
+    const parsed = frontmatter(markdown);
+    if (!parsed) markdown = `---\ndescription: Imported Claude command ${alias}\n---\n\n${markdown}`;
+    else if (!parsed.body.trim()) markdown = setFrontmatterField(markdown, 'description', `Imported Claude command ${alias}`);
+  }
   markdown = setFrontmatterField(markdown, 'name', alias);
   if (candidate.overrideState === 'name-only') {
     markdown = setFrontmatterField(markdown, 'description', '""');
@@ -1415,7 +1459,7 @@ function materializeCandidate(mapping, destination, modelMappings) {
   writeExclusive(path.join(destination, 'SKILL.md'), Buffer.from(adaptedMarkdown(mapping.candidate, mapping.alias, modelMappings)), 0o600);
   if (mapping.candidate.commandFile) return;
   for (const file of mapping.candidate.tree.files) {
-    if (file.relative.toLocaleLowerCase() === 'skill.md') continue;
+    if (file.relative.toLowerCase() === 'skill.md') continue;
     const target = path.resolve(destination, ...file.relative.split('/'));
     const relativeTarget = path.relative(path.resolve(destination), target);
     if (relativeTarget === '..' || relativeTarget.startsWith(`..${path.sep}`) || path.isAbsolute(relativeTarget)) {
@@ -1430,7 +1474,7 @@ function materializeShortcutCandidate(mapping, destination, canonicalDestination
   writeExclusive(path.join(destination, 'SKILL.md'), Buffer.from(adaptedMarkdown(mapping.candidate, mapping.alias, modelMappings)), 0o600);
   if (mapping.candidate.commandFile) return;
   for (const file of mapping.candidate.tree.files) {
-    if (file.relative.toLocaleLowerCase() === 'skill.md') continue;
+    if (file.relative.toLowerCase() === 'skill.md') continue;
     const segments = file.relative.split('/');
     const source = path.resolve(canonicalDestination, ...segments);
     const target = path.resolve(destination, ...segments);
@@ -1574,10 +1618,10 @@ function discover(projectDir, scopeMode = SCOPE_PROJECT) {
   const allowPluginDirs = !claudeSettings.disableSideloadFlags;
   const strictSkills = claudeSettings.strictPluginOnlyCustomization === true
     || (Array.isArray(claudeSettings.strictPluginOnlyCustomization)
-      && claudeSettings.strictPluginOnlyCustomization.some((entry) => entry.toLocaleLowerCase() === 'skills'));
+      && claudeSettings.strictPluginOnlyCustomization.some((entry) => entry.toLowerCase() === 'skills'));
   const strictCommands = claudeSettings.strictPluginOnlyCustomization === true
     || (Array.isArray(claudeSettings.strictPluginOnlyCustomization)
-      && claudeSettings.strictPluginOnlyCustomization.some((entry) => entry.toLocaleLowerCase() === 'commands'));
+      && claudeSettings.strictPluginOnlyCustomization.some((entry) => entry.toLowerCase() === 'commands'));
   if (!allowPluginDirs) warnings.push(
     'Managed Claude settings disable --plugin-dir sideloading; imported skills from plugins and $skill reference hooks were omitted. Ask an administrator to install or allow those plugins.',
   );
@@ -1695,7 +1739,7 @@ function publishedContentInventory(root) {
   let total = 0;
   const walk = (directory, prefix = '') => {
     let entries = fs.readdirSync(directory, { withFileTypes: true });
-    entries = entries.sort((left, right) => left.name.localeCompare(right.name));
+    entries = entries.sort((left, right) => compareOrdinal(left.name, right.name));
     for (const entry of entries) {
       const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
       if (relative === 'manifest.json') continue;
@@ -1792,7 +1836,7 @@ function latestGeneration(generations, projectHash, policyFingerprint) {
       return { directory, manifest, publishedAt: Number(manifest && manifest.publishedAt) || fs.statSync(directory).mtimeMs };
     })
     .filter((entry) => entry.manifest)
-    .sort((a, b) => b.publishedAt - a.publishedAt || b.directory.localeCompare(a.directory));
+    .sort((a, b) => b.publishedAt - a.publishedAt || compareOrdinal(b.directory, a.directory));
   return candidates[0] ? candidates[0].directory : null;
 }
 
@@ -1819,7 +1863,8 @@ function garbageCollect(generations, projectHash, active) {
       .map((entry) => path.join(generations, entry.name))
       .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
     for (const [index, stage] of stages.entries()) {
-      if (index >= MAX_STAGE_DIRECTORIES || now - fs.statSync(stage).mtimeMs >= STALE_STAGE_MS) {
+      const age = now - fs.statSync(stage).mtimeMs;
+      if (age >= STALE_STAGE_MS || (index >= MAX_STAGE_DIRECTORIES && age >= ACTIVE_STAGE_MS)) {
         fs.rmSync(stage, { recursive: true, force: true });
       }
     }
@@ -1837,7 +1882,7 @@ function garbageCollect(generations, projectHash, active) {
       }
       valid.push({ directory, mtimeMs: fs.statSync(directory).mtimeMs });
     }
-    valid.sort((a, b) => b.mtimeMs - a.mtimeMs || b.directory.localeCompare(a.directory));
+    valid.sort((a, b) => b.mtimeMs - a.mtimeMs || compareOrdinal(b.directory, a.directory));
 
     const projectEntries = valid.filter((entry) => path.basename(entry.directory).startsWith(`${projectHash}-`));
     const projectKeep = new Set([active]);
@@ -1846,7 +1891,8 @@ function garbageCollect(generations, projectHash, active) {
       projectKeep.add(entry.directory);
     }
     for (const entry of projectEntries) {
-      if (!projectKeep.has(entry.directory)) fs.rmSync(entry.directory, { recursive: true, force: true });
+      if (projectKeep.has(entry.directory) || now - entry.mtimeMs < RECENT_GENERATION_MS) continue;
+      fs.rmSync(entry.directory, { recursive: true, force: true });
     }
 
     const remaining = valid.filter((entry) => existsDirectory(entry.directory));
@@ -1871,6 +1917,14 @@ function garbageCollect(generations, projectHash, active) {
     }
   } catch { }
   finally { try { fs.rmdirSync(lock); } catch { } }
+}
+
+// Mark a generation as used by this launch so retention treats it as newest.
+function touchGeneration(generation) {
+  try {
+    const now = new Date();
+    fs.utimesSync(generation, now, now);
+  } catch { }
 }
 
 function bridgeCacheKey(projectDir, scopeMode) {
@@ -1920,6 +1974,7 @@ function syncOnce(projectDir, scopeMode = SCOPE_PROJECT) {
   const manifestPath = path.join(generation, 'manifest.json');
   let manifest = validManifest(manifestPath, policyFingerprint);
   if (manifest) {
+    touchGeneration(generation);
     rememberLatestGeneration(generations, projectHash, policyFingerprint, generation);
     garbageCollect(generations, projectHash, generation);
     return generationResult(generation, manifest, [], discovered.warnings);
@@ -1947,7 +2002,7 @@ function syncOnce(projectDir, scopeMode = SCOPE_PROJECT) {
         runtimeComponents: mapping.candidate.runtimeComponents || [],
       };
       records.push(record);
-      dollarReferences.push([mapping.alias.toLocaleLowerCase(), {
+      dollarReferences.push([mapping.alias.toLowerCase(), {
         file: path.join(generation, '.claude', 'skills', mapping.alias, 'SKILL.md'),
         directory: path.join(generation, '.claude', 'skills', mapping.alias),
         provider: mapping.candidate.provider,
@@ -1977,7 +2032,7 @@ function syncOnce(projectDir, scopeMode = SCOPE_PROJECT) {
           overrideState: mapping.candidate.overrideState || 'on',
           runtimeComponents: mapping.candidate.runtimeComponents || [],
         });
-        dollarReferences.push([fullAlias.toLocaleLowerCase(), {
+        dollarReferences.push([fullAlias.toLowerCase(), {
           file: path.join(generation, 'plugins', namespace, 'skills', mapping.alias, 'SKILL.md'),
           directory: path.join(generation, 'plugins', namespace, 'skills', mapping.alias),
           provider: mapping.candidate.provider,
@@ -1999,7 +2054,7 @@ function syncOnce(projectDir, scopeMode = SCOPE_PROJECT) {
         shortcutFor: mapping.shortcutFor,
         runtimeComponents: mapping.candidate.runtimeComponents || [],
       });
-      dollarReferences.push([mapping.alias.toLocaleLowerCase(), {
+      dollarReferences.push([mapping.alias.toLowerCase(), {
         file: path.join(generation, '.claude', 'skills', mapping.alias, 'SKILL.md'),
         directory: path.join(generation, '.claude', 'skills', mapping.alias),
         provider: mapping.candidate.provider,
@@ -2045,6 +2100,7 @@ function syncOnce(projectDir, scopeMode = SCOPE_PROJECT) {
     error.discoveryWarnings = discovered.warnings;
     throw error;
   }
+  touchGeneration(generation);
   rememberLatestGeneration(generations, projectHash, policyFingerprint, generation);
   garbageCollect(generations, projectHash, generation);
   return generationResult(generation, manifest, [], discovered.warnings);
@@ -2071,6 +2127,7 @@ function sync(projectDir, scopeMode = SCOPE_PROJECT) {
     : null;
   if (fallback) {
     const manifest = validManifest(path.join(fallback, 'manifest.json'), lastError.policyFingerprint);
+    touchGeneration(fallback);
     saveDigestCache();
     return generationResult(
       fallback,
@@ -2136,6 +2193,6 @@ if (require.main === module) {
 
 module.exports = {
   assignAliases, codexPolicyDisablesImplicit, codexSkillIdentity, discover, ensureManualOnly,
-  findRepoRoot, frontmatter, neutralPluginInventoryCwd, parseDisabledCodexSkills, remapClaudeModel,
+  findRepoRoot, frontmatter, neutralPluginInventoryCwd, parseDisabledCodexSkills, primarySkillFile, remapClaudeModel,
   safeName, scanTree, skillAlias, sync,
 };
