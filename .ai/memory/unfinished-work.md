@@ -27,6 +27,23 @@ claim against current source before acting on it.
   updated with tests passing; PR opened only with owner approval.
 - Next action: see the latest checkpoint below.
 
+### Checkpoint 2026-12-14 (evening)
+
+- Local head `6dbc00b` on `fix/gpt6-models-and-production-audit`; not pushed.
+  Everything in the afternoon checkpoint is committed, plus the merged skill
+  bridge and preload branch, the merged launcher audit branch, the
+  `/model astraplan` alias, the PATH registry fix, linked worktree install
+  detection and the updater percent quoting fix.
+- Passing on `6dbc00b`: full `test.ps1` under Windows PowerShell 5.1, full
+  `./test.sh` in WSL Ubuntu, `npm test` on Windows, `bash -n` on all shell
+  entry points, `check-docs`.
+- Pending: merge the helper audit child (`t3/fix-helper-script-bugs`) and
+  rerun both full suites.
+- Website: branch `feat/gpt6-model-lineup`, commit `845ac73`, local only.
+  Deploy only after a Claudex release ships, with owner approval.
+- Release steps (owner approval): bump `package.json` and the CHANGELOG, tag,
+  publish the GitHub Release, update Homebrew and Scoop with exact hashes.
+
 ### Checkpoint 2026-12-14 (afternoon)
 
 - Committed locally: `1e235cc` Windows private ACL repair for non elevated
