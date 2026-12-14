@@ -252,7 +252,8 @@ function installWelcomePlanFilter() {
 }
 
 // Claude Code's plan/execution switching is implemented by its built-in
-// `opusplan` selector. Expose the provider-accurate `/model solplan` spelling
+// `opusplan` selector. Expose the provider-accurate `/model astraplan` spelling
+// (and the earlier `/model solplan`)
 // without introducing a fake upstream model. The terminal sends bytes, not
 // JavaScript characters: keep those bytes untouched and track UTF-8 only as
 // metadata so an arbitrary read boundary can never corrupt a prompt.
@@ -486,7 +487,7 @@ class InputAliasRewriter {
       || (this.cursor > 0 && this.line[this.cursor - 1].text === '\\'));
     // Only a slash command that starts a fresh prompt is a command.
     const freshPrompt = !this.continuation && !continues;
-    const solplan = freshPrompt && line.match(/^\/model[ \t]+solplan[ \t]*$/i);
+    const solplan = freshPrompt && line.match(/^\/model[ \t]+(?:astraplan|solplan)[ \t]*$/i);
     if (solplan) {
       const prefix = line.match(/^\/model[ \t]+/i)[0];
       const argumentStart = [...prefix].length;

@@ -334,6 +334,16 @@ assert.deepEqual(
 );
 
 assert.equal(createInputRewriter().rewrite('/model solplan \r'), '/model opusplan\r');
+// Astraplan is the current name for the plan pair; solplan stays an alias.
+assert.equal(createInputRewriter().rewrite('/model astraplan\r'), '/model opusplan\r');
+assert.equal(createInputRewriter().rewrite('/MODEL AstraPlan \r'), '/MODEL opusplan\r');
+assert.equal(createInputRewriter().rewrite('/model astraplanX\r'), '/model astraplanX\r');
+{
+  const astraplanRewriter = createInputRewriter();
+  const chunks = [...'/model astraplan\r'].map((character) => astraplanRewriter.rewrite(character));
+  // Bytes already written are erased with one DEL per replaced character.
+  assert.equal(chunks.join(''), `/model astraplan${'\x7f'.repeat(9)}opusplan\r`, 'Astraplan rewrite survives one byte reads');
+}
 assert.equal(createInputRewriter().rewrite('/MODEL\tsOlPlAn\r'), '/MODEL\topusplan\r');
 
 const plainCommand = Buffer.from('/model solplan\r');
