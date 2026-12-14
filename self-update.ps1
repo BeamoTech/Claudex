@@ -837,9 +837,13 @@ function ConvertTo-CmdArgument([string] $Value) {
     # Preserve ordinary batch arguments exactly as direct invocation would;
     # some portable shims compare %1 rather than %~1. Values outside this
     # deliberately narrow safe alphabet remain quoted, with percent expansion
-    # neutralized and delayed expansion disabled by the caller.
+    # neutralized and delayed expansion disabled by the caller. On a command
+    # line cmd does not collapse %%, so write a literal percent as %%cd:~,%:
+    # the first % stays literal and the empty substring of %cd% expands to
+    # nothing, which also stops a following %NAME% from expanding. This
+    # matches the launcher's ConvertTo-CmdArgument.
     if ($Value -match '^[A-Za-z0-9_@.+,=/:\-]+$') { return $Value }
-    return '"' + $Value.Replace('%', '%%').Replace('"', '""') + '"'
+    return '"' + $Value.Replace('%', '%%cd:~,%').Replace('"', '""') + '"'
 }
 
 function Invoke-BoundedProcess([string] $Executable, [string[]] $Arguments, [int] $TimeoutSeconds, [switch] $CaptureOutput) {

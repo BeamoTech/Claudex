@@ -3296,7 +3296,7 @@ $pendingLog = "$env:STATUS_REFRESH_PRIVATE_ENV_LOG.$PID.pending"
     Assert-True ($selfUpdateScriptSource.Contains("CLAUDEX_ALLOW_NODE_INSTALL = '1'")) 'archive updater authorizes the Node dependency migration'
     Assert-True ($selfUpdateScriptSource.Contains("CLAUDEX_SKIP_DEPENDENCY_INSTALL = '1'")) 'archive updater still blocks unrelated dependency changes'
     Assert-True ($selfUpdateScriptSource.Contains('function ConvertTo-CmdArgument')) 'Windows updater has a CMD-specific argument serializer'
-    Assert-True ($selfUpdateScriptSource.Contains(".Replace('%', '%%')")) 'Windows updater neutralizes CMD percent expansion'
+    Assert-True ($selfUpdateScriptSource.Contains(".Replace('%', '%%cd:~,%')")) 'Windows updater neutralizes CMD percent expansion'
     Assert-True ($selfUpdateScriptSource.Contains("'/d /s /v:off /c `"'")) 'Windows updater disables delayed expansion for CMD shims'
 
     $installHome = Join-Path $temporary 'install home'
