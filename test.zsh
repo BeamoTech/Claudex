@@ -119,9 +119,9 @@ if [[ "${1:-}" == "update" ]]; then
 fi
 if [[ -n "${FAKE_FABLEPLAN_PLANNER_TASK_FILE:-}" && "${1:-}" == --safe-mode ]]; then
   printf '%s\0' "$@" > "$FAKE_FABLEPLAN_PLANNER_ARGS_FILE"
-  printf '%s' "${11:-}" > "$FAKE_FABLEPLAN_PLANNER_TASK_FILE"
-  printf 'PROXY=%s\nAUTH=%s\nCONFIG=%s\n' "${ANTHROPIC_BASE_URL:-}" \
-    "${ANTHROPIC_AUTH_TOKEN:-}" "${CLAUDE_CONFIG_DIR:-}" > "$FAKE_FABLEPLAN_PLANNER_ENV_FILE"
+  printf '%s' "${12:-}" > "$FAKE_FABLEPLAN_PLANNER_TASK_FILE"
+  printf 'PROXY=%s\nAUTH=%s\nCONFIG=%s\nUMASK=%s\n' "${ANTHROPIC_BASE_URL:-}" \
+    "${ANTHROPIC_AUTH_TOKEN:-}" "${CLAUDE_CONFIG_DIR:-}" "$(umask)" > "$FAKE_FABLEPLAN_PLANNER_ENV_FILE"
   case "${FAKE_FABLEPLAN_OUTPUT:-valid}" in
     empty) ;;
     nul) printf 'plan\0data' ;;
@@ -189,8 +189,8 @@ if [[ -n "${FAKE_FABLEPLAN_TERRA_PROMPT_FILE:-}" ]]; then
       break
     fi
   done
-  printf 'API=%s\nOAUTH=%s\nPROXY=%s\n' "${ANTHROPIC_API_KEY:-}" \
-    "${CLAUDE_CODE_OAUTH_TOKEN:-}" "${ANTHROPIC_BASE_URL:-}" > "$FAKE_FABLEPLAN_TERRA_ENV_FILE"
+  printf 'API=%s\nOAUTH=%s\nPROXY=%s\nUMASK=%s\n' "${ANTHROPIC_API_KEY:-}" \
+    "${CLAUDE_CODE_OAUTH_TOKEN:-}" "${ANTHROPIC_BASE_URL:-}" "$(umask)" > "$FAKE_FABLEPLAN_TERRA_ENV_FILE"
 fi
 if [[ "${FAKE_PROXY_RECOVERY:-0}" == 1 ]]; then
   rm -f "$FAKE_PROXY_READY_FILE"
@@ -755,6 +755,37 @@ if CLAUDEX_INSTRUCTION_BRIDGE=invalid run_wrapper instruction-bridge-invalid >/d
   exit 1
 fi
 
+# Numeric settings accept canonical decimal integers only. Leading zeros used
+# to make Bash arithmetic fail open, and oversized values wrapped around.
+for invalid_numeric_setting in CLAUDEX_CONTEXT_WINDOW=09000000 CLAUDEX_CONTEXT_WINDOW=0400000 \
+    CLAUDEX_MAX_RETRIES=099 CLAUDEX_MAX_RETRIES=015 CLAUDEX_MAX_RETRIES=18446744073709551615 \
+    CLAUDEX_MAX_TOOL_USE_CONCURRENCY=2147483648 CLAUDEX_MAX_AGENT_CONCURRENCY=99999999999 \
+    CLAUDEX_USAGE_ALERT_PERCENT=+20 CLAUDEX_USAGE_REFRESH_SECONDS=0300; do
+  if env "$invalid_numeric_setting" HOME="$tmp/home" PATH="$tmp/bin:$PATH" CLAUDEX_CURL_BIN="$tmp/bin/curl" \
+      CLAUDEX_SKIP_AUTO_UPDATE=1 CLAUDEX_SKIP_PROXY_WATCHER=1 "$root/claudex" numeric-validation-test \
+      >"$tmp/numeric-validation.stdout" 2>"$tmp/numeric-validation.stderr"; then
+    printf 'expected %s to be rejected\n' "$invalid_numeric_setting" >&2
+    exit 1
+  else
+    numeric_validation_status=$?
+  fi
+  [[ $numeric_validation_status -eq 2 ]]
+  grep -F "claudex: ${invalid_numeric_setting%%=*} must be" "$tmp/numeric-validation.stderr" >/dev/null
+  [[ ! -s "$tmp/numeric-validation.stdout" ]]
+done
+numeric_zero_output=$(CLAUDEX_MAX_RETRIES=0 CLAUDEX_USAGE_ALERT_PERCENT=0 run_wrapper numeric-zero-test)
+[[ "$numeric_zero_output" == *'RETRIES=0'* ]]
+
+# Loopback detection is an exact host allowlist on both launchers.
+if CLAUDEX_PROXY_URL=http://127.0.0.2:8318 run_wrapper loopback-alias-test \
+    >"$tmp/loopback-alias.stdout" 2>"$tmp/loopback-alias.stderr"; then
+  printf '%s\n' 'expected a 127.0.0.0/8 alias other than 127.0.0.1 to be rejected' >&2
+  exit 1
+fi
+grep -F 'refusing to send the proxy credential to a non-loopback URL' "$tmp/loopback-alias.stderr" >/dev/null
+trailing_slash_proxy_output=$(CLAUDEX_PROXY_URL=http://localhost:8318/ run_wrapper trailing-slash-test)
+[[ "$trailing_slash_proxy_output" == *'BASE=http://localhost:8318/'* ]]
+
 if CLAUDEX_PROXY_URL=https://proxy.example.test run_wrapper remote-proxy-test \
     >"$tmp/remote-without-optin.stdout" 2>"$tmp/remote-without-optin.stderr"; then
   printf '%s\n' 'expected a non-loopback proxy to require explicit opt-in' >&2
@@ -1221,6 +1252,24 @@ fallback_launch=$(FAKE_ONLY_MODEL=gpt-5.6-luna run_wrapper --model gpt-5.6-sol -
 [[ "$fallback_launch" == *'--model gpt-5.6-sol --fallback-model haiku fallback-test'* ]]
 fallback_equals=$(FAKE_ONLY_MODEL=gpt-5.6-terra run_wrapper --model=gpt-5.6-sol --fallback-model=sonnet fallback-equals)
 [[ "$fallback_equals" == *'--model=gpt-5.6-sol --fallback-model=sonnet fallback-equals'* ]]
+fallback_list=$(run_wrapper --fallback-model ' sonnet , ,haiku' fallback-list)
+[[ "$fallback_list" == *'--fallback-model  sonnet , ,haiku fallback-list'* ]]
+for unmanaged_fallback in claude-sonnet-4-5 'sonnet,claude-haiku' --fallback-model=gpt-4o; do
+  if [[ "$unmanaged_fallback" == --fallback-model=* ]]; then
+    unmanaged_fallback_arguments=("$unmanaged_fallback" unmanaged-fallback)
+  else
+    unmanaged_fallback_arguments=(--fallback-model "$unmanaged_fallback" unmanaged-fallback)
+  fi
+  if run_wrapper "${unmanaged_fallback_arguments[@]}" >"$tmp/unmanaged-fallback.stdout" 2>"$tmp/unmanaged-fallback.stderr"; then
+    printf 'unmanaged fallback model %s unexpectedly launched\n' "$unmanaged_fallback" >&2
+    exit 1
+  else
+    unmanaged_fallback_status=$?
+  fi
+  [[ $unmanaged_fallback_status -eq 2 ]]
+  grep -F 'claudex: --fallback-model must select managed Codex models or aliases; got ' "$tmp/unmanaged-fallback.stderr" >/dev/null
+  [[ ! -s "$tmp/unmanaged-fallback.stdout" ]]
+done
 if run_wrapper --model= >/dev/null 2>&1; then
   printf '%s\n' 'empty explicit model unexpectedly launched' >&2
   exit 1
@@ -1270,7 +1319,10 @@ solplan_output=$(run_wrapper --solplan test-prompt)
 fableplan_dir="$tmp/fableplan"
 fableplan_tmp="$fableplan_dir/tmp"
 mkdir -p "$fableplan_tmp"
-fableplan_task=$'preserve $HOME; `ticks`; "quotes"; & | < > (group)\nsecond line\n'
+fableplan_task=$'--help preserve $HOME; `ticks`; "quotes"; & | < > (group)\nsecond line\n'
+# The planner and implementer must keep the caller's umask; only the private
+# plan workspace is restrictive.
+(umask 022
 FAKE_FABLEPLAN_PLANNER_TASK_FILE="$fableplan_dir/planner-task" \
 FAKE_FABLEPLAN_PLANNER_ARGS_FILE="$fableplan_dir/planner-args" \
 FAKE_FABLEPLAN_PLANNER_ENV_FILE="$fableplan_dir/planner-env" \
@@ -1282,7 +1334,9 @@ FAKE_FABLEPLAN_TERRA_ENV_FILE="$fableplan_dir/terra-env" \
 TMPDIR="$fableplan_tmp" ANTHROPIC_BASE_URL=https://native.example \
 ANTHROPIC_AUTH_TOKEN=native-provider-token ANTHROPIC_API_KEY=native-api-key \
 CLAUDE_CODE_OAUTH_TOKEN=native-oauth-token CLAUDE_CONFIG_DIR="$tmp/native-claude-profile" \
-run_wrapper --fableplan "$fableplan_task" >/dev/null
+run_wrapper --fableplan "$fableplan_task" >/dev/null)
+grep -Fx 'UMASK=0022' "$fableplan_dir/planner-env" >/dev/null
+grep -Fx 'UMASK=0022' "$fableplan_dir/terra-env" >/dev/null
 printf '%s' "$fableplan_task" > "$fableplan_dir/expected-task"
 cmp -s "$fableplan_dir/expected-task" "$fableplan_dir/planner-task"
 node - "$fableplan_dir/planner-args" "$fableplan_task" <<'NODE'
@@ -1291,7 +1345,7 @@ const [file, task] = process.argv.slice(2);
 const args = fs.readFileSync(file).toString('utf8').split('\0');
 args.pop();
 const expected = ['--safe-mode', '--model', 'fable', '--permission-mode', 'plan',
-  '--tools', 'Read', 'Glob', 'Grep', '--print', task];
+  '--tools', 'Read', 'Glob', 'Grep', '--print', '--', task];
 if (JSON.stringify(args) !== JSON.stringify(expected)) process.exit(1);
 NODE
 grep -Fx 'PROXY=https://native.example' "$fableplan_dir/planner-env" >/dev/null
@@ -1323,6 +1377,24 @@ fi
 [[ $fableplan_failure_status -eq 23 ]]
 [[ "$fableplan_failure" == *'Fable planner failed with exit code 23; Terra was not started.'* ]]
 [[ ! -e "$fableplan_dir/terra-prompt" ]]
+[[ -z "$(find "$fableplan_tmp" -mindepth 1 -maxdepth 1 -print -quit)" ]]
+
+# Managed configuration is validated before the native planner spends quota.
+rm -f "$fableplan_dir/terra-prompt" "$fableplan_dir/preflight-task"
+if fableplan_invalid_config=$(FAKE_FABLEPLAN_PLANNER_TASK_FILE="$fableplan_dir/preflight-task" \
+    FAKE_FABLEPLAN_PLANNER_ARGS_FILE="$fableplan_dir/preflight-args" \
+    FAKE_FABLEPLAN_PLANNER_ENV_FILE="$fableplan_dir/preflight-env" \
+    FAKE_FABLEPLAN_TERRA_PROMPT_FILE="$fableplan_dir/terra-prompt" \
+    CLAUDEX_MAX_RETRIES=16 TMPDIR="$fableplan_tmp" \
+    run_wrapper --fableplan 'invalid config' 2>&1); then
+  fableplan_invalid_config_status=0
+else
+  fableplan_invalid_config_status=$?
+fi
+[[ $fableplan_invalid_config_status -eq 2 ]]
+[[ "$fableplan_invalid_config" == *'CLAUDEX_MAX_RETRIES must be an integer from 0 to 15.'* ]]
+[[ "$fableplan_invalid_config" == *'the Fable planner was not started.'* ]]
+[[ ! -e "$fableplan_dir/preflight-task" && ! -e "$fableplan_dir/terra-prompt" ]]
 [[ -z "$(find "$fableplan_tmp" -mindepth 1 -maxdepth 1 -print -quit)" ]]
 
 for rejected_output in empty nul invalid oversized; do
@@ -1463,7 +1535,12 @@ maintenance_output=$(CLAUDE_CODE_DISABLE_1M_CONTEXT=inherited run_wrapper mcp li
 [[ "$maintenance_output" == *$'DISABLE_1M=\n'* ]]
 [[ "$maintenance_output" != *'--agents'* ]]
 
+[[ "$maintenance_output" == *"CONFIG=$tmp/home/.config/claudex"$'\n'* ]]
+
+# A maintenance command run from a shell inside a managed session targets the
+# same isolated Claudex profile as one run from a plain terminal.
 managed_maintenance_output=$(CLAUDEX_MANAGED_SESSION=1 CLAUDEX_PROXY_TOKEN=must-not-leak \
+  CLAUDE_CONFIG_DIR="$tmp/home/.config/claudex" \
   ANTHROPIC_BASE_URL=https://managed.invalid ANTHROPIC_AUTH_TOKEN=managed-secret \
   BUN_OPTIONS="--preload $tmp/home/.config/claudex/preload.cjs --preload /user/preload.cjs" \
   run_wrapper doctor maintenance-sentinel)
@@ -1471,6 +1548,12 @@ managed_maintenance_output=$(CLAUDEX_MANAGED_SESSION=1 CLAUDEX_PROXY_TOKEN=must-
 [[ "$managed_maintenance_output" == *$'PROXY_TOKEN_SET=\n'* ]]
 [[ "$managed_maintenance_output" == *$'MANAGED=\n'* ]]
 [[ "$managed_maintenance_output" == *'BUN=--preload /user/preload.cjs'* ]]
+[[ "$managed_maintenance_output" == *"CONFIG=$tmp/home/.config/claudex"$'\n'* ]]
+managed_plugin_output=$(CLAUDEX_MANAGED_SESSION=1 CLAUDEX_PROXY_TOKEN=must-not-leak \
+  CLAUDE_CONFIG_DIR="$tmp/home/.config/claudex" ANTHROPIC_AUTH_TOKEN=managed-secret \
+  run_wrapper plugin install example-plugin)
+[[ "$managed_plugin_output" == *"CONFIG=$tmp/home/.config/claudex"$'\n'* ]]
+[[ "$managed_plugin_output" == *$'PROXY_TOKEN_SET=\n'* && "$managed_plugin_output" == *$'BASE=\n'* ]]
 
 for maintenance_command in agents attach auth auto-mode doctor gateway install kill logs mcp plugin plugins project respawn rm setup-token stop update upgrade; do
   command_output=$(run_wrapper "$maintenance_command" --help)

@@ -259,8 +259,23 @@ run_fableplan() {
   local -a planner_status
   local -r max_plan_bytes=1048576
   self_path="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/$(basename -- "${BASH_SOURCE[0]}")"
-  umask 077
-  temp_dir=$(mktemp -d "${TMPDIR:-/tmp}/claudex-fableplan.XXXXXXXX") || {
+  # Validate the managed configuration in the same scrubbed environment the
+  # Terra implementer receives, before the native planner spends any quota.
+  local preflight_status=0
+  (
+    scrub_managed_session_environment
+    scrub_third_party_claude_routing
+    unset CLAUDE_CONFIG_DIR CLAUDEX_CLAUDE_CONFIG_DIR
+    export CLAUDEX_INTERNAL_VALIDATE_ONLY=1
+    exec "$self_path" --terra
+  ) </dev/null || preflight_status=$?
+  if (( preflight_status != 0 )); then
+    printf '%s\n' 'claudex: the managed configuration is invalid; the Fable planner was not started.' >&2
+    exit "$preflight_status"
+  fi
+  # Keep the restrictive umask local to the private workspace. The planner and
+  # implementer must create project files with the caller's normal umask.
+  temp_dir=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/claudex-fableplan.XXXXXXXX") || {
     printf '%s\n' 'claudex: could not create the private Fableplan workspace.' >&2
     exit 1
   }
@@ -271,13 +286,13 @@ run_fableplan() {
   trap 'exit 130' INT
   trap 'exit 143' TERM
   chmod 700 "$temp_dir"
-  : > "$plan_file"
+  (umask 077 && : > "$plan_file")
   chmod 600 "$plan_file"
 
   set +e
   (
     exec "$self_path" claude --safe-mode --model fable --permission-mode plan \
-      --tools Read Glob Grep --print "$task"
+      --tools Read Glob Grep --print -- "$task"
   ) | LC_ALL=C head -c "$((max_plan_bytes + 1))" > "$plan_file"
   planner_status=("${PIPESTATUS[@]}")
   set -e
@@ -315,7 +330,7 @@ run_fableplan() {
   (
     scrub_managed_session_environment
     scrub_third_party_claude_routing
-    unset CLAUDE_CONFIG_DIR CLAUDEX_CLAUDE_CONFIG_DIR
+    unset CLAUDE_CONFIG_DIR CLAUDEX_CLAUDE_CONFIG_DIR CLAUDEX_INTERNAL_VALIDATE_ONLY
     exec "$self_path" --terra --add-dir "$temp_dir" -- "$implementer_prompt"
   )
   implementation_status=$?
@@ -453,6 +468,12 @@ fi
 : "${CLAUDEX_SKILL_PLUGINS:=on}"
 : "${CLAUDEX_SKILL_DOLLAR_REFERENCES:=on}"
 
+# Accept canonical decimal integers only. A leading zero would make Bash
+# arithmetic parse octal (or fail), and more than ten digits could overflow.
+is_decimal_integer() {
+  [[ "$1" =~ ^(0|[1-9][0-9]{0,9})$ ]]
+}
+
 proxy_url_is_loopback() {
   local normalized="${1%/}" port=""
   normalized=$(printf '%s' "$normalized" | tr '[:upper:]' '[:lower:]')
@@ -531,27 +552,27 @@ if (( ! early_runtime_bypass )); then for codex_model_setting in CLAUDEX_AUTO_MO
 done; fi
 
 if (( ! early_runtime_bypass )); then
-if [[ ! "$CLAUDEX_MAX_TOOL_USE_CONCURRENCY" =~ ^[0-9]+$ ]] || (( CLAUDEX_MAX_TOOL_USE_CONCURRENCY < 1 )); then
-  printf '%s\n' "claudex: CLAUDEX_MAX_TOOL_USE_CONCURRENCY must be a positive integer." >&2
+if ! is_decimal_integer "$CLAUDEX_MAX_TOOL_USE_CONCURRENCY" || (( CLAUDEX_MAX_TOOL_USE_CONCURRENCY < 1 || CLAUDEX_MAX_TOOL_USE_CONCURRENCY > 2147483647 )); then
+  printf '%s\n' "claudex: CLAUDEX_MAX_TOOL_USE_CONCURRENCY must be an integer from 1 to 2147483647." >&2
   exit 2
 fi
 
-if [[ ! "$CLAUDEX_MAX_AGENT_CONCURRENCY" =~ ^[0-9]+$ ]] || (( CLAUDEX_MAX_AGENT_CONCURRENCY < 1 )); then
-  printf '%s\n' "claudex: CLAUDEX_MAX_AGENT_CONCURRENCY must be a positive integer." >&2
+if ! is_decimal_integer "$CLAUDEX_MAX_AGENT_CONCURRENCY" || (( CLAUDEX_MAX_AGENT_CONCURRENCY < 1 || CLAUDEX_MAX_AGENT_CONCURRENCY > 2147483647 )); then
+  printf '%s\n' "claudex: CLAUDEX_MAX_AGENT_CONCURRENCY must be an integer from 1 to 2147483647." >&2
   exit 2
 fi
 
-if [[ ! "$CLAUDEX_MAX_RETRIES" =~ ^[0-9]+$ ]] || (( CLAUDEX_MAX_RETRIES > 15 )); then
+if ! is_decimal_integer "$CLAUDEX_MAX_RETRIES" || (( CLAUDEX_MAX_RETRIES > 15 )); then
   printf '%s\n' "claudex: CLAUDEX_MAX_RETRIES must be an integer from 0 to 15." >&2
   exit 2
 fi
 
-if [[ ! "$CLAUDEX_CONTEXT_WINDOW" =~ ^[0-9]+$ ]] || (( CLAUDEX_CONTEXT_WINDOW < 100000 || CLAUDEX_CONTEXT_WINDOW > 1000000 )); then
+if ! is_decimal_integer "$CLAUDEX_CONTEXT_WINDOW" || (( CLAUDEX_CONTEXT_WINDOW < 100000 || CLAUDEX_CONTEXT_WINDOW > 1000000 )); then
   printf '%s\n' "claudex: CLAUDEX_CONTEXT_WINDOW must be an integer from 100000 to 1000000." >&2
   exit 2
 fi
 
-if [[ ! "$CLAUDEX_AUTO_COMPACT_WINDOW" =~ ^[0-9]+$ ]] || (( CLAUDEX_AUTO_COMPACT_WINDOW < 100000 || CLAUDEX_AUTO_COMPACT_WINDOW > CLAUDEX_CONTEXT_WINDOW )); then
+if ! is_decimal_integer "$CLAUDEX_AUTO_COMPACT_WINDOW" || (( CLAUDEX_AUTO_COMPACT_WINDOW < 100000 || CLAUDEX_AUTO_COMPACT_WINDOW > CLAUDEX_CONTEXT_WINDOW )); then
   printf '%s\n' "claudex: CLAUDEX_AUTO_COMPACT_WINDOW must be an integer from 100000 through CLAUDEX_CONTEXT_WINDOW." >&2
   exit 2
 fi
@@ -572,24 +593,24 @@ case "$CLAUDEX_USAGE_DISPLAY" in
     ;;
 esac
 
-if [[ ! "$CLAUDEX_USAGE_REFRESH_SECONDS" =~ ^[0-9]+$ ]] || (( CLAUDEX_USAGE_REFRESH_SECONDS < 60 || CLAUDEX_USAGE_REFRESH_SECONDS > 3600 )); then
+if ! is_decimal_integer "$CLAUDEX_USAGE_REFRESH_SECONDS" || (( CLAUDEX_USAGE_REFRESH_SECONDS < 60 || CLAUDEX_USAGE_REFRESH_SECONDS > 3600 )); then
   printf '%s\n' "claudex: CLAUDEX_USAGE_REFRESH_SECONDS must be an integer from 60 to 3600." >&2
   exit 2
 fi
 
-if [[ ! "$CLAUDEX_USAGE_TIMEOUT_SECONDS" =~ ^[0-9]+$ ]] || (( CLAUDEX_USAGE_TIMEOUT_SECONDS < 1 || CLAUDEX_USAGE_TIMEOUT_SECONDS > 30 )); then
+if ! is_decimal_integer "$CLAUDEX_USAGE_TIMEOUT_SECONDS" || (( CLAUDEX_USAGE_TIMEOUT_SECONDS < 1 || CLAUDEX_USAGE_TIMEOUT_SECONDS > 30 )); then
   printf '%s\n' "claudex: CLAUDEX_USAGE_TIMEOUT_SECONDS must be an integer from 1 to 30." >&2
   exit 2
 fi
 
-if [[ ! "$CLAUDEX_USAGE_MAX_STALE_SECONDS" =~ ^[0-9]+$ ]] || (( CLAUDEX_USAGE_MAX_STALE_SECONDS < CLAUDEX_USAGE_REFRESH_SECONDS || CLAUDEX_USAGE_MAX_STALE_SECONDS > 604800 )); then
+if ! is_decimal_integer "$CLAUDEX_USAGE_MAX_STALE_SECONDS" || (( CLAUDEX_USAGE_MAX_STALE_SECONDS < CLAUDEX_USAGE_REFRESH_SECONDS || CLAUDEX_USAGE_MAX_STALE_SECONDS > 604800 )); then
   printf '%s\n' "claudex: CLAUDEX_USAGE_MAX_STALE_SECONDS must be between the refresh interval and 604800." >&2
   exit 2
 fi
 case "$CLAUDEX_USAGE_SOURCE" in auto|web|app-server) ;;
   *) printf '%s\n' 'claudex: CLAUDEX_USAGE_SOURCE must be auto, web, or app-server.' >&2; exit 2 ;;
 esac
-if [[ ! "$CLAUDEX_USAGE_ALERT_PERCENT" =~ ^[0-9]+$ ]] || (( CLAUDEX_USAGE_ALERT_PERCENT < 0 || CLAUDEX_USAGE_ALERT_PERCENT > 100 )); then
+if ! is_decimal_integer "$CLAUDEX_USAGE_ALERT_PERCENT" || (( CLAUDEX_USAGE_ALERT_PERCENT < 0 || CLAUDEX_USAGE_ALERT_PERCENT > 100 )); then
   printf '%s\n' 'claudex: CLAUDEX_USAGE_ALERT_PERCENT must be an integer from 0 to 100.' >&2
   exit 2
 fi
@@ -599,11 +620,11 @@ esac
 case "$CLAUDEX_AUTO_UPDATE" in on|notify|off) ;;
   *) printf '%s\n' 'claudex: CLAUDEX_AUTO_UPDATE must be on, notify, or off.' >&2; exit 2 ;;
 esac
-if [[ ! "$CLAUDEX_UPDATE_INTERVAL_SECONDS" =~ ^[0-9]+$ ]] || (( CLAUDEX_UPDATE_INTERVAL_SECONDS < 3600 || CLAUDEX_UPDATE_INTERVAL_SECONDS > 2592000 )); then
+if ! is_decimal_integer "$CLAUDEX_UPDATE_INTERVAL_SECONDS" || (( CLAUDEX_UPDATE_INTERVAL_SECONDS < 3600 || CLAUDEX_UPDATE_INTERVAL_SECONDS > 2592000 )); then
   printf '%s\n' 'claudex: CLAUDEX_UPDATE_INTERVAL_SECONDS must be from 3600 to 2592000.' >&2
   exit 2
 fi
-if [[ ! "$CLAUDEX_CLAUDE_UPDATE_INTERVAL_SECONDS" =~ ^[0-9]+$ ]] || (( CLAUDEX_CLAUDE_UPDATE_INTERVAL_SECONDS < 3600 || CLAUDEX_CLAUDE_UPDATE_INTERVAL_SECONDS > 2592000 )); then
+if ! is_decimal_integer "$CLAUDEX_CLAUDE_UPDATE_INTERVAL_SECONDS" || (( CLAUDEX_CLAUDE_UPDATE_INTERVAL_SECONDS < 3600 || CLAUDEX_CLAUDE_UPDATE_INTERVAL_SECONDS > 2592000 )); then
   printf '%s\n' 'claudex: CLAUDEX_CLAUDE_UPDATE_INTERVAL_SECONDS must be from 3600 to 2592000.' >&2
   exit 2
 fi
@@ -623,6 +644,8 @@ case "$CLAUDEX_SKILL_DOLLAR_REFERENCES" in on|off) ;;
   *) printf '%s\n' 'claudex: CLAUDEX_SKILL_DOLLAR_REFERENCES must be on or off.' >&2; exit 2 ;;
 esac
 fi
+# Fableplan's preflight stops here: configuration is valid, nothing launched.
+if [[ "${CLAUDEX_INTERNAL_VALIDATE_ONLY:-0}" == 1 ]]; then exit 0; fi
 
 export CLAUDEX_USAGE_DISPLAY CLAUDEX_USAGE_REFRESH_SECONDS CLAUDEX_USAGE_TIMEOUT_SECONDS CLAUDEX_USAGE_MAX_STALE_SECONDS
 export CLAUDEX_USAGE_SOURCE CLAUDEX_USAGE_ALERT_PERCENT
@@ -2199,6 +2222,9 @@ if [[ -n "$claude_maintenance_command" ]]; then
   inject_skills=0
   unset CLAUDEX_PROXY_TOKEN
   if [[ "$inherited_managed_session" == 1 ]]; then scrub_managed_session_environment; fi
+  # Maintenance commands such as `mcp add` and `plugin install` manage the
+  # isolated Claudex profile, including from a shell inside a managed session.
+  export CLAUDE_CONFIG_DIR="$claudex_config_dir"
 fi
 if (( parsed_safe_mode )); then
   inject_agents=0
@@ -2282,6 +2308,18 @@ if (( use_proxy )) && (( forwarded_model_specified )); then
       exit 2
       ;;
   esac
+fi
+if (( use_proxy && forwarded_fallback_model_specified )); then
+  IFS=',' read -r -a forwarded_fallback_candidates <<< "$forwarded_fallback_model"
+  for forwarded_fallback_candidate in ${forwarded_fallback_candidates[@]+"${forwarded_fallback_candidates[@]}"}; do
+    forwarded_fallback_candidate="${forwarded_fallback_candidate#"${forwarded_fallback_candidate%%[![:space:]]*}"}"
+    forwarded_fallback_candidate="${forwarded_fallback_candidate%"${forwarded_fallback_candidate##*[![:space:]]}"}"
+    [[ -n "$forwarded_fallback_candidate" ]] || continue
+    normalize_managed_model "$forwarded_fallback_candidate" >/dev/null 2>&1 || {
+      printf 'claudex: --fallback-model must select managed Codex models or aliases; got %s.\n' "$forwarded_fallback_candidate" >&2
+      exit 2
+    }
+  done
 fi
 if (( no_session_persistence )); then export CLAUDEX_NO_SESSION_PERSISTENCE=1
 else unset CLAUDEX_NO_SESSION_PERSISTENCE
