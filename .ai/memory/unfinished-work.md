@@ -3,6 +3,23 @@
 Canonical backlog for incomplete Claudex work. Newest items first. Verify each
 claim against current source before acting on it.
 
+## CLX-2026-12-14-03: public release with owner approval
+
+- Status: in progress. 2026-12-14, Claude Code session. The owner granted
+  full permission to decide, push, release and deploy, and named `jallieson`
+  as the account (CODEOWNERS, MAINTAINERS and LICENSE updated in `322085a`).
+- Running in parallel worktrees from `322085a`: `t3/auto-update-hardening`,
+  `t3/installer-hardening`, `t3/improvement-sweep`. Merge each, then run both
+  full suites.
+- Then: push, PR to `main`, required checks and Greptile, merge, bump to
+  1.7.0, tag, release workflow, update the tap and bucket (local commits
+  `aba1af6` and `e786e16` repoint them to BeamoTech), run their manual
+  verification workflows, verify installers, test a real update from 1.6.4
+  in a throwaway WSL home, merge and deploy the website (needs a Cloudflare
+  login; wrangler is not authenticated on this machine).
+- WinGet: declined by policy for scripted apps (`microsoft/winget-pkgs` PR 403006); docs
+  updated. The BeamoINT name cannot be registered through the API.
+
 ## CLX-2026-12-14-02: helper script audit fixes (child branch)
 
 - Status: merged locally into `fix/gpt6-models-and-production-audit` as
