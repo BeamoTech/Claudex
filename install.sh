@@ -80,6 +80,7 @@ login=0
 install_lock_owned=0
 install_lock_nonce=""
 install_lock_generation=""
+install_lock_mode=link
 readonly install_lock="$config_dir/run/install.lock"
 claude_installer=""
 settings_tmp=""
@@ -274,7 +275,8 @@ install_codex() {
 # symbolic link to a private generation directory whose owner record ("pid
 # nonce") is complete before the link exists, so a lock is never ownerless.
 # Releases before this one used a plain directory with the same owner record;
-# those are still recognized. A stale lock is reclaimed by renaming it to a
+# those are still recognized, and that form remains the fallback where the
+# filesystem has no symbolic links. A stale lock is reclaimed by renaming it to a
 # unique install.lock.quarantine.* barrier and checking that the barrier holds
 # exactly the generation judged stale. A live lock taken by mistake is linked
 # back; while any barrier exists no installer acquires the lock.
@@ -430,13 +432,18 @@ reclaim_install_lock() {
   return 1
 }
 
-withdraw_install_lock_link() {
+install_lock_is_own() {
+  if [[ -L "$1" ]]; then [[ "$(readlink "$1" 2>/dev/null)" == "$install_lock_generation" ]]
+  else [[ -d "$1" && "$(install_lock_record "$1")" == "$$ $install_lock_nonce" ]]; fi
+}
+
+withdraw_install_lock() {
   local quarantine
-  [[ -L "$install_lock" && "$(readlink "$install_lock" 2>/dev/null)" == "$install_lock_generation" ]] || return 0
+  install_lock_is_own "$install_lock" || return 0
   quarantine=$(new_install_lock_quarantine release)
   mv "$install_lock" "$quarantine" 2>/dev/null || return 0
-  if [[ -L "$quarantine" && "$(readlink "$quarantine" 2>/dev/null)" == "$install_lock_generation" ]]; then
-    rm -f "$quarantine"
+  if install_lock_is_own "$quarantine"; then
+    rm -rf "$quarantine"
   else
     restore_install_lock_barrier "$quarantine" || true
   fi
@@ -444,7 +451,7 @@ withdraw_install_lock_link() {
 
 release_install_lock() {
   if (( install_lock_owned == 1 )); then
-    withdraw_install_lock_link
+    withdraw_install_lock
     install_lock_owned=0
   fi
   if [[ -n "$install_lock_generation" ]]; then
@@ -657,11 +664,37 @@ acquire_install_lock() {
   install_lock_nonce=${install_lock_generation#install.lock.gen.}
   chmod 700 "$generation"
   (umask 077; printf '%s %s\n' "$$" "$install_lock_nonce" > "$generation/owner")
+  # Filesystems without symbolic links fall back to the earlier directory
+  # form, which keeps the same barriers and exact reclaim.
+  install_lock_mode=link
+  if [[ "${CLAUDEX_TEST_MODE:-0}" == 1 && "${CLAUDEX_TEST_INSTALL_LOCK_DIRECTORY:-0}" == 1 ]] || \
+      ! ln -s "$install_lock_generation" "$generation/link-probe" 2>/dev/null; then
+    install_lock_mode=directory
+  fi
+  rm -f "$generation/link-probe"
   while (( $(date +%s) < deadline )); do
     recover_install_lock_barriers
     if install_lock_barrier_exists; then sleep 0.1; continue; fi
+    # A reclaimer that moved this installer's lock aside puts it back.
+    if install_lock_is_own "$install_lock"; then
+      install_lock_owned=1
+      install_lock_test_pause HELD
+      return 0
+    fi
+    if [[ "$install_lock_mode" == directory ]] && mkdir "$install_lock" 2>/dev/null; then
+      (umask 077; printf '%s %s\n' "$$" "$install_lock_nonce" > "$install_lock/owner") 2>/dev/null || true
+      if install_lock_is_own "$install_lock" && ! install_lock_barrier_exists; then
+        install_lock_owned=1
+        install_lock_test_pause HELD
+        return 0
+      fi
+      withdraw_install_lock
+      sleep 0.1
+      continue
+    fi
     # ln descends into an existing directory, so never aim it at a legacy lock.
-    if [[ ! -d "$install_lock" || -L "$install_lock" ]] && ln -sn "$install_lock_generation" "$install_lock" 2>/dev/null; then
+    if [[ "$install_lock_mode" == link && ( ! -d "$install_lock" || -L "$install_lock" ) ]] && \
+        ln -sn "$install_lock_generation" "$install_lock" 2>/dev/null; then
       if [[ -L "$install_lock" && "$(readlink "$install_lock" 2>/dev/null)" == "$install_lock_generation" ]]; then
         # A reclaimer may have moved a live lock aside just before this link
         # was published. Its barrier must be resolved before anyone proceeds.
@@ -670,7 +703,7 @@ acquire_install_lock() {
           install_lock_test_pause HELD
           return 0
         fi
-        withdraw_install_lock_link
+        withdraw_install_lock
       else
         rm -f "$install_lock/$install_lock_generation" 2>/dev/null || true
       fi
@@ -691,7 +724,7 @@ acquire_install_lock() {
         fi
       fi
     elif [[ -d "$install_lock" ]]; then
-      # A lock directory written by an earlier release.
+      # A lock directory from an earlier release or from the fallback form.
       record=$(install_lock_record "$install_lock")
       identity=$(install_lock_directory_identity "$install_lock")
       age=$(install_lock_age "$install_lock")

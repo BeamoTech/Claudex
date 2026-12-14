@@ -92,24 +92,26 @@ backup_case() {
 # 2. Two installers can both judge the same dead lock stale. The slower one
 # must not remove the lock the faster one acquired in between.
 lock_race_case() {
-  local name='stale install lock reclaim cannot remove a newer live lock'
-  local config home="$temporary/lock-race" lock signals="$temporary/lock-race-signals" a_pid b_pid owner_pid="" a_status b_status leftovers
-  config=$(new_home lock-race)
+  local mode="$1" name="stale install lock reclaim cannot remove a newer live lock ($1 form)"
+  local config home="$temporary/lock-race-$1" lock signals="$temporary/lock-race-$1-signals" a_pid b_pid owner_pid="" a_status b_status leftovers
+  local directory_form=0
+  [[ "$mode" != directory ]] || directory_form=1
+  config=$(new_home "lock-race-$mode")
   run_installer "$home" >/dev/null 2>&1 || { fail_case "$name" 'initial install failed'; return; }
   mkdir -p "$signals"
   lock="$config/run/install.lock"
   mkdir -p "$lock"
   printf '%s\n' '99999999 abandoned-installer' > "$lock/owner"
   touch -t 200001010000 "$lock"
-  run_installer "$home" CLAUDEX_TEST_MODE=1 \
+  run_installer "$home" CLAUDEX_TEST_MODE=1 CLAUDEX_TEST_INSTALL_LOCK_DIRECTORY="$directory_form" \
     CLAUDEX_TEST_INSTALL_LOCK_RECLAIM_READY="$signals/b-reclaim" \
     CLAUDEX_TEST_INSTALL_LOCK_RECLAIM_CONTINUE="$signals/b-reclaim-continue" \
-    CLAUDEX_TEST_INSTALL_LOCK_HELD_READY="$signals/b-held" >"$temporary/lock-race-b.log" 2>&1 &
+    CLAUDEX_TEST_INSTALL_LOCK_HELD_READY="$signals/b-held" >"$temporary/lock-race-$mode-b.log" 2>&1 &
   b_pid=$!; background_pids+=("$b_pid")
   wait_for_path "$signals/b-reclaim" || { fail_case "$name" 'second installer never judged the lock stale'; return; }
-  run_installer "$home" CLAUDEX_TEST_MODE=1 \
+  run_installer "$home" CLAUDEX_TEST_MODE=1 CLAUDEX_TEST_INSTALL_LOCK_DIRECTORY="$directory_form" \
     CLAUDEX_TEST_INSTALL_LOCK_HELD_READY="$signals/a-held" \
-    CLAUDEX_TEST_INSTALL_LOCK_HELD_CONTINUE="$signals/a-continue" >"$temporary/lock-race-a.log" 2>&1 &
+    CLAUDEX_TEST_INSTALL_LOCK_HELD_CONTINUE="$signals/a-continue" >"$temporary/lock-race-$mode-a.log" 2>&1 &
   a_pid=$!; background_pids+=("$a_pid")
   wait_for_path "$signals/a-held" || { fail_case "$name" 'first installer never acquired the lock'; return; }
   : > "$signals/b-reclaim-continue"
@@ -123,7 +125,7 @@ lock_race_case() {
   background_pids=()
   leftovers=$(find "$config/run" -mindepth 1 -maxdepth 1 -name 'install.lock*' -print)
   if (( a_status != 0 || b_status != 0 )); then
-    fail_case "$name" "installer exit codes $a_status and $b_status: $(cat "$temporary/lock-race-a.log" "$temporary/lock-race-b.log")"
+    fail_case "$name" "installer exit codes $a_status and $b_status: $(cat "$temporary/lock-race-$mode-a.log" "$temporary/lock-race-$mode-b.log")"
   elif [[ -n "$leftovers" ]]; then fail_case "$name" "lock state left behind: $leftovers"
   else pass "$name"; fi
 }
@@ -291,7 +293,8 @@ EOF
 }
 
 backup_case
-lock_race_case
+lock_race_case link
+lock_race_case directory
 abandoned_lock_case
 running_binary_rollback_case
 managed_node_pin_case

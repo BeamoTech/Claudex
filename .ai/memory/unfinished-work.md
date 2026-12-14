@@ -3,6 +3,44 @@
 Canonical backlog for incomplete Claudex work. Newest items first. Verify each
 claim against current source before acting on it.
 
+## CLX-2026-12-14-03: installer hardening (child branch)
+
+- Status: source work committed locally; final verification in progress
+- Date/author: 2026-12-14, Claude Code implementation subagent for the
+  repository owner
+- Repo/branch: BeamoTech/Claudex, `t3/installer-hardening` from `322085a`
+  (local only, not pushed), T3 worktree under `~/.t3/worktrees/Claudex`
+- Scope: the deferred installer items from CLX-2026-12-14-01 in
+  `install.sh` and `install.ps1`: bounded backups, exact install lock
+  reclaim, rename based Unix rollback, pinned Node.js 22.24.0 fallback,
+  Claude Code installer HTTPS and failure messages, bootstrap rejection
+  tests. `self-update*` untouched. Claude Code and Codex CLI stay unpinned
+  by decision (see `docs/installation.md`, dependency versions); no Codex
+  version floor because no managed model request depends on the Codex CLI.
+- Regressions: `tests/installer-hardening-regressions.sh`,
+  `tests/installer-hardening.ps1`, `tests/bootstrap-regressions.sh`, and
+  new cases in `tests/bootstrap-windows.test.ps1`. Each installer case
+  failed against `322085a` (with only the test pause hooks added) before the
+  fix; the bootstrap cases are new coverage and passed on existing code.
+- Also fixed: the stray `Microsoft/Windows/PowerShell/ModuleAnalysisCache`
+  from `test.ps1` (open under CLX-2026-12-14-01). Cause: with USERPROFILE
+  overridden, Windows PowerShell 5.1 resolves the local application data
+  folder to an empty path; the suites now set `PSModuleAnalysisCachePath`.
+- Remaining acceptance criteria: full `./test.ps1` (Windows PowerShell 5.1,
+  normal clone) and full `./test.sh` (WSL clone) pass on the final head;
+  parent reviews and merges.
+- Next action: parent reviews and merges `t3/installer-hardening`.
+- Flaky, preexisting: `usage-refresh-lock-release-race` in
+  `tests/helper-audit-regressions.ps1` failed 2 of 4 Windows PowerShell 5.1
+  runs ("contender restored the releasing owner's barrier" once, "refresh
+  failed (A 1, B 0)" once). `usage-limit.ps1` and that test are unchanged
+  from `322085a`. The test ignores whether `Wait-TestPath $contended`
+  timed out, so a contender that took the released lock without contention
+  is read as a restored barrier. Next action: the usage helper owner makes the
+  case wait for contention before judging, then reruns it in a loop.
+- Not run: hosted CI matrix, including macOS (BSD `ln`, `stat`, `mv`) and
+  ARM64 paths of the new lock and Node pin; it runs on the PR.
+
 ## CLX-2026-12-14-02: helper script audit fixes (child branch)
 
 - Status: merged locally into `fix/gpt6-models-and-production-audit` as
