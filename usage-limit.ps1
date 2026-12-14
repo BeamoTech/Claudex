@@ -65,6 +65,25 @@ function Assert-SafeUsageUrl {
     }
 }
 
+function Test-PrivatePathSecurity([string] $Path, [Security.Principal.SecurityIdentifier] $Owner, [Security.AccessControl.InheritanceFlags] $Inheritance) {
+    try { $acl = Get-Acl -LiteralPath $Path } catch { return $false }
+    if (-not $acl.AreAccessRulesProtected) { return $false }
+    if (-not $Owner.Equals($acl.GetOwner([Security.Principal.SecurityIdentifier]))) { return $false }
+    $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+    if ($rules.Count -ne 3) { return $false }
+    $expected = @{ $Owner.Value = $false; 'S-1-5-18' = $false; 'S-1-5-32-544' = $false }
+    foreach ($rule in $rules) {
+        $sid = $rule.IdentityReference.Value
+        if (-not $expected.ContainsKey($sid) -or $expected[$sid] -or $rule.IsInherited -or
+            $rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow -or
+            $rule.FileSystemRights -ne [Security.AccessControl.FileSystemRights]::FullControl -or
+            $rule.InheritanceFlags -ne $Inheritance -or
+            $rule.PropagationFlags -ne [Security.AccessControl.PropagationFlags]::None) { return $false }
+        $expected[$sid] = $true
+    }
+    return $true
+}
+
 function Protect-PrivatePath([string] $Path, [bool] $Directory) {
     if (-not $isWindowsPlatform) { return }
     $currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
@@ -85,7 +104,64 @@ function Protect-PrivatePath([string] $Path, [bool] $Directory) {
         )
         [void] $security.AddAccessRule($rule)
     }
-    Set-Acl -LiteralPath $Path -AclObject $security
+    # Set-Acl and .NET's SetAccessControl request more than the owner and DACL:
+    # once a path already has a protected DACL, which this function creates,
+    # they fail with SeSecurityPrivilege for a non elevated user. Leave an
+    # already private path untouched, and otherwise apply only the owner and
+    # protected DACL with one Win32 call.
+    $resolvedPath = (Get-Item -LiteralPath $Path -Force).FullName
+    if (Test-PrivatePathSecurity $resolvedPath $currentSid $inheritance) { return }
+    if (-not ('Claudex.PrivateAcl' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+
+namespace Claudex
+{
+    public static class PrivateAcl
+    {
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string sddl, uint revision, out IntPtr descriptor, out uint size);
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool GetSecurityDescriptorOwner(IntPtr descriptor, out IntPtr owner, out bool defaulted);
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool GetSecurityDescriptorDacl(IntPtr descriptor, out bool present, out IntPtr dacl, out bool defaulted);
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+        private static extern uint SetNamedSecurityInfoW(string name, int objectType, uint information, IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl);
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr LocalFree(IntPtr memory);
+
+        public static void Apply(string path, string sddl)
+        {
+            IntPtr descriptor;
+            uint size;
+            if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, out descriptor, out size)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            try
+            {
+                IntPtr owner;
+                IntPtr dacl;
+                bool defaulted;
+                bool present;
+                if (!GetSecurityDescriptorOwner(descriptor, out owner, out defaulted) || owner == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+                if (!GetSecurityDescriptorDacl(descriptor, out present, out dacl, out defaulted) || !present || dacl == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+                const uint OwnerSecurityInformation = 0x1;
+                const uint DaclSecurityInformation = 0x4;
+                const uint ProtectedDaclSecurityInformation = 0x80000000;
+                uint status = SetNamedSecurityInfoW(path, 1, OwnerSecurityInformation | DaclSecurityInformation | ProtectedDaclSecurityInformation, owner, IntPtr.Zero, dacl, IntPtr.Zero);
+                if (status != 0) throw new Win32Exception((int) status);
+            }
+            finally
+            {
+                LocalFree(descriptor);
+            }
+        }
+    }
+}
+'@
+    }
+    $sections = [Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Access
+    [Claudex.PrivateAcl]::Apply($resolvedPath, $security.GetSecurityDescriptorSddlForm($sections))
 }
 
 function Get-Property($Object, [string] $Name, $Default = $null) {

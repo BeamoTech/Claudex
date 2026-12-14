@@ -35,8 +35,12 @@ for (const identity of ["'S-1-5-18'", "'S-1-5-32-544'", '$currentSid.Value']) {
 }
 assert.match(acl, /FileSystemRights\]::FullControl/,
   'private ACL principals must retain full control');
-assert.match(acl, /Set-Acl -LiteralPath \$Path -AclObject \$security/,
+assert.match(acl, /\(Get-Item -LiteralPath \$Path -Force\)\.FullName/,
   'private ACL must be applied to the literal path');
+assert.match(acl, /\[Claudex\.PrivateAcl\]::Apply\(\$resolvedPath,/,
+  'private ACL must be applied with the owner and DACL only Win32 helper');
+assert.doesNotMatch(acl, /^\s*Set-Acl\b/m,
+  'Set-Acl fails for non elevated users once a private DACL is protected');
 
 for (const directory of [
   '$configDir',
