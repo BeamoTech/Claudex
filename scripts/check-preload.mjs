@@ -73,6 +73,11 @@ function applyInput(bytes) {
         continue;
       }
     }
+    if (character === '\x1b' && text[index + 1] === 'O' && !bracketedPaste && index + 2 < text.length) {
+      applyCsi('', text[index + 2]);
+      index += 3;
+      continue;
+    }
     if (character === '\r' || character === '\n') {
       submitted.push(line.join(''));
       line.length = 0;
@@ -222,6 +227,23 @@ assert.deepEqual(
   Buffer.concat([welcomePrelude, positionedBillingField, positionedPlanField]),
   'byte-at-a-time welcome render receives one final positioned overwrite',
 );
+// A split field whose final write continues with more frame data (a newline
+// and the next row) must be corrected immediately after the field's last byte,
+// on the field's own row, rather than after the trailing frame data.
+const welcomeTrailingFrame = Buffer.from('\r\n\x1b[43Gnext row');
+for (let split = 1; split < positionedBillingField.length; split += 1) {
+  const output = filterWelcomeChunks([
+    welcomePrelude,
+    positionedBillingField.subarray(0, split),
+    Buffer.concat([positionedBillingField.subarray(split), welcomeTrailingFrame]),
+  ]);
+  assert.deepEqual(
+    output,
+    Buffer.concat([welcomePrelude, positionedBillingField, positionedPlanField, welcomeTrailingFrame]),
+    `split welcome field followed by more frame data at byte ${split}`,
+  );
+}
+
 assert.deepEqual(
   filterWelcomeChunks([
     welcomePrelude,
@@ -362,6 +384,61 @@ assert.equal(historyUncertain.includes(Buffer.from('opusplan')), false, 'unknown
 assertSubmitsOpusplan(rewriteChunks([
   Buffer.from('unknown'), Buffer.from('\x1b[A'), Buffer.from('\x15'), Buffer.from('/model solplan\r'),
 ]), 'Ctrl-U restores reliable tracking after history');
+
+// A lone Escape key press (interrupt or dismiss) arrives as its own read. The
+// next typed bytes are ordinary input and must reach the line tracker.
+assertSubmitsOpusplan(rewriteChunks([
+  Buffer.from([0x1b]), Buffer.from('/model solplan\r'),
+]), 'lone Escape before a typed command');
+assertSubmitsOpusplan(rewriteChunks([
+  Buffer.from([0x1b]), ...chunksAtEveryByte(Buffer.from('/model solplan\r')),
+]), 'lone Escape before a byte-at-a-time command');
+assertSubmitsOpusplan(rewriteChunks([
+  Buffer.from([0x1b]), Buffer.from([0x1b]), Buffer.from('/model solplan\r'),
+]), 'repeated lone Escape before a typed command');
+// Application cursor mode arrows (SS3) are complete key sequences: their final
+// byte is never text, and Up/Down still make the line contents unknown.
+assert.deepEqual(
+  rewriteChunks([Buffer.from('/model solplan\x1bOD\r')]),
+  Buffer.from('/model opusplan\x1bOD\r'),
+  'SS3 cursor-left is a cursor movement, not typed text',
+);
+assertSubmitsOpusplan(rewriteChunks([
+  Buffer.from('/model solplan'), Buffer.from('\x1bOD'), Buffer.from('\r'),
+]), 'SS3 cursor-left in its own read');
+assertSubmitsOpusplan(rewriteChunks([
+  Buffer.from('/model solplan'), Buffer.from('\x1bO'), Buffer.from('D\r'),
+]), 'split SS3 cursor-left');
+assertSubmitsOpusplan(rewriteChunks([
+  Buffer.from('/model solplanX'), Buffer.from('\x1bOD'), Buffer.from('\x1b[3~'), Buffer.from('\r'),
+]), 'SS3 cursor-left then delete repairs command');
+assert.equal(
+  rewriteChunks([Buffer.from('/model solplan'), Buffer.from('\x1bOA'), Buffer.from('\r')]).includes(Buffer.from('opusplan')),
+  false,
+  'SS3 history navigation is never rewritten speculatively',
+);
+assertSubmitsOpusplan(rewriteChunks([
+  Buffer.from('\x1bOA'), Buffer.from('\x15'), Buffer.from('/model solplan\r'),
+]), 'SS3 history navigation followed by Ctrl-U');
+
+// Backslash-Enter continues a multi-line prompt instead of submitting it. A
+// slash command typed on a continuation line is prompt text, not a fresh
+// command, and must stay byte-for-byte intact.
+for (const chunks of [
+  [Buffer.from('notes \\\r'), Buffer.from('/model solplan\r')],
+  [Buffer.from('notes \\\r/model solplan\r')],
+  [Buffer.from('\\\r'), Buffer.from('/model solplan\r')],
+  [Buffer.from('first \\\r'), Buffer.from('second \\\r'), Buffer.from('/model solplan\r')],
+  [Buffer.from('\x1b[200~notes\n\x1b[201~'), Buffer.from('/model solplan\r')],
+]) {
+  const input = Buffer.concat(chunks);
+  assert.deepEqual(rewriteChunks(chunks), input, `continuation line ${JSON.stringify(input.toString())} is not rewritten`);
+}
+assertSubmitsOpusplan(
+  Buffer.from(rewriteChunks([Buffer.from('notes \\\r'), Buffer.from('more\r'), Buffer.from('/model solplan\r')])
+    .toString().split('\r').slice(2).join('\r')),
+  'a submitted multi-line prompt restores fresh command tracking',
+);
 
 // Exercise the installed data-listener boundary with arbitrary Buffer splits
 // and more than one listener. Every consumer must see one equivalent rewrite.

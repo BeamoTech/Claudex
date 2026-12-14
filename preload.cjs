@@ -67,10 +67,12 @@ function findPositionedBilling(text, minimumEnd = 0, label = chatGptPlanLabel())
   return null;
 }
 
-function appendChunk(chunk, suffix) {
-  if (typeof chunk === 'string') return chunk + suffix;
+// `offset` counts latin1 units of the chunk as inspected: bytes for binary
+// chunks and UTF-16 code units for strings.
+function insertIntoChunk(chunk, offset, insertion) {
+  if (typeof chunk === 'string') return chunk.slice(0, offset) + insertion + chunk.slice(offset);
   const source = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-  return Buffer.concat([source, Buffer.from(suffix, 'latin1')]);
+  return Buffer.concat([source.subarray(0, offset), Buffer.from(insertion, 'latin1'), source.subarray(offset)]);
 }
 
 function createWelcomePlanStreamFilter(label = chatGptPlanLabel()) {
@@ -107,10 +109,13 @@ function createWelcomePlanStreamFilter(label = chatGptPlanLabel()) {
         } else {
           // stdout.write boundaries are observable: do not buffer a candidate
           // prefix or defer its callback. Once a split field is complete, use
-          // the field's native absolute cursor anchor to overwrite it in place.
+          // the field's native absolute cursor anchor to overwrite it in place,
+          // immediately after the field's final byte so the overwrite stays on
+          // the field's row even when the write continues with more frame data.
           // All original bytes remain in their original order and the cursor
           // ends at the same column as Claude Code's native field.
-          output = appendChunk(chunk, found.replacement);
+          const localEnd = found.match.index + found.match[0].length - priorTailLength;
+          output = insertIntoChunk(chunk, localEnd, found.replacement);
           replaced = true;
         }
       }
@@ -272,6 +277,11 @@ class InputAliasRewriter {
     this.control = null;
     this.bracketedPaste = false;
     this.pendingUtf8 = null;
+    // True while the tracked line continues a multi-line prompt (after
+    // backslash-Enter or a pasted newline) rather than starting a fresh one.
+    this.continuation = false;
+    // True when the previous read ended with a lone ESC: a key press of its own.
+    this.escapeEndedRead = false;
   }
 
   rewrite(original) {
@@ -289,12 +299,22 @@ class InputAliasRewriter {
 
     const output = [];
     for (const byte of input) this.processByte(byte, output);
+    if (input.length > 0) {
+      this.escapeEndedRead = Boolean(!this.bracketedPaste && this.control && this.control.length === 1);
+    }
     const rewritten = Buffer.from(output);
     if (isString) return rewritten.toString('utf8');
     return rewritten.equals(input) && Buffer.isBuffer(original) ? original : rewritten;
   }
 
   processByte(byte, output) {
+    if (this.control && !this.bracketedPaste && this.endsEscapeBefore(byte)) {
+      // The pending ESC was a complete key press (Escape to interrupt or
+      // dismiss) or an SS3 introducer without a valid final byte. This byte is
+      // ordinary input and is processed below like any other.
+      this.control = null;
+    }
+    this.escapeEndedRead = false;
     if (this.control) {
       const start = output.length;
       output.push(byte);
@@ -337,9 +357,24 @@ class InputAliasRewriter {
     for (const entry of literal) this.consumeLogicalByte(entry.byte, entry.start, entry.end);
   }
 
+  endsEscapeBefore(byte) {
+    const length = this.control.length;
+    // A read that ended right after ESC was the Escape key itself unless the
+    // next read continues a split CSI or SS3 sequence.
+    if (length === 1) return this.escapeEndedRead && byte !== 0x5b && byte !== 0x4f;
+    // SS3 (ESC O final) carries application-mode cursor keys.
+    return length === 2 && this.control[1].byte === 0x4f && (byte < 0x40 || byte > 0x7e);
+  }
+
   continueControl() {
     const bytes = this.control.map((entry) => entry.byte);
     if (bytes.length === 1) return;
+    if (bytes[1] === 0x4f) {
+      if (bytes.length < 3) return;
+      this.control = null;
+      this.applyCsi('', bytes[2]);
+      return;
+    }
     if (bytes[1] !== 0x5b) {
       this.control = null;
       return;
@@ -385,10 +420,17 @@ class InputAliasRewriter {
     }
 
     if (byte === CR || byte === LF) {
+      // A pasted newline starts another line of the same multi-line prompt.
       this.line = [];
       this.cursor = 0;
       this.reliable = true;
-    } else if (byte === 0x03 || byte === 0x15) { // Ctrl-C / Ctrl-U.
+      this.continuation = true;
+    } else if (byte === 0x03) { // Ctrl-C clears the whole prompt.
+      this.line = [];
+      this.cursor = 0;
+      this.reliable = true;
+      this.continuation = false;
+    } else if (byte === 0x15) { // Ctrl-U.
       this.line = [];
       this.cursor = 0;
       this.reliable = true;
@@ -437,7 +479,14 @@ class InputAliasRewriter {
   submit(output, newline) {
     if (this.pendingUtf8) this.commitInvalidUtf8();
     const line = this.reliable ? this.line.map((unit) => unit.text).join('') : '';
-    const solplan = line.match(/^\/model[ \t]+solplan[ \t]*$/i);
+    // Claude Code turns Enter after a trailing backslash into a newline within
+    // the same prompt instead of submitting it.
+    const continues = this.reliable && this.line.length > 0 && (
+      this.line[this.line.length - 1].text === '\\'
+      || (this.cursor > 0 && this.line[this.cursor - 1].text === '\\'));
+    // Only a slash command that starts a fresh prompt is a command.
+    const freshPrompt = !this.continuation && !continues;
+    const solplan = freshPrompt && line.match(/^\/model[ \t]+solplan[ \t]*$/i);
     if (solplan) {
       const prefix = line.match(/^\/model[ \t]+/i)[0];
       const argumentStart = [...prefix].length;
@@ -455,10 +504,11 @@ class InputAliasRewriter {
         output.push(...Array(replacedUnits.length).fill(DEL), ...Buffer.from('opusplan', 'ascii'));
       }
       process.env.CLAUDEX_MODEL_MODE = 'solplan';
-    } else if (/^\/model(?:[ \t]+.*)?$/i.test(line)) {
+    } else if (freshPrompt && /^\/model(?:[ \t]+.*)?$/i.test(line)) {
       delete process.env.CLAUDEX_MODEL_MODE;
     }
     output.push(newline);
+    this.continuation = continues;
     this.line = [];
     this.cursor = 0;
     this.reliable = true;

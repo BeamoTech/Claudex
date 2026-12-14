@@ -164,6 +164,52 @@ function testSensitiveFilesAndPrivateKeys() {
   assert(!result.warnings.join('\n').includes('do-not-copy'), 'warnings must not disclose rejected secret contents');
 }
 
+function fileSymlink(target, link) {
+  try {
+    fs.mkdirSync(path.dirname(link), { recursive: true });
+    fs.symlinkSync(target, link, 'file');
+    return true;
+  } catch (error) {
+    if (['EPERM', 'EACCES', 'ENOTSUP'].includes(error.code)) return false;
+    throw error;
+  }
+}
+
+function testSensitiveSymlinkTargetsAndKeyFormats() {
+  const fixture = setup('sensitive-targets');
+  const projectSkills = path.join(fixture.repo, '.agents', 'skills');
+  write(path.join(fixture.repo, '.env'), 'SECRET_VALUE=do-not-copy\n');
+  write(path.join(fixture.repo, 'deploy', '.kube', 'config'), 'token: do-not-copy\n');
+  createSkill(path.join(projectSkills, 'linked-env'), 'linked-env');
+  createSkill(path.join(projectSkills, 'linked-kube'), 'linked-kube');
+  const encryptedSkill = path.join(fixture.home, '.agents', 'skills', 'encrypted-key');
+  const pgpSkill = path.join(fixture.home, '.agents', 'skills', 'pgp-key');
+  createSkill(encryptedSkill, 'encrypted-key');
+  write(path.join(encryptedSkill, 'references', 'key.txt'),
+    '-----BEGIN ENCRYPTED PRIVATE KEY-----\nnot-a-real-key\n-----END ENCRYPTED PRIVATE KEY-----\n');
+  createSkill(pgpSkill, 'pgp-key');
+  write(path.join(pgpSkill, 'references', 'key.asc'),
+    '-----BEGIN PGP PRIVATE KEY BLOCK-----\nnot-a-real-key\n-----END PGP PRIVATE KEY BLOCK-----\n');
+  createSkill(path.join(fixture.home, '.agents', 'skills', 'safe-target-control'), 'safe-target-control');
+
+  const linkedFile = fileSymlink(path.join(fixture.repo, '.env'), path.join(projectSkills, 'linked-env', 'support.txt'));
+  const linkedDirectory = directorySymlink(path.join(fixture.repo, 'deploy', '.kube'), path.join(projectSkills, 'linked-kube', 'cluster'));
+  const result = invoke(fixture.environment, fixture.project);
+  const names = aliases(result);
+  assert(names.has('safe-target-control'));
+  assert(!names.has('encrypted-key'), 'encrypted PKCS#8 private keys must be rejected');
+  assert(!names.has('pgp-key'), 'PGP private key blocks must be rejected');
+  if (linkedFile) {
+    assert(!names.has('linked-env'), 'a harmless link name must not copy a credential file into the snapshot');
+    assert(warningIncludes(result, 'skill tree contains a sensitive file: support.txt'));
+  } else skipped.push('sensitive file symlink target (file symlinks unavailable)');
+  if (linkedDirectory) {
+    assert(!names.has('linked-kube'), 'a linked directory must not copy a credential file into the snapshot');
+  } else skipped.push('sensitive directory symlink target (symlinks unavailable)');
+  const published = JSON.stringify(result);
+  assert(!published.includes('do-not-copy'), 'rejected secret contents must not be disclosed');
+}
+
 function testCorruptGenerationSelfHealing() {
   const fixture = setup('corrupt-generation');
   createSkill(path.join(fixture.home, '.agents', 'skills', 'self-healing'), 'self-healing');
@@ -363,23 +409,110 @@ function testFreshWarningsOnCacheHits() {
   assert(!warningIncludes(repaired, 'Ignored malformed Codex plugin record'), 'resolved discovery warnings must not persist from the manifest');
 }
 
+function ageDirectory(directory, ageMs) {
+  const when = new Date(Date.now() - ageMs);
+  fs.utimesSync(directory, when, when);
+}
+
+function publishedGenerations(generations) {
+  return fs.readdirSync(generations, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'))
+    .map((entry) => path.join(generations, entry.name));
+}
+
+function stageDirectories(generations) {
+  return fs.readdirSync(generations, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && entry.name.startsWith('.stage-'))
+    .map((entry) => entry.name);
+}
+
 function testBoundedGenerationAndStageRetention() {
   const fixture = setup('bounded-retention');
   const source = path.join(fixture.home, '.agents', 'skills', 'changing');
+  const generations = path.join(fixture.config, 'skill-bridge', 'generations');
+  const day = 24 * 60 * 60 * 1000;
   for (let revision = 0; revision < 12; revision++) {
     createSkill(source, 'changing', `revision ${revision}`);
     invoke(fixture.environment, fixture.project);
+    // Simulate time passing: snapshots no session has used recently age out.
+    for (const directory of publishedGenerations(generations)) ageDirectory(directory, 2 * day + revision);
   }
-  const generations = path.join(fixture.config, 'skill-bridge', 'generations');
-  const published = fs.readdirSync(generations, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'));
+  createSkill(source, 'changing', 'revision final');
+  invoke(fixture.environment, fixture.project);
+  const published = publishedGenerations(generations);
   assert(published.length <= 8, `generation retention exceeded the hard cap: ${published.length}`);
 
-  for (let index = 0; index < 12; index++) fs.mkdirSync(path.join(generations, `.stage-fixture-${index}`));
+  for (let index = 0; index < 12; index++) {
+    const stage = path.join(generations, `.stage-fixture-${index}`);
+    fs.mkdirSync(stage);
+    ageDirectory(stage, 2 * 60 * 60 * 1000 + index * 1000);
+  }
   invoke(fixture.environment, fixture.project);
-  const stages = fs.readdirSync(generations, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory() && entry.name.startsWith('.stage-'));
+  const stages = stageDirectories(generations);
   assert(stages.length <= 8, `stage retention exceeded the hard cap: ${stages.length}`);
+  assert(!stages.includes('.stage-fixture-11') && stages.includes('.stage-fixture-0'),
+    'stage retention must remove the oldest abandoned staging directories first');
+
+  const ancient = path.join(generations, '.stage-fixture-ancient');
+  fs.mkdirSync(ancient);
+  ageDirectory(ancient, 2 * day);
+  invoke(fixture.environment, fixture.project);
+  assert(!fs.existsSync(ancient), 'a stale staging directory must be removed regardless of count');
+}
+
+function testRecentStagesSurviveConcurrentCleanup() {
+  const fixture = setup('recent-stage-retention');
+  createSkill(path.join(fixture.home, '.agents', 'skills', 'stage-owner'), 'stage-owner');
+  const generations = path.join(fixture.config, 'skill-bridge', 'generations');
+  fs.mkdirSync(generations, { recursive: true });
+  // Concurrent first launches may still be writing these staging folders.
+  const inProgress = [];
+  for (let index = 0; index < 12; index++) {
+    const stage = path.join(generations, `.stage-concurrent-${index}`);
+    write(path.join(stage, '.claude', 'skills', 'partial', 'SKILL.md'), 'partial\n');
+    inProgress.push(path.basename(stage));
+  }
+  invoke(fixture.environment, fixture.project);
+  const remaining = stageDirectories(generations);
+  for (const stage of inProgress) {
+    assert(remaining.includes(stage), `cleanup removed a recent staging directory another launch may be writing: ${stage}`);
+  }
+}
+
+function testInUseGenerationsSurviveNewerSnapshots() {
+  const fixture = setup('in-use-retention');
+  const source = path.join(fixture.home, '.agents', 'skills', 'long-session');
+  const generations = path.join(fixture.config, 'skill-bridge', 'generations');
+  const day = 24 * 60 * 60 * 1000;
+  createSkill(source, 'long-session', 'revision in use');
+  const inUse = invoke(fixture.environment, fixture.project);
+
+  // Reusing a cached snapshot is a launch that depends on it: its age must be
+  // refreshed so pruning treats it as the newest snapshot.
+  ageDirectory(inUse.overlay, 3 * day);
+  const reused = invoke(fixture.environment, fixture.project);
+  assert.strictEqual(reused.overlay, inUse.overlay);
+  assert(Date.now() - fs.statSync(inUse.overlay).mtimeMs < 60 * 60 * 1000,
+    'reusing a cached snapshot must refresh its retention timestamp');
+
+  // A long-running session keeps using its snapshot while more than the
+  // retained count of newer snapshots are published by later launches.
+  for (let revision = 0; revision < 10; revision++) {
+    createSkill(source, 'long-session', `later revision ${revision}`);
+    invoke(fixture.environment, fixture.project);
+  }
+  assert(fs.existsSync(path.join(inUse.overlay, '.claude', 'skills', 'long-session', 'SKILL.md')),
+    'a recently used snapshot was deleted while a session may still depend on it');
+
+  // Once unused past the grace window, the count limit applies again, and the
+  // most recently used snapshot is kept even if it was published earliest.
+  for (const directory of publishedGenerations(generations)) ageDirectory(directory, 2 * day);
+  createSkill(source, 'long-session', 'revision in use');
+  assert.strictEqual(invoke(fixture.environment, fixture.project).overlay, inUse.overlay);
+  createSkill(source, 'long-session', 'revision after reuse');
+  invoke(fixture.environment, fixture.project);
+  assert(publishedGenerations(generations).length <= 8, 'stale snapshots must still respect the per-project cap');
+  assert(fs.existsSync(inUse.overlay), 'a reused snapshot must be retained as one of the newest snapshots');
 }
 
 function testSpecialFileHandling() {
@@ -654,6 +787,9 @@ try {
   testInstructionPolicyAwareFallback();
   testFreshWarningsOnCacheHits();
   testBoundedGenerationAndStageRetention();
+  testRecentStagesSurviveConcurrentCleanup();
+  testInUseGenerationsSurviveNewerSnapshots();
+  testSensitiveSymlinkTargetsAndKeyFormats();
   testNativeConfigCollisionReservation();
   testManagedPersonalProjectPrecedence();
   testNativePluginNamespaceReservation();
