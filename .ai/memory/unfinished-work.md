@@ -27,6 +27,10 @@ claim against current source before acting on it.
   `tests/self-update-release-upgrade.sh` and `.test.ps1`. The end to end
   suites also pass with `CLAUDEX_TEST_OLD_RELEASE_ROOT` set to a
   `git archive v1.6.4` extract.
+- Evidence on `8aaad7e`: full `./test.sh` passed in WSL Ubuntu from a Linux
+  side clone (763 s); full `./test.ps1` passed under Windows PowerShell 5.1
+  from a normal clone (664 s); `npm test`, `check-docs`, `bash -n` and
+  `git diff --check` passed. Hosted CI was not run.
 - Not fixed, reported to the parent:
   - Unix has no `GITHUB_TOKEN` support; the redirect fallback covers the rate
     limit.
