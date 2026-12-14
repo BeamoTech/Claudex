@@ -189,7 +189,7 @@ requirements.
 | --- | --- |
 | [Documentation index](docs/README.md) | Find the right guide quickly |
 | [Installation](docs/installation.md) | Requirements, setup, updates, and removal |
-| [Package managers](docs/package-managers.md) | Homebrew and Scoop installation; WinGet submission status |
+| [Package managers](docs/package-managers.md) | Homebrew and Scoop installation and upgrades |
 | [Usage](docs/usage.md) | Commands, model modes, Chrome, and pass through behavior |
 | [Configuration](docs/configuration.md) | Supported environment variables and settings |
 | [Skills](docs/skills.md) | Existing Claude Code and Codex skill discovery, aliases, and compatibility |
