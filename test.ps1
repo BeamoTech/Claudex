@@ -1987,20 +1987,30 @@ process.stdout.write(JSON.stringify({
         Assert-True (-not (Test-Path -LiteralPath $env:FAKE_FABLEPLAN_TERRA_PROMPT_FILE)) 'Fableplan never starts Terra after planner failure'
 
         Remove-Item Env:FAKE_FABLEPLAN_PLANNER_EXIT -ErrorAction SilentlyContinue
+        # Count workspaces in a private temporary directory: another Claudex suite
+        # running on the same machine creates its own claudex-fableplan folders in
+        # the shared temporary directory.
+        $fableplanTemporary = Join-Path $temporary 'fableplan temp'
+        [IO.Directory]::CreateDirectory($fableplanTemporary) | Out-Null
         foreach ($rejectedOutput in @('empty', 'nul', 'invalid', 'oversized')) {
             Remove-Item -LiteralPath $env:FAKE_FABLEPLAN_TERRA_PROMPT_FILE -Force -ErrorAction SilentlyContinue
             $beforeTemporaryDirectories = @(
-                Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Directory -Filter 'claudex-fableplan.*' -ErrorAction SilentlyContinue |
+                Get-ChildItem -LiteralPath $fableplanTemporary -Directory -Filter 'claudex-fableplan.*' -ErrorAction SilentlyContinue |
                     ForEach-Object { $_.FullName }
             )
             $env:FAKE_FABLEPLAN_OUTPUT = $rejectedOutput
             $savedErrorActionPreference = $ErrorActionPreference
+            $savedTemporaryVariables = @{ TMP = $env:TMP; TEMP = $env:TEMP }
             try {
                 $ErrorActionPreference = 'Continue'
+                $env:TMP = $fableplanTemporary
+                $env:TEMP = $fableplanTemporary
                 $rejectedMessage = (& $shellPath -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'claudex.ps1') --fableplan "rejected $rejectedOutput" 2>&1 | Out-String)
                 $rejectedExitCode = $LASTEXITCODE
             } finally {
                 $ErrorActionPreference = $savedErrorActionPreference
+                $env:TMP = $savedTemporaryVariables.TMP
+                $env:TEMP = $savedTemporaryVariables.TEMP
             }
             Assert-True ($rejectedExitCode -eq 1) "Fableplan rejects $rejectedOutput planner output"
             $expectedRejection = switch ($rejectedOutput) {
@@ -2012,7 +2022,7 @@ process.stdout.write(JSON.stringify({
             Assert-True ($rejectedMessage.Contains($expectedRejection)) "Fableplan reports the $rejectedOutput planner output boundary"
             Assert-True (-not (Test-Path -LiteralPath $env:FAKE_FABLEPLAN_TERRA_PROMPT_FILE)) "Fableplan never starts Terra for $rejectedOutput planner output"
             $afterTemporaryDirectories = @(
-                Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Directory -Filter 'claudex-fableplan.*' -ErrorAction SilentlyContinue |
+                Get-ChildItem -LiteralPath $fableplanTemporary -Directory -Filter 'claudex-fableplan.*' -ErrorAction SilentlyContinue |
                     ForEach-Object { $_.FullName }
             )
             Assert-True (@($afterTemporaryDirectories | Where-Object { $_ -notin $beforeTemporaryDirectories }).Count -eq 0) "Fableplan cleans its workspace after $rejectedOutput planner output"

@@ -122,7 +122,8 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
 - Found the resume summary for a Unix project whose path contains non ASCII
   characters, matching the folder name Claude Code uses.
 - Kept Windows test runs from leaving a PowerShell module analysis cache in
-  the checkout.
+  the checkout, and from failing when another Claudex test run on the same
+  machine creates Fableplan workspaces in the shared temporary directory.
 
 ### Security
 
