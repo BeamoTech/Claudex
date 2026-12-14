@@ -57,6 +57,11 @@ function Remove-TestPathWithRetry([string] $Path, [int] $TimeoutMilliseconds = 5
 # Installer runs must never modify the real user PATH. Redirect them to a
 # scratch HKCU key seeded with an expandable PATH entry.
 $testUserEnvironmentKey = "Software\ClaudexTest\Environment-$([guid]::NewGuid().ToString('N'))"
+# With USERPROFILE pointed at a fake home, Windows PowerShell resolves the local
+# application data folder to an empty path, so child shells would write their
+# module analysis cache into the current directory (the repository root).
+$savedModuleAnalysisCachePath = $env:PSModuleAnalysisCachePath
+$env:PSModuleAnalysisCachePath = Join-Path $temporary 'ModuleAnalysisCache'
 $env:CLAUDEX_TEST_USER_ENVIRONMENT_KEY = $testUserEnvironmentKey
 if ($isWindowsPlatform) {
     $seededEnvironmentKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($testUserEnvironmentKey)
@@ -3674,5 +3679,7 @@ exit /b %ERRORLEVEL%
         try { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($testUserEnvironmentKey, $false) } catch { }
     }
     Remove-Item Env:CLAUDEX_TEST_USER_ENVIRONMENT_KEY -ErrorAction SilentlyContinue
+    if ($null -eq $savedModuleAnalysisCachePath) { Remove-Item Env:PSModuleAnalysisCachePath -ErrorAction SilentlyContinue }
+    else { $env:PSModuleAnalysisCachePath = $savedModuleAnalysisCachePath }
     if (Test-Path -LiteralPath $temporary) { [void] (Remove-TestPathWithRetry $temporary) }
 }
