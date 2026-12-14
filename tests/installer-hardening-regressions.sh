@@ -58,6 +58,15 @@ run_installer() {
     CLAUDEX_PROXY_TOKEN=hardening-token "$@" "$root/install.sh"
 }
 
+# start_installer runs like run_installer but replaces the calling (background)
+# subshell, so "$!" is the installer's own PID. Without exec, bash versions
+# differ in whether a backgrounded function forks again before running env.
+start_installer() {
+  local home="$1"; shift
+  exec env HOME="$home" PATH="$fake_bin:$PATH" CLAUDEX_SKIP_DEPENDENCY_INSTALL=1 CLAUDEX_SKIP_SERVICE_START=1 \
+    CLAUDEX_PROXY_TOKEN=hardening-token "$@" "$root/install.sh"
+}
+
 # 1. Successful reinstalls keep a bounded number of backup generations. The
 # backup of the current transaction is never removed, and entries that do not
 # carry the installer's own generation name are left alone.
@@ -94,7 +103,7 @@ backup_case() {
 lock_race_case() {
   local mode="$1" name="stale install lock reclaim cannot remove a newer live lock ($1 form)"
   local config home="$temporary/lock-race-$1" lock signals="$temporary/lock-race-$1-signals" a_pid b_pid owner_pid="" a_status b_status leftovers
-  local directory_form=0
+  local directory_form=0 failures_before=$failures
   [[ "$mode" != directory ]] || directory_form=1
   config=$(new_home "lock-race-$mode")
   run_installer "$home" >/dev/null 2>&1 || { fail_case "$name" 'initial install failed'; return; }
@@ -103,13 +112,13 @@ lock_race_case() {
   mkdir -p "$lock"
   printf '%s\n' '99999999 abandoned-installer' > "$lock/owner"
   touch -t 200001010000 "$lock"
-  run_installer "$home" CLAUDEX_TEST_MODE=1 CLAUDEX_TEST_INSTALL_LOCK_DIRECTORY="$directory_form" \
+  start_installer "$home" CLAUDEX_TEST_MODE=1 CLAUDEX_TEST_INSTALL_LOCK_DIRECTORY="$directory_form" \
     CLAUDEX_TEST_INSTALL_LOCK_RECLAIM_READY="$signals/b-reclaim" \
     CLAUDEX_TEST_INSTALL_LOCK_RECLAIM_CONTINUE="$signals/b-reclaim-continue" \
     CLAUDEX_TEST_INSTALL_LOCK_HELD_READY="$signals/b-held" >"$temporary/lock-race-$mode-b.log" 2>&1 &
   b_pid=$!; background_pids+=("$b_pid")
   wait_for_path "$signals/b-reclaim" || { fail_case "$name" 'second installer never judged the lock stale'; return; }
-  run_installer "$home" CLAUDEX_TEST_MODE=1 CLAUDEX_TEST_INSTALL_LOCK_DIRECTORY="$directory_form" \
+  start_installer "$home" CLAUDEX_TEST_MODE=1 CLAUDEX_TEST_INSTALL_LOCK_DIRECTORY="$directory_form" \
     CLAUDEX_TEST_INSTALL_LOCK_HELD_READY="$signals/a-held" \
     CLAUDEX_TEST_INSTALL_LOCK_HELD_CONTINUE="$signals/a-continue" >"$temporary/lock-race-$mode-a.log" 2>&1 &
   a_pid=$!; background_pids+=("$a_pid")
@@ -127,7 +136,7 @@ lock_race_case() {
   if (( a_status != 0 || b_status != 0 )); then
     fail_case "$name" "installer exit codes $a_status and $b_status: $(cat "$temporary/lock-race-$mode-a.log" "$temporary/lock-race-$mode-b.log")"
   elif [[ -n "$leftovers" ]]; then fail_case "$name" "lock state left behind: $leftovers"
-  else pass "$name"; fi
+  elif (( failures == failures_before )); then pass "$name"; fi
 }
 
 # An abandoned generation lock and the barriers a crashed reclaimer leaves
