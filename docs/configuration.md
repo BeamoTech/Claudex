@@ -147,19 +147,34 @@ recovered blip does not flash as a user facing API error.
 
 | Variable | Default | Accepted values or purpose |
 | --- | --- | --- |
-| `CLAUDEX_AUTO_UPDATE` | `on` | `on` applies stable Claudex releases, `notify` only checks, `off` disables checks |
+| `CLAUDEX_AUTO_UPDATE` | `on` | `on` applies stable Claudex releases, `notify` checks and tells you at launch, `off` disables checks |
 | `CLAUDEX_UPDATE_INTERVAL_SECONDS` | `86400` | 3600 through 2592000 |
 | `CLAUDEX_CLAUDE_AUTO_UPDATE` | `on` | `on` or `off` |
 | `CLAUDEX_CLAUDE_UPDATE_INTERVAL_SECONDS` | `86400` | 3600 through 2592000 |
 | `CLAUDEX_SKIP_CLAUDE_UPDATE` | unset | Set to `1` to skip the install time Claude update |
 
 Claudex and Claude Code use separate non blocking update state and stale lock
-recovery guards. Failed or offline Claudex checks stay quiet in the background
-and use bounded exponential backoff. Inspect or control the stable channel with
-`claudex self-update --status`, `--check`, or `--apply`. Package installations
-delegate updates to their recorded package manager without `sudo`; archive and
-source installations accept only checksum matched stable GitHub release assets.
-An explicit `claudex update` remains Claude Code's native update command.
+recovery guards. Update checks run in a detached process, so they never delay
+startup. Failed or offline Claudex checks stay quiet in the background and
+retry with exponential backoff capped at one day. When the
+GitHub API rate limit is reached (HTTP 403 or 429 without a token), the check
+falls back to the public latest release redirect. Drafts, prereleases, and
+releases older than the installed one are never installed.
+
+Background runs cannot print into a session, so the next launch in a terminal
+prints one line about what the last run found: an applied update, a failed
+update with its reason, or in `notify` mode a newer release. Each notice is
+shown once.
+
+Inspect or control the stable channel with `claudex self-update --status`,
+`--check`, or `--apply`. `--status` shows the last check, the next scheduled
+check, the last applied release, and the last error. A manual `--check` or
+`--apply` reports when another update is already running instead of waiting.
+Package installations delegate updates to their recorded package manager
+without `sudo`; archive and source installations accept only checksum matched
+stable GitHub release assets and restore the previous files when an install
+fails. An explicit `claudex update` remains Claude Code's native update
+command.
 
 ## Installer only overrides
 

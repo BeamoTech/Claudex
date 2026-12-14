@@ -1907,12 +1907,49 @@ maybe_update_claude() {
   ) </dev/null >"$update_dir/claude-update.log" 2>&1 &
 }
 
+# Background update runs cannot print into the Claude Code interface, so the
+# next interactive launch reports what the last run found: an applied or failed
+# release, or in notify mode an available one. Each notice prints once.
+show_self_update_notice() {
+  local update_dir="$claudex_config_dir/update/claudex" notice key message shown temporary
+  local state="$claudex_config_dir/update/claudex/state.json" receipt="$claudex_config_dir/install.json"
+  if [[ "${CLAUDEX_TEST_MODE:-0}" == 1 && -n "${CLAUDEX_TEST_UPDATE_NOTICE:-}" ]]; then
+    [[ "$CLAUDEX_TEST_UPDATE_NOTICE" == 1 ]] || return 0
+  else
+    [[ -t 2 ]] || return 0
+  fi
+  [[ -r "$state" && -r "$receipt" ]] && command -v jq >/dev/null 2>&1 || return 0
+  notice=$(jq -r --slurpfile receipt "$receipt" --arg mode "$CLAUDEX_AUTO_UPDATE" '
+    def text: if type == "string" then gsub("[[:cntrl:]]"; " ") else "" end;
+    ($receipt[0].version | text) as $installed
+    | (.failedVersion | text) as $failed
+    | (.appliedVersion | text) as $applied
+    | (.availableVersion | text) as $available
+    | if $installed == "" then empty
+      elif $failed != "" and $failed != $installed and (.lastError | text) != "" then
+        "failed:\($failed)\tAutomatic update to Claudex \($failed) failed: \(.lastError | text). Claudex \($installed) is still installed; see claudex self-update --status"
+      elif $applied != "" and $applied == $installed then
+        "applied:\($applied)\tClaudex was updated to \($applied)."
+      elif $mode == "notify" and $available != "" and $available != $installed and (.currentVersion | text) == $installed then
+        "available:\($available):\(.lastCheckedAt)\tClaudex \($available) is available (installed: \($installed)). Run: claudex self-update --apply"
+      else empty end' "$state" 2>/dev/null) || return 0
+  [[ -n "$notice" ]] || return 0
+  key="${notice%%$'\t'*}"; message="${notice#*$'\t'}"
+  shown="$update_dir/notices-shown"
+  if [[ -r "$shown" ]] && grep -Fxq -- "$key" "$shown"; then return 0; fi
+  printf 'claudex: %s\n' "$message" >&2
+  temporary="$update_dir/.notices-shown.$$"
+  { [[ ! -r "$shown" ]] || tail -n 19 "$shown"; printf '%s\n' "$key"; } > "$temporary" 2>/dev/null &&
+    mv -f "$temporary" "$shown" 2>/dev/null || rm -f "$temporary"
+}
+
 maybe_self_update() {
   [[ "$CLAUDEX_AUTO_UPDATE" != off && -x "$self_update_helper" ]] || return 0
   [[ "${CLAUDEX_SKIP_AUTO_UPDATE:-0}" != 1 ]] || return 0
   local action=--check log_dir="$claudex_config_dir/update/claudex"
   [[ "$CLAUDEX_AUTO_UPDATE" == on ]] && action=--apply
   mkdir -p "$log_dir"
+  show_self_update_notice || true
   CLAUDEX_UPDATE_BACKGROUND=1 CLAUDEX_UPDATE_INTERVAL_SECONDS="$CLAUDEX_UPDATE_INTERVAL_SECONDS" \
     nohup "$self_update_helper" "$action" --background </dev/null >"$log_dir/background.log" 2>&1 &
 }

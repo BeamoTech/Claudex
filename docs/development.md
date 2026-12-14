@@ -88,6 +88,27 @@ Platform specific differences are acceptable only when the upstream platform
 lacks an equivalent feature. Document the boundary instead of pretending to
 emulate security or browser behavior that does not exist.
 
+## Files replaced while sessions run
+
+Automatic updates replace installed files while sessions started from them are
+still running. Bash and `cmd.exe` both read a running script from a saved byte
+offset, so:
+
+- Unix installers and the updater replace a launcher or helper with a new file
+  (`install`, or a copy renamed into place), never by rewriting it in place.
+  `tests/self-update-release-upgrade.sh` checks that the inode changes.
+- `claudex.cmd` and `claudex-package.cmd` must keep their exact bytes. A running
+  `cmd.exe` reads the line after the PowerShell or Node call from the new file
+  at the old offset, so any change to these shims would run fragments of the
+  new file in every session open during the update. Put launcher changes in
+  `claudex.ps1` or `bin/claudex-package.mjs` instead.
+  `tests/self-update-hardening.test.ps1` pins both shims.
+- Receipts keep a `BeamoINT/Claudex` repository spelling written before the move
+  to BeamoTech, because the Windows updater in releases up to 1.6.4 rejects a
+  receipt naming any other repository after it runs the new installer.
+  `CLAUDEX_TEST_OLD_RELEASE_ROOT` runs either release upgrade test from an
+  extracted older release, for example `git archive v1.6.4`.
+
 ## Updating CLIProxyAPI
 
 The binary version and SHA-256 digests are security sensitive. To update them:

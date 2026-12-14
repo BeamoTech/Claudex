@@ -183,7 +183,11 @@ Package installations delegate to their recorded package manager without
 requesting `sudo`. Release archive and source installs use an exact stable
 GitHub release asset only after its version, checksum, and archive paths pass
 validation. A failed or offline update keeps the installed release intact and
-retries later with backoff. See the [package manager guide](package-managers.md).
+retries later with backoff. The next `claudex` launch prints one line when a
+background update was applied or failed. Sessions that are already running keep
+working while an update replaces their files; new sessions use the new release.
+See the [package manager guide](package-managers.md) and
+[update troubleshooting](troubleshooting.md#automatic-updates).
 
 For a Git checkout:
 

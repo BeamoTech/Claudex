@@ -19,6 +19,45 @@ claim against current source before acting on it.
   login; wrangler is not authenticated on this machine).
 - WinGet: declined by policy for scripted apps (`microsoft/winget-pkgs` PR 403006); docs
   updated. The BeamoINT name cannot be registered through the API.
+## CLX-2026-12-14-03: automatic update hardening (child branch)
+
+- Status: source work complete and committed locally; waiting for the parent
+  to review and merge. Nothing is pushed, tagged or opened as a PR.
+- Date/author: 2026-12-14, Claude Code implementation subagent for the
+  repository owner
+- Repo/branch: BeamoTech/Claudex, `t3/auto-update-hardening` from `322085a`
+  (local only), worktree under `~/.t3/worktrees/Claudex`
+- Fixed, each with a regression that failed before the fix:
+  - Windows installs of 1.6.4 and earlier rolled back every update, because
+    their updater rejects a receipt that does not name `BeamoINT/Claudex`.
+  - Notify mode never notified, and background results were never reported.
+  - Unix: a busy lock exited 0 silently; the failure backoff never fired; the
+    check before an apply reset the backoff; brew, scoop, package setup and
+    tar failures exited without recording state.
+  - Unix: rollback rewrote files in place, which corrupts running sessions.
+  - Both: a WinGet receipt ran winget with an ID nobody controls; there was no
+    fallback when the GitHub API rate limit was reached; status showed raw
+    epoch times. Windows: an older stable release was recorded as an error.
+- Regressions: `tests/self-update-hardening-regressions.sh`,
+  `tests/self-update-hardening.test.ps1`, and the end to end
+  `tests/self-update-release-upgrade.sh` and `.test.ps1`. The end to end
+  suites also pass with `CLAUDEX_TEST_OLD_RELEASE_ROOT` set to a
+  `git archive v1.6.4` extract.
+- Evidence on `8aaad7e`: full `./test.sh` passed in WSL Ubuntu from a Linux
+  side clone (763 s); full `./test.ps1` passed under Windows PowerShell 5.1
+  from a normal clone (664 s); `npm test`, `check-docs`, `bash -n` and
+  `git diff --check` passed. Hosted CI was not run.
+- Not fixed, reported to the parent:
+  - Unix has no `GITHUB_TOKEN` support; the redirect fallback covers the rate
+    limit.
+  - Unix manager and installer commands have no timeout (macOS lacks
+    `timeout`).
+  - Switching from notify to on waits for the next interval.
+  - The failure backoff starts at 5 minutes on Unix and 1 hour on Windows.
+  - Already published updaters still reach the BeamoINT URLs through GitHub's
+    rename redirect; registering the name defensively is the owner decision
+    recorded under CLX-2026-12-14-01.
+- Next action: the parent reviews and merges `t3/auto-update-hardening`.
 
 ## CLX-2026-12-14-02: helper script audit fixes (child branch)
 

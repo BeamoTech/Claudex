@@ -68,6 +68,8 @@ try {
     & (Join-Path $root 'tests/windows-private-acl.test.ps1')
     & (Join-Path $root 'tests/proxy-recovery-powershell.test.ps1')
     & (Join-Path $root 'tests/helper-audit-regressions.ps1')
+    & (Join-Path $root 'tests/self-update-hardening.test.ps1')
+    & (Join-Path $root 'tests/self-update-release-upgrade.test.ps1')
     & node (Join-Path $root 'tests/powershell-encoding.test.cjs')
     Assert-True ($LASTEXITCODE -eq 0) 'PowerShell scripts are ASCII only or carry a UTF-8 byte order mark'
     [IO.Directory]::CreateDirectory($testConfig) | Out-Null
