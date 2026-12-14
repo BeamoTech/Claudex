@@ -10,7 +10,10 @@
 set -euo pipefail
 
 readonly root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)"
-readonly temporary="$(mktemp -d "${TMPDIR:-/tmp}/claudex-release-upgrade.XXXXXX")"
+# Canonicalize: macOS sets TMPDIR with a trailing slash, and the installer
+# normalizes the resulting double slash, so exact path comparisons below would
+# otherwise never match.
+readonly temporary="$(CDPATH= cd -- "$(mktemp -d "${TMPDIR:-/tmp}/claudex-release-upgrade.XXXXXX")" && pwd -P)"
 probe_pid=""
 cleanup() {
   [[ -z "$probe_pid" ]] || kill "$probe_pid" 2>/dev/null || true

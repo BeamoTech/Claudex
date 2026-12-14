@@ -52,6 +52,20 @@ function Wait-ForTestProcess([Diagnostics.Process] $Process, [string] $Message, 
     throw "assertion failed: $Message"
 }
 
+function Read-TestTextShared([string] $Path) {
+    # Detached workers may still hold a file they append to; share the handle
+    # and treat a transient lock or a missing file as empty so polling retries.
+    try {
+        $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+        try {
+            $reader = New-Object IO.StreamReader($stream)
+            try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
+        } finally { $stream.Dispose() }
+    } catch [IO.IOException], [UnauthorizedAccessException] {
+        return ''
+    }
+}
+
 function Remove-TestPathWithRetry([string] $Path, [int] $TimeoutMilliseconds = 5000) {
     $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMilliseconds)
     do {
@@ -2402,10 +2416,12 @@ process.stdout.write(JSON.stringify({
             $env:CLAUDEX_TEST_UPDATE_WORKER_ATTEMPT_FILE = $updateAttempt
             $liveUpdateContender = Start-TrackedTestProcess $shellPath $updateLauncherArguments 'windows-live-update-contender'
             Wait-ForTestProcess $liveUpdateContender 'Windows live update owner contender launcher exits'
-            for ($attempt = 0; $attempt -lt 200 -and
-                (-not (Test-Path -LiteralPath $updateAttempt) -or
-                 -not ([IO.File]::ReadAllText($updateAttempt).Contains('blocked '))); $attempt++) { Start-Sleep -Milliseconds 20 }
-            Assert-True ([IO.File]::ReadAllText($updateAttempt).Contains('blocked ')) 'Windows live owner contender reaches a deterministic blocked result'
+            $blockedSeen = $false
+            for ($attempt = 0; $attempt -lt 200 -and -not $blockedSeen; $attempt++) {
+                $blockedSeen = (Read-TestTextShared $updateAttempt).Contains('blocked ')
+                if (-not $blockedSeen) { Start-Sleep -Milliseconds 20 }
+            }
+            Assert-True $blockedSeen 'Windows live owner contender reaches a deterministic blocked result'
             Remove-Item Env:CLAUDEX_TEST_UPDATE_WORKER_ATTEMPT_FILE
             Assert-True (@(Get-Content -LiteralPath $updateLog).Count -eq 1) 'Windows old live update owner is not stolen'
             [IO.File]::WriteAllText($updateRelease, "release`n", $utf8)
@@ -2434,10 +2450,12 @@ process.stdout.write(JSON.stringify({
             Remove-Item -LiteralPath @('Env:FAKE_UPDATE_WAIT_FILE', 'Env:FAKE_UPDATE_READY_FILE', 'Env:FAKE_UPDATE_DONE_FILE') -ErrorAction SilentlyContinue
             $legacyUpdateContender = Start-TrackedTestProcess $shellPath $updateLauncherArguments 'windows-legacy-update-contender'
             Wait-ForTestProcess $legacyUpdateContender 'Windows legacy ownerless update contender launcher exits'
-            for ($attempt = 0; $attempt -lt 200 -and
-                (-not (Test-Path -LiteralPath $legacyAttempt) -or
-                 -not ([IO.File]::ReadAllText($legacyAttempt).Contains('blocked '))); $attempt++) { Start-Sleep -Milliseconds 20 }
-            Assert-True ([IO.File]::ReadAllText($legacyAttempt).Contains('blocked ')) 'Windows recent legacy ownerless update lock blocks a duplicate worker'
+            $blockedSeen = $false
+            for ($attempt = 0; $attempt -lt 200 -and -not $blockedSeen; $attempt++) {
+                $blockedSeen = (Read-TestTextShared $legacyAttempt).Contains('blocked ')
+                if (-not $blockedSeen) { Start-Sleep -Milliseconds 20 }
+            }
+            Assert-True $blockedSeen 'Windows recent legacy ownerless update lock blocks a duplicate worker'
             Assert-True (Test-Path -LiteralPath (Join-Path $updateDirectory 'lock') -PathType Container) 'Windows legacy ownerless lock is preserved for the transition hour'
             Assert-True (-not (Test-Path -LiteralPath $updateLog)) 'Windows legacy ownerless lock prevents duplicate update execution'
             Remove-Item Env:CLAUDEX_TEST_UPDATE_WORKER_ATTEMPT_FILE
