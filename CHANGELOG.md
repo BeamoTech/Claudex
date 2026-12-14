@@ -22,8 +22,37 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
   `--model gpt-5.6-*` fails with the successor named.
 - Upgraded the verified CLIProxyAPI dependency to 8.1.27 with independently
   hashed macOS, Linux, and Windows x64 and ARM64 assets.
+- Fell back to the public latest release redirect when the GitHub API rate
+  limit is reached, so update checks keep working on shared networks.
+- Showed readable UTC times, the next scheduled check, the last applied
+  release, and the release an error applies to in
+  `claudex self-update --status` on both platforms.
 
 ### Fixed
+
+- Kept automatic updates working for Windows installs of 1.6.4 and earlier.
+  Their updater rejects a receipt that does not name `BeamoINT/Claudex` after
+  it runs the new installer, so every update rolled back; installers now keep
+  that receipt spelling when it is already present.
+- Made `CLAUDEX_AUTO_UPDATE=notify` tell you about a newer release, and
+  reported an applied or failed background update once at the next launch on
+  both platforms. Background results were previously visible only through
+  `--status`.
+- Reported that another update is already running when
+  `claudex self-update --check` or `--apply` finds the lock held on Unix,
+  instead of exiting silently with success.
+- Retried failed Unix update checks once their backoff expires instead of
+  waiting a full day, and stopped the check before each apply from resetting
+  the failure count, so repeated apply failures back off as intended.
+- Recorded failed Homebrew, Scoop, package setup, and archive extraction steps
+  on Unix with a clear message, instead of exiting without a recorded error
+  and leaving staged files behind.
+- Restored files after a failed update or install by renaming a complete copy
+  into place, so a running Unix launcher is never rewritten in place.
+- Stopped invoking WinGet for a WinGet receipt, which is not a Claudex channel;
+  both platforms now fail with a clear message.
+- Treated a stable release older than the installed one as nothing to install
+  on Windows, as on Unix, instead of recording an error with backoff.
 
 - Kept private Windows state repair working for non elevated users whose files
   already carry a protected access list.

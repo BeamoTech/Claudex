@@ -98,6 +98,43 @@ bounded retry window. If `ConnectionRefused` persists:
 
 Do not expose the generated proxy port to the network.
 
+## Automatic updates
+
+Start with:
+
+```text
+claudex self-update --status
+```
+
+It shows the installed release, the install method, the last check, the next
+scheduled check, the last applied release, and the last error with the release
+it applies to. Background logs are in `~/.config/claudex/update/claudex`:
+`background.log` on macOS and Linux, `background.stdout.log` and
+`background.stderr.log` on Windows.
+
+- **Could not reach GitHub (offline or rate limited).** The check retries with
+  backoff. Without a token the GitHub API allows 60 requests an hour per
+  address, which shared networks can use up; Claudex then falls back to the
+  public release page, so this error means both were unreachable. Run
+  `claudex self-update --check` once the network is back.
+- **Another Claudex update is already running.** A background update holds the
+  lock. Wait for it to finish, then retry. A lock left by a process that no
+  longer exists is reclaimed automatically.
+- **Checksum mismatch or unsafe archive.** The download did not match the
+  release `SHA256SUMS`, usually because it was truncated. Nothing was changed;
+  the next attempt downloads it again.
+- **Installer failed; restored the previous managed files.** The new release
+  did not install, and the previous files were put back. Run
+  `claudex self-update --apply` to see the installer output.
+- **Package manager does not offer the release yet.** Homebrew and Scoop
+  publish a new release shortly after GitHub does. The current installation is
+  kept and the update is retried later.
+- **WinGet is not a supported Claudex update channel.** Reinstall Claudex with
+  the bootstrap installer from the [installation guide](installation.md).
+
+To stop automatic installs, set `CLAUDEX_AUTO_UPDATE=notify` to be told about
+new releases instead, or `off` to disable checks.
+
 ## Compatibility service version after an update
 
 An update installs the newly pinned compatibility service, but a service that an

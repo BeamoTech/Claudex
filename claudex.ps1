@@ -2515,11 +2515,71 @@ function Start-ClaudeUpdateCheck {
     }
 }
 
+# Background update runs cannot print into the Claude Code interface, so the
+# next interactive launch reports what the last run found: an applied or failed
+# release, or in notify mode an available one. Each notice prints once.
+function Show-ClaudexUpdateNotice([string] $UpdateDirectory) {
+    if ($env:CLAUDEX_TEST_MODE -eq '1' -and $env:CLAUDEX_TEST_UPDATE_NOTICE) {
+        if ($env:CLAUDEX_TEST_UPDATE_NOTICE -ne '1') { return }
+    } elseif ([Console]::IsErrorRedirected) { return }
+    $statePath = Join-Path $UpdateDirectory 'state.json'
+    $receiptPath = Join-Path $configDir 'install.json'
+    if (-not (Test-Path -LiteralPath $statePath -PathType Leaf) -or -not (Test-Path -LiteralPath $receiptPath -PathType Leaf)) { return }
+    $state = [IO.File]::ReadAllText($statePath) | ConvertFrom-Json
+    $receipt = [IO.File]::ReadAllText($receiptPath) | ConvertFrom-Json
+    $text = {
+        param($Object, [string] $Name)
+        $property = $Object.PSObject.Properties[$Name]
+        if ($null -eq $property -or $null -eq $property.Value) { return '' }
+        return ([string] $property.Value) -replace '[\x00-\x1f\x7f]', ' '
+    }
+    $installed = & $text $receipt 'version'
+    $failed = & $text $state 'lastFailedVersion'
+    $applied = & $text $state 'lastAppliedVersion'
+    $latest = & $text $state 'latestVersion'
+    $lastError = & $text $state 'lastError'
+    if (-not $installed) { return }
+    $key = ''
+    $message = ''
+    if ($failed -and $failed -ne $installed -and $lastError) {
+        $key = "failed:$failed"
+        $message = "Automatic update to Claudex $failed failed: $lastError. Claudex $installed is still installed; see claudex self-update --status"
+    } elseif ($applied -and $applied -eq $installed) {
+        $key = "applied:$applied"
+        $message = "Claudex was updated to $applied."
+    } elseif ($claudexAutoUpdate -eq 'notify' -and $latest -and (& $text $state 'currentVersion') -eq $installed) {
+        $latestVersion = $null
+        $installedVersion = $null
+        if ([version]::TryParse($latest, [ref] $latestVersion) -and [version]::TryParse($installed, [ref] $installedVersion) -and
+                $latestVersion -gt $installedVersion) {
+            $key = "available:${latest}:$(& $text $state 'lastCheckAt')"
+            $message = "Claudex $latest is available (installed: $installed). Run: claudex self-update --apply"
+        }
+    }
+    if (-not $key) { return }
+    $shownPath = Join-Path $UpdateDirectory 'notices-shown'
+    $shown = @()
+    if (Test-Path -LiteralPath $shownPath -PathType Leaf) { $shown = @([IO.File]::ReadAllLines($shownPath) | Where-Object { $_ }) }
+    if ($shown -contains $key) { return }
+    [Console]::Error.WriteLine("claudex: $message")
+    $kept = @($shown | Select-Object -Last 19) + $key
+    $temporary = "$shownPath.$PID.tmp"
+    try {
+        [IO.File]::WriteAllText($temporary, (($kept -join "`n") + "`n"), $utf8)
+        if (Test-Path -LiteralPath $shownPath -PathType Leaf) { [IO.File]::Delete($shownPath) }
+        [IO.File]::Move($temporary, $shownPath)
+    } catch {
+        Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Start-ClaudexUpdateCheck {
     if ($claudexAutoUpdate -eq 'off' -or $env:CLAUDEX_SKIP_AUTO_UPDATE -eq '1' -or
         -not (Test-Path -LiteralPath $selfUpdateHelper -PathType Leaf)) { return }
     $updateDirectory = Join-Path $configDir 'update\claudex'
     [IO.Directory]::CreateDirectory($updateDirectory) | Out-Null
+    # A damaged state file must never block startup.
+    try { Show-ClaudexUpdateNotice $updateDirectory } catch { }
     $powerShellHost = if (Get-Command powershell.exe -CommandType Application -ErrorAction SilentlyContinue) {
         (Get-Command powershell.exe -CommandType Application).Source
     } else { (Get-Process -Id $PID).Path }
