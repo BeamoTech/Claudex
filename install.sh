@@ -354,7 +354,14 @@ restore_install_transaction_dir() {
     target=${recorded_targets[$index]}
     if [[ "$existed" == 1 ]]; then
       mkdir -p "$(dirname "$target")" 2>/dev/null || restore_failed=1
-      cp -p "$source/backup/$index" "$target" 2>/dev/null || restore_failed=1
+      # Rename a complete copy into place: bash reads a running launcher by
+      # offset, so rewriting it in place could corrupt a live session.
+      if cp -p "$source/backup/$index" "$target.claudex-restore.$$" 2>/dev/null &&
+          mv -f "$target.claudex-restore.$$" "$target" 2>/dev/null; then :
+      else
+        rm -f "$target.claudex-restore.$$" 2>/dev/null || true
+        restore_failed=1
+      fi
     else
       rm -f "$target" 2>/dev/null || restore_failed=1
     fi
@@ -649,9 +656,19 @@ fi
 [[ "$install_method" =~ ^(homebrew|scoop|winget|archive|git)$ ]] || fail "unsupported CLAUDEX_INSTALL_METHOD: $install_method"
 install_version=$(jq -r '.version' "$root/package.json")
 [[ "$install_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'package.json contains an invalid Claudex version'
+# Updaters released before the move to BeamoTech run this installer, and the
+# Windows one rejects any receipt that does not name BeamoINT/Claudex, which
+# rolls the update back on every attempt. Keep that legacy spelling when the
+# existing receipt uses it, on both platforms; current updaters accept both and
+# always resolve releases through BeamoTech/Claudex.
+receipt_repository="BeamoTech/Claudex"
+if [[ -r "$install_receipt_target" ]] &&
+    [[ "$(jq -r 'if (.repository | type) == "string" then .repository else "" end' "$install_receipt_target" 2>/dev/null || true)" == BeamoINT/Claudex ]]; then
+  receipt_repository="BeamoINT/Claudex"
+fi
 receipt_tmp=$(mktemp "$config_dir/install.json.tmp.XXXXXX")
-jq -n --arg version "$install_version" --arg method "$install_method" --arg binDir "$bin_dir" \
-  '{schema: 1, version: $version, method: $method, binDir: $binDir, repository: "BeamoTech/Claudex"}' > "$receipt_tmp"
+jq -n --arg version "$install_version" --arg method "$install_method" --arg binDir "$bin_dir" --arg repository "$receipt_repository" \
+  '{schema: 1, version: $version, method: $method, binDir: $binDir, repository: $repository}' > "$receipt_tmp"
 chmod 600 "$receipt_tmp"
 mv -f "$receipt_tmp" "$install_receipt_target"
 receipt_tmp=""

@@ -901,7 +901,20 @@ $installVersion = [string] $packageManifest.version
 if ($installVersion -notmatch '^\d+\.\d+\.\d+$') { Fail 'package.json contains an invalid Claudex version' }
 $installMethod = if ($env:CLAUDEX_INSTALL_METHOD) { $env:CLAUDEX_INSTALL_METHOD } elseif (Test-Path -LiteralPath (Join-Path $root '.git')) { 'git' } else { 'archive' }
 if ($installMethod -notin @('homebrew', 'scoop', 'winget', 'archive', 'git')) { Fail "unsupported CLAUDEX_INSTALL_METHOD: $installMethod" }
-$receipt = [ordered]@{ schema = 1; version = $installVersion; method = $installMethod; binDir = $binDir; repository = 'BeamoTech/Claudex' }
+# Updaters released before the move to BeamoTech run this installer and then
+# reject any receipt that does not name BeamoINT/Claudex, which would roll the
+# update back on every attempt. Keep that legacy spelling when the existing
+# receipt uses it; current updaters accept both and always resolve releases
+# through BeamoTech/Claudex.
+$receiptRepository = 'BeamoTech/Claudex'
+try {
+    if (Test-Path -LiteralPath $installReceiptTarget -PathType Leaf) {
+        $existingReceipt = [IO.File]::ReadAllText($installReceiptTarget) | ConvertFrom-Json
+        $existingRepository = $existingReceipt.PSObject.Properties['repository']
+        if ($null -ne $existingRepository -and [string] $existingRepository.Value -ceq 'BeamoINT/Claudex') { $receiptRepository = 'BeamoINT/Claudex' }
+    }
+} catch { $receiptRepository = 'BeamoTech/Claudex' }
+$receipt = [ordered]@{ schema = 1; version = $installVersion; method = $installMethod; binDir = $binDir; repository = $receiptRepository }
 Write-TextAtomic $installReceiptTarget (($receipt | ConvertTo-Json -Compress) + "`n")
 
 $userPathState = Get-UserPathValue
