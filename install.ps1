@@ -307,13 +307,20 @@ function Write-TextAtomic([string] $Path, [string] $Value) {
 }
 
 # Read a value the way the launcher does: a quoted value is literal and may be
-# followed by a # comment; an unquoted value ends before a whitespace # comment,
-# as when Unix sources the file.
+# followed by a # comment; an unquoted value ends before an unescaped
+# whitespace # comment, as when Unix sources the file.
 function ConvertFrom-ClaudexEnvValue([string] $Value) {
     $parsed = $Value.Trim()
     if ($parsed -match '^(["''])(.*?)\1(?:\s+#.*)?$') { return $Matches[2] }
-    $parsed = $parsed -replace '\s+#.*$', ''
+    $parsed = ($Value -replace '(?<!\\)\s+#.*$', '').Trim()
     return ($parsed -replace '\\ ', ' ')
+}
+
+# An existing unquoted value may start with ~ for the home directory, which the
+# launcher expands; expand it the same way before reusing the value.
+function Expand-ClaudexEnvHome([string] $Value) {
+    if ($Value -ceq '~' -or $Value.StartsWith('~/') -or $Value.StartsWith('~\')) { return $env:USERPROFILE + $Value.Substring(1) }
+    return $Value
 }
 
 function ConvertTo-ClaudexEnvLine([string] $Name, [string] $Value) {
@@ -957,7 +964,9 @@ if (Test-Path -LiteralPath $envFile -PathType Leaf) {
     foreach ($line in [IO.File]::ReadAllLines($envFile)) {
         if ($line -match '^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$') {
             $name = $Matches[1]
+            $rawValue = $Matches[2].Trim()
             $value = ConvertFrom-ClaudexEnvValue $Matches[2]
+            if (-not ($rawValue.StartsWith("'") -or $rawValue.StartsWith('"'))) { $value = Expand-ClaudexEnvHome $value }
             $existingVariables[$name] = $value
         }
         # Managed lines are rewritten below, whether or not they carried an

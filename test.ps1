@@ -1505,11 +1505,11 @@ process.stdout.write(JSON.stringify({ addDirs: [], pluginDirs: [], instructions:
     $envSyntaxFile = Join-Path $testConfig 'env'
     $envSyntaxBackup = [IO.File]::ReadAllText($envSyntaxFile)
     try {
-        [IO.File]::WriteAllText($envSyntaxFile, $envSyntaxBackup + "export CLAUDEX_MODEL=gpt-6.2-sol # daily driver`r`nCLAUDEX_PLAN_MODE_POLICY=`"normal`" # a comment after a quoted value`r`nCLAUDEX_PROXY_CONFIG=~\tilde-proxy.yaml`r`n", $utf8)
+        [IO.File]::WriteAllText($envSyntaxFile, $envSyntaxBackup + "export CLAUDEX_MODEL=gpt-6.2-sol # daily driver`r`nCLAUDEX_PLAN_MODE_POLICY=`"normal`" # a comment after a quoted value`r`nCLAUDEX_PROXY_CONFIG=~\tilde-proxy\ #1.yaml`r`n", $utf8)
         $envSyntaxOutput = (& (Join-Path $root 'claudex.ps1') env-syntax-test | Out-String)
         Assert-True ($envSyntaxOutput.Contains('--model gpt-6.2-sol')) "an export prefixed env line with an unquoted value and a trailing comment is applied; output=$envSyntaxOutput"
         Assert-True ($envSyntaxOutput.Contains('Claudex capacity rule') -and -not $envSyntaxOutput.Contains('Claudex plan mode rule')) 'a quoted env value may be followed by a comment'
-        Assert-True ($envSyntaxOutput.Contains("PROXY_CONFIG=$testHome\tilde-proxy.yaml")) "a leading ~ in an unquoted env value names the home directory; output=$envSyntaxOutput"
+        Assert-True ($envSyntaxOutput.Contains("PROXY_CONFIG=$testHome\tilde-proxy #1.yaml")) "a leading ~ names the home directory and an escaped space before # is not a comment; output=$envSyntaxOutput"
         [IO.File]::WriteAllText($envSyntaxFile, $envSyntaxBackup + "CLAUDEX_MODEL=`"`n", $utf8)
         $brokenQuote = Invoke-LauncherCapturingError @('broken-quote-test')
         $brokenQuoteOutput = $brokenQuote.Output
@@ -3573,6 +3573,26 @@ exit `$LASTEXITCODE
     & (Join-Path $root 'install.ps1') | Out-Null
     $tokenLine = [IO.File]::ReadAllLines((Join-Path $env:CLAUDEX_CONFIG_DIR 'env')) | Where-Object { $_.StartsWith('CLAUDEX_PROXY_TOKEN=') } | Select-Object -First 1
     Assert-True ($tokenLine.Substring('CLAUDEX_PROXY_TOKEN='.Length) -ceq $specialInstallerToken) 'Windows installer token round-trips exactly through env serialization'
+
+    # The installer reads existing values as the launcher does: comments end an
+    # unquoted value only after unescaped whitespace, and a leading ~ names the
+    # home directory.
+    $installerSource = [IO.File]::ReadAllText((Join-Path $root 'install.ps1'))
+    foreach ($installerFunction in @('ConvertFrom-ClaudexEnvValue', 'Expand-ClaudexEnvHome')) {
+        $functionMatch = [regex]::Match($installerSource, "(?ms)^function $installerFunction\b.*?^\}")
+        Assert-True $functionMatch.Success "install.ps1 defines $installerFunction"
+        Invoke-Expression $functionMatch.Value
+    }
+    $installerEnvCases = [ordered]@{
+        ' value # note' = 'value'; ' #note' = ''; 'C:\cfg\ #1.yaml' = 'C:\cfg #1.yaml'; 'abc#def' = 'abc#def'
+        '"quoted # kept" # note' = 'quoted # kept'; "'single'" = 'single'
+    }
+    foreach ($installerEnvCase in $installerEnvCases.Keys) {
+        $installerEnvValue = ConvertFrom-ClaudexEnvValue $installerEnvCase
+        Assert-True ($installerEnvValue -ceq $installerEnvCases[$installerEnvCase]) "install.ps1 reads [$installerEnvCase] as [$($installerEnvCases[$installerEnvCase])], got [$installerEnvValue]"
+    }
+    Assert-True ((Expand-ClaudexEnvHome '~\codex-auth') -ceq ($env:USERPROFILE + '\codex-auth')) 'install.ps1 expands a leading ~ in an existing value'
+    Assert-True ((Expand-ClaudexEnvHome 'C:\a~b') -ceq 'C:\a~b') 'install.ps1 expands ~ only at the start of a value'
 
     # A managed line written with an export prefix is read and replaced, never
     # kept below the new value where the launcher would apply it last.

@@ -1220,13 +1220,14 @@ function Assert-SkillBridgeNode {
 # for a space and a leading `~` for the home directory.
 function ConvertFrom-ClaudexEnvAssignment([string] $Value, [string] $Location) {
     $trimmed = $Value.Trim()
+    $uncommented = ($Value -replace '(?<!\\)\s+#.*$', '').Trim()
     if ($trimmed.StartsWith("'") -or $trimmed.StartsWith('"')) {
         if ($trimmed -notmatch '^(["''])(.*?)\1(?:\s+#.*)?$') {
             Fail "$Location has an unterminated quote or text after a closing quote; write NAME=value or NAME=`"value`" and put comments on their own line." 2
         }
         return $Matches[2]
     }
-    $unquoted = ($trimmed -replace '\s+#.*$', '') -replace '\\ ', ' '
+    $unquoted = $uncommented -replace '\\ ', ' '
     if ($unquoted -ceq '~' -or $unquoted.StartsWith('~/') -or $unquoted.StartsWith('~\')) {
         $unquoted = $env:USERPROFILE + $unquoted.Substring(1)
     }

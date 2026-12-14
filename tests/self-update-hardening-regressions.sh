@@ -151,6 +151,11 @@ FAKE_BREW_FAIL=1 "$root/self-update" --apply >/dev/null 2>&1 || true
 [[ "$(state_field failureCount)" == 2 ]] || fail_test 'a repeated apply failure reset the backoff counter'
 first_delay=$(( $(state_field nextAttemptAt) - $(state_field lastCheckedAt) ))
 (( first_delay >= 600 )) || fail_test "second apply failure backoff is only ${first_delay}s"
+# A later successful check that is not followed by an apply settles the failed
+# release, as on Windows, so notify mode can announce newer releases again.
+"$root/self-update" --check >/dev/null 2>&1 || fail_test 'check after a failed apply failed'
+[[ -z "$(state_field failedVersion)" && -z "$(state_field failedError)" && "$(state_field availableVersion)" == 1.3.2 ]] ||
+  fail_test 'a successful check kept the earlier failed release'
 
 # 4. A WinGet receipt fails clearly without invoking WinGet.
 reset_state; write_receipt 1.3.1 winget; : > "$FAKE_WINGET_LOG"
@@ -299,6 +304,10 @@ notice=$(run_launcher on)
 jq '.failedVersion = "1.3.0" | .failedError = "an older release failed"' \
   "$launcher_update/state.json" > "$launcher_update/state.next" && mv "$launcher_update/state.next" "$launcher_update/state.json"
 [[ -z "$(run_launcher on)" ]] || fail_test 'a failed release older than the installed one was announced'
+# Only plain dotted releases are compared, as [version] does on Windows.
+jq '.failedVersion = "1.8.0-rc.1" | .failedError = "a prerelease failed"' \
+  "$launcher_update/state.json" > "$launcher_update/state.next" && mv "$launcher_update/state.next" "$launcher_update/state.json"
+[[ -z "$(run_launcher on)" ]] || fail_test 'a failed prerelease was compared differently from Windows'
 jq '.version = "1.3.2"' "$launcher_config/install.json" > "$launcher_config/install.next" &&
   mv "$launcher_config/install.next" "$launcher_config/install.json"
 jq '.currentVersion = "1.3.2" | .availableVersion = "" | .failedVersion = "" | .failureCount = 0 | .lastError = "" | .appliedVersion = "1.3.2"' \

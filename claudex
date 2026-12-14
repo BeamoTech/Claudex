@@ -16,6 +16,13 @@ readonly claudex_config_dir="${CLAUDEX_CONFIG_DIR:-$HOME/.config/claudex}"
 readonly config_file="$claudex_config_dir/env"
 readonly curl_bin="${CLAUDEX_CURL_BIN:-curl}"
 readonly inherited_managed_session="${CLAUDEX_MANAGED_SESSION:-0}"
+# The Fableplan parent already reported retired model settings in its
+# preflight, before the planner ran. Its Sol implementer reads the same file,
+# so it gets this marker; consume it at once so it never reaches Claude Code or
+# a nested launch.
+retired_model_notices_shown=0
+[[ "${CLAUDEX_INTERNAL_RETIRED_NOTICES_SHOWN:-}" != 1 ]] || retired_model_notices_shown=1
+unset CLAUDEX_INTERNAL_RETIRED_NOTICES_SHOWN
 caller_subagent_model_set=0
 caller_subagent_model=""
 if [[ -n "${CLAUDE_CODE_SUBAGENT_MODEL+x}" ]]; then
@@ -331,6 +338,7 @@ run_fableplan() {
     scrub_managed_session_environment
     scrub_third_party_claude_routing
     unset CLAUDE_CONFIG_DIR CLAUDEX_CLAUDE_CONFIG_DIR CLAUDEX_INTERNAL_VALIDATE_ONLY
+    export CLAUDEX_INTERNAL_RETIRED_NOTICES_SHOWN=1
     exec "$self_path" --sol --add-dir "$temp_dir" -- "$implementer_prompt"
   )
   implementation_status=$?
@@ -548,9 +556,7 @@ if (( ! early_runtime_bypass )); then for codex_model_setting in CLAUDEX_MODEL C
   codex_model_value="${!codex_model_setting}"
   migrated_model_value=$(migrate_retired_managed_model "$codex_model_value")
   if [[ "$migrated_model_value" != "$codex_model_value" ]]; then
-    # The Fableplan preflight validates the same file the Sol implementer
-    # reads next, so only the implementer reports the migration.
-    [[ "${CLAUDEX_INTERNAL_VALIDATE_ONLY:-0}" == 1 ]] ||
+    (( retired_model_notices_shown )) ||
       printf 'claudex: %s=%s is retired; using %s. Update %s to keep this choice.\n' \
         "$codex_model_setting" "$codex_model_value" "$migrated_model_value" "$claudex_config_dir/env" >&2
     printf -v "$codex_model_setting" '%s' "$migrated_model_value"
@@ -1924,14 +1930,16 @@ show_self_update_notice() {
   [[ -r "$state" && -r "$receipt" ]] && command -v jq >/dev/null 2>&1 || return 0
   notice=$(jq -r --slurpfile receipt "$receipt" --arg mode "$CLAUDEX_AUTO_UPDATE" '
     def text: if type == "string" then gsub("[[:cntrl:]]"; " ") else "" end;
-    def version: split(".") | map(try tonumber catch -1);
+    # Compare plain dotted releases only, as [version] does on Windows.
+    def version: if test("^[0-9]+(\\.[0-9]+){1,3}$") then split(".") | map(tonumber) else null end;
     ($receipt[0].version | text) as $installed
     | (.failedVersion | text) as $failed
     | (if has("failedError") then .failedError else .lastError end | text) as $failed_error
     | (.appliedVersion | text) as $applied
     | (.availableVersion | text) as $available
     | if $installed == "" then empty
-      elif $failed != "" and $failed_error != "" and ($failed | version) > ($installed | version) then
+      elif $failed != "" and $failed_error != "" and ($failed | version) != null and ($installed | version) != null
+          and ($failed | version) > ($installed | version) then
         "failed:\($failed)\tAutomatic update to Claudex \($failed) failed: \($failed_error). Claudex \($installed) is still installed; see claudex self-update --status"
       elif $applied != "" and $applied == $installed then
         "applied:\($applied)\tClaudex was updated to \($applied)."
