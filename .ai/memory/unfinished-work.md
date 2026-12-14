@@ -5,7 +5,7 @@ claim against current source before acting on it.
 
 ## CLX-2026-12-14-02: helper script audit fixes (child branch)
 
-- Status: in progress (fixes committed locally; awaiting parent merge)
+- Status: in progress (fixes committed and verified locally; awaiting parent merge)
 - Date/author: 2026-12-14, Claude Code implementation subagent for the
   repository owner
 - Repo/branch: BeamoTech/Claudex, `t3/fix-helper-script-bugs` from `c474897`
@@ -17,13 +17,19 @@ claim against current source before acting on it.
   `tests/helper-audit-regressions.ps1` (Windows PowerShell 5.1, also checks
   pwsh 7) and `tests/powershell-encoding.test.cjs`; each case failed against
   `c474897` before the fix.
-- Remaining acceptance criteria: full `./test.sh` (WSL) and `./test.ps1`
-  (Windows PowerShell 5.1) pass on the final commit; parent merges the branch.
+- Evidence: on `13b8d84`, full `./test.sh` passed in WSL from a Linux side
+  clone (631 s) and full `./test.ps1` passed under Windows PowerShell 5.1 from
+  a normal clone. Inside a T3 worktree `./test.ps1` fails the relative root
+  installer check because `.git` is a file there, so `install.ps1` records
+  `archive` instead of `git`; this is an environment limit, not a regression.
+- Remaining acceptance criteria: parent reviews and merges the branch.
 - Next action: parent reviews and merges `t3/fix-helper-script-bugs`.
 - Not fixed, reported to the parent: the usage refresh lock has the same
   release restoration race on both platforms (bounded by the short lived
   refresher); Unix drops an app server window without a duration while
-  Windows rejects the whole refresh.
+  Windows rejects the whole refresh; a full `./test.ps1` run leaves an
+  untracked `Microsoft/Windows/PowerShell/ModuleAnalysisCache` in the
+  repository root (source step not yet identified).
 
 ## CLX-2026-12-14-01: production audit, GPT-6 model migration, bug sweep
 
