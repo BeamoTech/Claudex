@@ -89,6 +89,9 @@ case_lock_release_race() {
     "$root/codex-session" watch "$$" >/dev/null 2>&1 &
   watcher=$!
   wait_file "$tmp/$name/released" || { failed "$name" 'watcher never released its lock'; kill "$watcher"; return; }
+  # A release that stalls between its rename and its cleanup for longer than
+  # any grace period must still never be restored as the canonical lock.
+  sleep 2.5
   CLAUDEX_TEST_MODE=1 CLAUDEX_TEST_SESSION_SYNC_LOCK_WAIT_READY_FILE="$tmp/$name/contending" \
     "$root/codex-session" sync >/dev/null 2>"$tmp/$name/contender.err" &
   contender=$!
@@ -244,6 +247,9 @@ case_usage_refresh_lock_release_race() {
     "$root/usage-limit" --refresh-cache >/dev/null 2>"$tmp/$name/a.err" &
   a_pid=$!
   wait_file "$tmp/$name/released" || { failed "$name" "refresher never released: $(<"$tmp/$name/a.err")"; kill "$a_pid"; return; }
+  # A release that stalls between its rename and its cleanup for longer than
+  # any grace period must still never be restored as the canonical lock.
+  sleep 2.5
   CLAUDEX_TEST_MODE=1 CLAUDEX_USAGE_SOURCE=app-server \
     CLAUDEX_TEST_REFRESH_LOCK_CONTENDED_READY_FILE="$tmp/$name/contended" \
     "$root/usage-limit" --refresh-cache >/dev/null 2>"$tmp/$name/b.err" &

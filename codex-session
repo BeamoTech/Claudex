@@ -237,10 +237,10 @@ recover_lock_barriers() {
     generation_nonce=$(read_generation_nonce "$barrier")
     age=$(lock_age_seconds "$barrier")
     # A live owner releasing its own generation renames it to a release
-    # barrier and deletes it a moment later. Restoring it as the canonical
-    # lock would leave that owner holding the lock for the rest of its life,
-    # so wait out the release grace before treating it like any other barrier.
-    if [[ "$barrier" == "$lock_dir.quarantine.release."* && -n "$nonce" && "$age" -lt 2 ]] \
+    # barrier and then deletes or restores it itself. Restoring it here, even
+    # after a stall, would race that cleanup and could leave that owner
+    # holding the lock for the rest of its life, so only the owner resolves it.
+    if [[ "$barrier" == "$lock_dir.quarantine.release."* && -n "$nonce" ]] \
         && lock_owner_is_current "$barrier/owner"; then
       continue
     fi
@@ -267,8 +267,8 @@ remove_owned_lock_generation() {
   [[ -n "$current_nonce" ]] || current_nonce=$(read_lock_field "$lock_dir/owner" nonce)
   [[ -n "$expected_nonce" && "$current_nonce" == "$expected_nonce" ]] || return 1
   if [[ "$purpose" == release ]]; then
-    # Renaming keeps the directory time, so refresh it first: contenders
-    # measure the release grace from now, not from the acquisition.
+    # Renaming keeps the directory time, so refresh it first: if this owner
+    # dies mid release, contenders age the barrier from now.
     touch "$lock_dir" 2>/dev/null || true
     quarantine="$lock_dir.quarantine.release.$$.$RANDOM"
   else
