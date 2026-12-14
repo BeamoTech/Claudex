@@ -57,6 +57,7 @@ function Remove-TestPathWithRetry([string] $Path, [int] $TimeoutMilliseconds = 5
 try {
     & (Join-Path $root 'tests/bootstrap-windows.test.ps1')
     & (Join-Path $root 'tests/windows-private-acl.test.ps1')
+    & (Join-Path $root 'tests/proxy-recovery-powershell.test.ps1')
     [IO.Directory]::CreateDirectory($testConfig) | Out-Null
     [IO.Directory]::CreateDirectory($fakeBin) | Out-Null
     if ($isWindowsPlatform -and $env:CI) {
@@ -428,6 +429,7 @@ if not "%FAKE_CLAUDE_MAINTENANCE_LOG%"=="" (
   >>"%FAKE_CLAUDE_MAINTENANCE_LOG%" echo BUN=%BUN_OPTIONS%
   >>"%FAKE_CLAUDE_MAINTENANCE_LOG%" echo BASE=%ANTHROPIC_BASE_URL%
   >>"%FAKE_CLAUDE_MAINTENANCE_LOG%" echo MANAGED=%CLAUDEX_MANAGED_SESSION%
+  >>"%FAKE_CLAUDE_MAINTENANCE_LOG%" echo CONFIG=%CLAUDE_CONFIG_DIR%
 )
 echo BUN=%BUN_OPTIONS%
 echo BASE=%ANTHROPIC_BASE_URL%
@@ -510,7 +512,7 @@ if ($arg1 -eq 'update') {
 }
 if ($env:FAKE_FABLEPLAN_PLANNER_TASK_FILE -and $arg1 -eq '--safe-mode') {
     [IO.File]::WriteAllLines($env:FAKE_FABLEPLAN_PLANNER_ARGS_FILE, $arguments)
-    [IO.File]::WriteAllText($env:FAKE_FABLEPLAN_PLANNER_TASK_FILE, [string] $arguments[10])
+    [IO.File]::WriteAllText($env:FAKE_FABLEPLAN_PLANNER_TASK_FILE, [string] $arguments[11])
     [IO.File]::WriteAllLines($env:FAKE_FABLEPLAN_PLANNER_ENV_FILE, [string[]] @(
         "PROXY=$env:ANTHROPIC_BASE_URL", "AUTH=$env:ANTHROPIC_AUTH_TOKEN", "CONFIG=$env:CLAUDE_CONFIG_DIR"
     ))
@@ -562,7 +564,8 @@ if ($env:FAKE_CLAUDE_MAINTENANCE_LOG) {
     $arg4 = if ($arguments.Count -gt 3) { $arguments[3] } else { '' }
     [IO.File]::WriteAllLines($env:FAKE_CLAUDE_MAINTENANCE_LOG, [string[]] @(
         "ARG1=$arg1", "ARG2=$arg2", "ARG3=$arg3", "ARG4=$arg4",
-        "BUN=$env:BUN_OPTIONS", "BASE=$env:ANTHROPIC_BASE_URL", "MANAGED=$env:CLAUDEX_MANAGED_SESSION"
+        "BUN=$env:BUN_OPTIONS", "BASE=$env:ANTHROPIC_BASE_URL", "MANAGED=$env:CLAUDEX_MANAGED_SESSION",
+        "CONFIG=$env:CLAUDE_CONFIG_DIR"
     ))
 }
 Write-Output "BUN=$env:BUN_OPTIONS"
@@ -823,11 +826,12 @@ exit 43
                 Assert-True ($maintenanceExit -eq 0) "Windows $maintenanceCommand bypasses missing Claudex configuration"
                 Assert-True (Test-Path -LiteralPath $maintenanceLog -PathType Leaf) "Windows $maintenanceCommand reaches Claude"
                 $maintenanceLines = @([IO.File]::ReadAllLines($maintenanceLog))
-                Assert-True ($maintenanceLines.Count -eq 7) "Windows $maintenanceCommand writes one maintenance launch record"
+                Assert-True ($maintenanceLines.Count -eq 8) "Windows $maintenanceCommand writes one maintenance launch record"
                 Assert-True ($maintenanceLines[0] -eq "ARG1=$maintenanceCommand" -and $maintenanceLines[1] -eq 'ARG2=maintenance-sentinel' -and $maintenanceLines[2] -eq 'ARG3=' -and $maintenanceLines[3] -eq 'ARG4=') "Windows $maintenanceCommand preserves exact Claude argv without managed flags"
                 Assert-True ($maintenanceLines[4] -eq 'BUN=--preload C:/user/preload.cjs') "Windows $maintenanceCommand preserves caller owned Bun options"
                 Assert-True ($maintenanceLines[5] -eq 'BASE=') "Windows $maintenanceCommand clears the managed proxy URL"
                 Assert-True ($maintenanceLines[6] -eq 'MANAGED=') "Windows $maintenanceCommand clears the managed session marker"
+                Assert-True ($maintenanceLines[7] -eq "CONFIG=$missingMaintenanceConfig") "Windows $maintenanceCommand inside a managed session targets the isolated Claudex profile"
             }
             Remove-Item -LiteralPath $maintenanceLog -Force -ErrorAction SilentlyContinue
             $maintenanceSavedPath = $env:PATH
@@ -1387,6 +1391,106 @@ process.stdout.write(JSON.stringify({ addDirs: [], pluginDirs: [], instructions:
     Assert-True (-not $inlineAgentsOutput.Contains('"Terra (high)"')) 'inline agents definition suppresses managed agent definitions'
     $inlineAgentOutput = (& (Join-Path $root 'claudex.ps1') --agent=reviewer inline-agent-test | Out-String)
     Assert-True (-not $inlineAgentOutput.Contains('"Terra (high)"')) 'inline current-agent selection suppresses managed agent definitions'
+    Assert-True (-not $inlineAgentOutput.Contains('Claudex capacity rule')) 'inline current-agent selection suppresses the managed leader guard, as on Unix'
+    $agentLeaderOutput = (& (Join-Path $root 'claudex.ps1') --agent reviewer agent-leader-test | Out-String)
+    Assert-True (-not $agentLeaderOutput.Contains('Claudex capacity rule')) 'current-agent selection suppresses the managed leader guard, as on Unix'
+    $agentsLeaderOutput = (& (Join-Path $root 'claudex.ps1') --agents '{}' agents-leader-test | Out-String)
+    Assert-True ($agentsLeaderOutput.Contains('Claudex capacity rule')) 'an agents definition alone keeps the managed leader guard'
+
+    # PowerShell's binder removes `--` and splits `-p:x` for an in-process
+    # call. The launcher recovers the typed argv from the invocation.
+    $inProcessDelimiterOutput = (& (Join-Path $root 'claudex.ps1') --print -- --terra -p:colon-value 'two words' | Out-String)
+    Assert-True ($inProcessDelimiterOutput.Contains('--model gpt-5.6-sol --print -- --terra -p:colon-value two words')) "in-process launch preserves the delimiter and colon arguments; output=$inProcessDelimiterOutput"
+    $inProcessLeadingDelimiterOutput = (& (Join-Path $root 'claudex.ps1') -- --terra | Out-String)
+    Assert-True ($inProcessLeadingDelimiterOutput.Contains('--model gpt-5.6-sol -- --terra')) "in-process leading delimiter keeps flag-like prompt text out of Claudex shortcuts; output=$inProcessLeadingDelimiterOutput"
+    $inProcessSpacedColonOutput = (& (Join-Path $root 'claudex.ps1') --print -q: spaced | Out-String)
+    Assert-True ($inProcessSpacedColonOutput.Contains('--print -q: spaced')) "in-process spaced colon parameter stays two arguments; output=$inProcessSpacedColonOutput"
+    $variablePrompt = '-- variable prompt'
+    $inProcessVariableOutput = (& (Join-Path $root 'claudex.ps1') --print $variablePrompt | Out-String)
+    Assert-True ($inProcessVariableOutput.Contains('--print -- variable prompt')) "in-process variable arguments keep PowerShell binding; output=$inProcessVariableOutput"
+
+    # Values set only for the Claude child must not leak into the caller's
+    # PowerShell session after an in-process launch.
+    $launchOnlyNames = @(
+        'CLAUDE_CODE_NO_FLICKER', 'CLAUDE_CODE_ACCESSIBILITY', 'CLAUDE_CODE_USE_POWERSHELL_TOOL',
+        'CLAUDEX_USAGE_DISPLAY', 'CLAUDEX_USAGE_REFRESH_SECONDS', 'CLAUDEX_USAGE_TIMEOUT_SECONDS',
+        'CLAUDEX_USAGE_MAX_STALE_SECONDS', 'CLAUDEX_USAGE_SOURCE', 'CLAUDEX_USAGE_ALERT_PERCENT'
+    )
+    $savedLaunchOnly = @{}
+    foreach ($launchOnlyName in $launchOnlyNames) { $savedLaunchOnly[$launchOnlyName] = [Environment]::GetEnvironmentVariable($launchOnlyName, 'Process') }
+    try {
+        foreach ($launchOnlyName in $launchOnlyNames) { Remove-Item -LiteralPath "Env:$launchOnlyName" -ErrorAction SilentlyContinue }
+        $env:CLAUDEX_USAGE_SOURCE = 'web'
+        $launchOnlyOutput = (& (Join-Path $root 'claudex.ps1') --print launch-only-environment-test | Out-String)
+        Assert-True ($launchOnlyOutput.Contains('NO_FLICKER=1') -and $launchOnlyOutput.Contains('POWERSHELL_TOOL=1')) 'managed launch gives Claude its launch-only settings'
+        foreach ($launchOnlyName in @($launchOnlyNames | Where-Object { $_ -ne 'CLAUDEX_USAGE_SOURCE' })) {
+            Assert-True ($null -eq [Environment]::GetEnvironmentVariable($launchOnlyName, 'Process')) "in-process launch does not leak $launchOnlyName into the caller session"
+        }
+        Assert-True ($env:CLAUDEX_USAGE_SOURCE -eq 'web') 'in-process launch restores a caller-owned launch setting'
+    } finally {
+        foreach ($launchOnlyName in $launchOnlyNames) {
+            $savedLaunchOnlyValue = $savedLaunchOnly[$launchOnlyName]
+            if ($null -eq $savedLaunchOnlyValue) { Remove-Item -LiteralPath "Env:$launchOnlyName" -ErrorAction SilentlyContinue }
+            else { [Environment]::SetEnvironmentVariable($launchOnlyName, $savedLaunchOnlyValue, 'Process') }
+        }
+    }
+
+    if ($isWindowsPlatform) {
+    $savedValidationErrorPreference = $ErrorActionPreference
+    # Child stderr must stay data, not a terminating PowerShell 5.1 error.
+    $ErrorActionPreference = 'Continue'
+    try {
+    $validationShell = (Get-Process -Id $PID).Path
+    $validationLauncher = Join-Path $root 'claudex.ps1'
+    # Numeric settings accept canonical decimal integers only, as on Unix.
+    foreach ($invalidNumericSetting in @(
+        @('CLAUDEX_CONTEXT_WINDOW', '0400000'), @('CLAUDEX_MAX_RETRIES', '015'), @('CLAUDEX_MAX_RETRIES', '+5'),
+        @('CLAUDEX_USAGE_REFRESH_SECONDS', ' 300'), @('CLAUDEX_MAX_TOOL_USE_CONCURRENCY', '2147483648')
+    )) {
+        $savedNumericValue = [Environment]::GetEnvironmentVariable($invalidNumericSetting[0], 'Process')
+        try {
+            [Environment]::SetEnvironmentVariable($invalidNumericSetting[0], $invalidNumericSetting[1], 'Process')
+            $numericOutput = (& $validationShell -NoLogo -NoProfile -ExecutionPolicy Bypass -File $validationLauncher --print numeric-validation-test 2>&1 | Out-String)
+            $numericExit = $LASTEXITCODE
+        } finally { [Environment]::SetEnvironmentVariable($invalidNumericSetting[0], $savedNumericValue, 'Process') }
+        Assert-True ($numericExit -eq 2 -and $numericOutput.Contains("$($invalidNumericSetting[0]) must be an integer")) "$($invalidNumericSetting[0])='$($invalidNumericSetting[1])' is rejected; output=$numericOutput"
+    }
+
+    # Loopback detection uses the same exact host allowlist as Unix.
+    $savedProxyUrlForLoopback = [Environment]::GetEnvironmentVariable('CLAUDEX_PROXY_URL', 'Process')
+    try {
+        $env:CLAUDEX_PROXY_URL = 'http://127.0.0.2:8318'
+        $loopbackAliasOutput = (& $validationShell -NoLogo -NoProfile -ExecutionPolicy Bypass -File $validationLauncher --print loopback-alias-test 2>&1 | Out-String)
+        $loopbackAliasExit = $LASTEXITCODE
+    } finally {
+        if ($null -eq $savedProxyUrlForLoopback) { Remove-Item Env:CLAUDEX_PROXY_URL -ErrorAction SilentlyContinue } else { $env:CLAUDEX_PROXY_URL = $savedProxyUrlForLoopback }
+    }
+    Assert-True ($loopbackAliasExit -eq 2 -and $loopbackAliasOutput.Contains('non-loopback HTTP endpoint')) "a 127.0.0.0/8 alias other than 127.0.0.1 is not treated as loopback; output=$loopbackAliasOutput"
+
+    # Only the first positional can name a first-party Claude subcommand, even
+    # after global options, matching the Unix launcher.
+    $prefixedUltrareviewLog = Join-Path $temporary 'prefixed-ultrareview.log'
+    $savedFirstParty = @{}
+    foreach ($firstPartyName in @('ANTHROPIC_BASE_URL', 'CLAUDE_CODE_USE_BEDROCK', 'FAKE_CLAUDE_NATIVE_LOG')) {
+        $savedFirstParty[$firstPartyName] = [Environment]::GetEnvironmentVariable($firstPartyName, 'Process')
+    }
+    try {
+        $env:ANTHROPIC_BASE_URL = 'https://caller-provider.invalid'
+        $env:CLAUDE_CODE_USE_BEDROCK = '1'
+        $env:FAKE_CLAUDE_NATIVE_LOG = $prefixedUltrareviewLog
+        & $validationShell -NoLogo -NoProfile -ExecutionPolicy Bypass -File $validationLauncher --verbose ultrareview review-target 2>&1 | Out-Null
+    } finally {
+        foreach ($firstPartyName in $savedFirstParty.Keys) {
+            [Environment]::SetEnvironmentVariable($firstPartyName, $savedFirstParty[$firstPartyName], 'Process')
+        }
+    }
+    $prefixedUltrareviewLines = @([IO.File]::ReadAllLines($prefixedUltrareviewLog))
+    Assert-True ($prefixedUltrareviewLines[0] -eq 'ARG1=--verbose' -and $prefixedUltrareviewLines[1] -eq 'ARG2=ultrareview' -and $prefixedUltrareviewLines[2] -eq 'ARG3=review-target') 'prefixed ultrareview preserves exact Claude argv'
+    Assert-True ($prefixedUltrareviewLines[3] -eq 'BASE=' -and $prefixedUltrareviewLines[8] -eq 'PROVIDERS=|||||') "prefixed ultrareview uses the first-party provider boundary; log=$($prefixedUltrareviewLines -join '|')"
+    $fileColonOutput = (& $validationShell -NoLogo -NoProfile -ExecutionPolicy Bypass -File $validationLauncher --print -p:file-colon 2>&1 | Out-String)
+    Assert-True ($fileColonOutput.Contains('--print -p:file-colon')) "a -File launch preserves colon arguments exactly; output=$fileColonOutput"
+    } finally { $ErrorActionPreference = $savedValidationErrorPreference }
+    }
 
     $arityAgentsOutput = (& (Join-Path $root 'claudex.ps1') --plugin-dir --agents arity-agent-value-test | Out-String)
     Assert-True ($arityAgentsOutput.Contains('"Terra (high)"')) 'an option value resembling --agents does not suppress managed agents'
@@ -1741,12 +1845,12 @@ process.stdout.write(JSON.stringify({
         $env:ANTHROPIC_API_KEY = 'native-api-key'
         $env:CLAUDE_CODE_OAUTH_TOKEN = 'native-oauth-token'
         $env:CLAUDE_CONFIG_DIR = Join-Path $temporary 'native claude profile'
-        $fableplanTask = 'preserve $HOME; `ticks`; "quotes"; & | < > (group)'
+        $fableplanTask = '--help preserve $HOME; `ticks`; "quotes"; & | < > (group)'
         & (Join-Path $root 'claudex.ps1') --fableplan $fableplanTask | Out-Null
         Assert-True ($LASTEXITCODE -eq 0) 'Fableplan returns the Terra implementer exit code'
         Assert-True ([IO.File]::ReadAllText($env:FAKE_FABLEPLAN_PLANNER_TASK_FILE) -eq $fableplanTask) 'Fableplan preserves task metacharacters for native Fable'
         $plannerArguments = @([IO.File]::ReadAllLines($env:FAKE_FABLEPLAN_PLANNER_ARGS_FILE))
-        $expectedPlannerArguments = @('--safe-mode', '--model', 'fable', '--permission-mode', 'plan', '--tools', 'Read', 'Glob', 'Grep', '--print', $fableplanTask)
+        $expectedPlannerArguments = @('--safe-mode', '--model', 'fable', '--permission-mode', 'plan', '--tools', 'Read', 'Glob', 'Grep', '--print', '--', $fableplanTask)
         $argumentSeparator = [string] [char] 31
         Assert-True (($plannerArguments -join $argumentSeparator) -eq ($expectedPlannerArguments -join $argumentSeparator)) 'Fableplan uses the exact restricted native planner argv'
         $plannerEnvironment = @([IO.File]::ReadAllLines($env:FAKE_FABLEPLAN_PLANNER_ENV_FILE))
@@ -2460,6 +2564,52 @@ process.stdout.write(JSON.stringify({
     Assert-True ($doctor.Contains('Claudex updates: on')) 'doctor Claudex self-updates'
     Assert-True ($doctor.Contains('Plan mode policy: conservative')) 'doctor plan policy'
     Assert-True ($doctor.Contains('gpt-5.6-terra: advertised')) 'doctor models'
+
+    if ($isWindowsPlatform) {
+        # --doctor reports the account catalog even when the account does not
+        # advertise CLAUDEX_MODEL, as on Unix, instead of failing recovery.
+        $doctorShell = (Get-Process -Id $PID).Path
+        $savedDoctorErrorPreference = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+        $env:FAKE_PROXY_MODELS_JSON = '{"data":[{"id":"gpt-5.6-terra"}]}'
+        try {
+            $partialCatalogDoctor = (& $doctorShell -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'claudex.ps1') --doctor 2>&1 | Out-String)
+            $partialCatalogExit = $LASTEXITCODE
+        } finally { Remove-Item Env:FAKE_PROXY_MODELS_JSON -ErrorAction SilentlyContinue }
+        Assert-True ($partialCatalogExit -eq 1) "doctor reports a missing catalog model with exit 1; output=$partialCatalogDoctor"
+        Assert-True ($partialCatalogDoctor.Contains('gpt-5.6-terra: advertised') -and $partialCatalogDoctor.Contains('gpt-5.6-sol: not advertised')) "doctor lists the partial account catalog; output=$partialCatalogDoctor"
+        Assert-True (-not $partialCatalogDoctor.Contains('does not advertise any requested model route')) "doctor proxy recovery does not require CLAUDEX_MODEL; output=$partialCatalogDoctor"
+
+        # A trailing slash in CLAUDEX_PROXY_URL must not produce //v1/models.
+        $slashCurlLog = Join-Path $temporary 'trailing-slash-curl.log'
+        $savedSlashProxyUrl = [Environment]::GetEnvironmentVariable('CLAUDEX_PROXY_URL', 'Process')
+        try {
+            $env:CLAUDEX_PROXY_URL = 'http://127.0.0.1:8318/'
+            $env:FAKE_CURL_CALL_LOG = $slashCurlLog
+            & (Join-Path $root 'claudex.ps1') --print trailing-slash-test | Out-Null
+        } finally {
+            Remove-Item Env:FAKE_CURL_CALL_LOG -ErrorAction SilentlyContinue
+            if ($null -eq $savedSlashProxyUrl) { Remove-Item Env:CLAUDEX_PROXY_URL -ErrorAction SilentlyContinue } else { $env:CLAUDEX_PROXY_URL = $savedSlashProxyUrl }
+        }
+        $slashCurlCalls = [IO.File]::ReadAllText($slashCurlLog)
+        Assert-True ($slashCurlCalls.Contains('http://127.0.0.1:8318/v1/models') -and -not $slashCurlCalls.Contains('8318//v1/models')) "health checks normalize a trailing proxy URL slash; calls=$slashCurlCalls"
+
+        # A cmd shim receives literal percent signs exactly; %% only collapses
+        # inside batch files, and %NAME% must never expand into an argument.
+        $cmdOnlyClaudeBin = Join-Path $temporary 'cmd-only-claude'
+        [IO.Directory]::CreateDirectory($cmdOnlyClaudeBin) | Out-Null
+        Copy-Item -LiteralPath (Join-Path $fakeBin 'claude.cmd') -Destination (Join-Path $cmdOnlyClaudeBin 'claude.cmd')
+        $savedCmdOnlyClaudePath = $env:PATH
+        try {
+            $env:PATH = "$cmdOnlyClaudeBin$([IO.Path]::PathSeparator)$savedCmdOnlyClaudePath"
+            $percentOutput = (& $doctorShell -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'claudex.ps1') --safe-mode --print '100% done' '%PATH%' 2>&1 | Out-String)
+            $percentExit = $LASTEXITCODE
+        } finally { $env:PATH = $savedCmdOnlyClaudePath }
+        Assert-True ($percentExit -eq 0) "cmd shim launch succeeds; output=$percentOutput"
+        Assert-True ($percentOutput.Contains('--print "100% done" "%PATH%"')) "cmd shim receives literal percent arguments; output=$percentOutput"
+        } finally { $ErrorActionPreference = $savedDoctorErrorPreference }
+    }
 
     $bridgeAuthFile = Join-Path $testAuthDir 'codex-claudex-managed.json'
     [IO.Directory]::CreateDirectory((Join-Path $testConfig 'usage-cache')) | Out-Null
