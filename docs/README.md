@@ -8,7 +8,7 @@ and maintainers.
 - [Installation](installation.md): prerequisites, platform specific setup,
   updates, and moving between machines.
 - [Package managers](package-managers.md): Homebrew and Scoop distribution,
-  plus the current WinGet submission status.
+  and why WinGet is not a channel.
 - [Command reference](usage.md): managed GPT modes, native Claude models,
   Fableplan, concurrent providers, authentication, passthrough, and examples.
 - [Configuration](configuration.md): supported environment variables,

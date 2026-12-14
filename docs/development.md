@@ -136,8 +136,7 @@ For a package manager release, also:
 3. wait for the release assets workflow to publish both archives and
    `SHA256SUMS` from the verified tag;
 4. update and test the BeamoTech Homebrew tap and Scoop bucket with the exact
-   release asset hashes;
-5. submit the matching WinGet manifest and link its external review.
+   release asset hashes.
 
 Publish only archives built from the verified release tag. Do not publish
 credentials, installed state, or the downloaded CLIProxyAPI binary from a local

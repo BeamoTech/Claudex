@@ -53,8 +53,8 @@ scoop install beamotech/claudex
 
 Then run `claudex --login`. Package installs bootstrap their private managed
 configuration automatically on first use. See the
-[package manager guide](docs/package-managers.md) for upgrades and WinGet
-submission status; WinGet is not currently an installable channel.
+[package manager guide](docs/package-managers.md) for upgrades. WinGet is not
+an installable channel.
 
 ### macOS, Linux, or WSL
 

@@ -164,7 +164,7 @@ For CLIProxyAPI pin updates, fetch all official macOS/Linux/Windows x64/ARM64 as
 | `settings.json`, `env.example` | Reproducible configuration templates |
 | `test.zsh`, `test.ps1`, `test.sh`, `tests/` | Isolated cross platform regression suites plus targeted helper suites and Node tests |
 | `scripts/` | `build-release.sh`, `check-docs.mjs`, `check-preload.mjs`, `check-release-artifacts.sh`, `create-release-archives.mjs` |
-| `bin/`, `claudex-package.cmd` | Package manager bootstrap entrypoint (Homebrew / Scoop / WinGet) plus the package setup lock helper |
+| `bin/`, `claudex-package.cmd` | Package manager bootstrap entrypoint (Homebrew / Scoop) plus the package setup lock helper |
 | `docs/` | User/maintainer docs: architecture, Claude Code compatibility, configuration, development, installation, package managers, skills, troubleshooting, usage |
 
 ## Configuration model
@@ -173,7 +173,7 @@ Private config: `~/.config/claudex/env`; `env.example` documents model, permissi
 
 ## Releasing
 
-Release clean `main` after CI passes: align `CHANGELOG.md` and `package.json`, turn Unreleased into SemVer, tag/push `vMAJOR.MINOR.PATCH`, publish GitHub Release, then update Homebrew/Scoop/WinGet with exact asset hashes.
+Release clean `main` after CI passes: align `CHANGELOG.md` and `package.json`, turn Unreleased into SemVer, tag/push `vMAJOR.MINOR.PATCH`, publish GitHub Release, then update Homebrew/Scoop with exact asset hashes.
 
 <!-- BEGIN BEAMO UNFINISHED WORK -->
 ## Unfinished work

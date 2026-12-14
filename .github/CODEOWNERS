@@ -1,14 +1,14 @@
 # The maintainer reviews every change because Claudex touches authentication,
 # local credentials, installers, release artifacts, and launchers for every platform.
-* @BeamoINT
+* @jallieson
 
 # Keep especially sensitive surfaces explicit so future ownership additions do
 # not accidentally remove maintainer review from them.
-/.github/workflows/ @BeamoINT
-/bootstrap.* @BeamoINT
-/install.* @BeamoINT
-/codex-session* @BeamoINT
-/self-update* @BeamoINT
-/scripts/build-release.sh @BeamoINT
-/scripts/check-release-artifacts.sh @BeamoINT
-/SECURITY.md @BeamoINT
+/.github/workflows/ @jallieson
+/bootstrap.* @jallieson
+/install.* @jallieson
+/codex-session* @jallieson
+/self-update* @jallieson
+/scripts/build-release.sh @jallieson
+/scripts/check-release-artifacts.sh @jallieson
+/SECURITY.md @jallieson

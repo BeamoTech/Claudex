@@ -57,17 +57,11 @@ git -C "$scoopRoot\buckets\beamoint" remote set-url origin https://github.com/Be
 
 ## WinGet
 
-The Windows Package Manager community repository requires external validation
-and review for every new listing. The current portable package submission is
-not installable because it has not passed that validation. Once a corrected
-`BeamoINT.Claudex` submission is accepted, install it with:
-
-```powershell
-winget install --id BeamoINT.Claudex --exact
-```
-
-The current submission status is tracked in the
-[WinGet community repository](https://github.com/microsoft/winget-pkgs/pulls?q=is%3Apr+BeamoINT.Claudex).
+Claudex is not available through WinGet. The community repository declined
+the portable submission under its policy for scripted applications, because
+Claudex ships PowerShell and command scripts rather than a compiled binary.
+On Windows, use Scoop or the one command bootstrap in the
+[installation guide](installation.md).
 
 ## Explicit setup
 
