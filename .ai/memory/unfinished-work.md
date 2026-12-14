@@ -101,8 +101,9 @@ claim against current source before acting on it.
 
 - Date and author: 2026-12-14, Claude implementation agent.
 - `self-update.ps1` builds `cmd.exe` arguments with `%` doubled, which cmd
-  does not collapse; the launcher now uses `%%cd:~,%`. Self update was out of
-  scope for the audit task.
+  does not collapse; the launcher now uses `%%cd:~,%`. Done in `69e1fd0`:
+  `ConvertTo-CmdArgument` in `self-update.ps1` now matches the launcher, and a
+  manual `.cmd` round trip kept `100% done` and `%PATH%` literal.
 - Bash and PowerShell parity differences reported but not changed: case
   insensitive flag matching in PowerShell, multi value option parsing, the
   private env file readers, and leader guard prompt wording.

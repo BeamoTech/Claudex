@@ -65,6 +65,8 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
 - Passed literal percent signs to `.cmd` Claude Code shims unchanged, and
   preserved `--` and `-name:value` arguments when PowerShell starts the
   launcher directly.
+- Passed literal percent signs unchanged to `.cmd` updater shims during
+  Windows self update, matching the launcher.
 
 ### Security
 
