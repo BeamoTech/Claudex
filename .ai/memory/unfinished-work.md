@@ -19,7 +19,7 @@ claim against current source before acting on it.
   login; wrangler is not authenticated on this machine).
 - WinGet: declined by policy for scripted apps (`microsoft/winget-pkgs` PR 403006); docs
   updated. The BeamoINT name cannot be registered through the API.
-## CLX-2026-12-14-03: automatic update hardening (child branch)
+## CLX-2026-12-14-04: automatic update hardening (child branch)
 
 - Status: source work complete and committed locally; waiting for the parent
   to review and merge. Nothing is pushed, tagged or opened as a PR.
@@ -58,6 +58,55 @@ claim against current source before acting on it.
     rename redirect; registering the name defensively is the owner decision
     recorded under CLX-2026-12-14-01.
 - Next action: the parent reviews and merges `t3/auto-update-hardening`.
+## CLX-2026-12-14-05: improvement sweep (launcher parity, test hygiene, user review)
+
+- Status: done locally; not pushed, no PR (the parent task forbids both).
+- Date/author: 2026-12-14, Claude Code implementation subagent for the
+  repository owner.
+- Repo/branch: BeamoTech/Claudex, `t3/improvement-sweep` from `322085a`
+  (local only), T3 worktree under `~/.t3/worktrees/Claudex`. Commits:
+  `432939e` (lock barrier), `a853b8b` (launcher parity, messages, test
+  hygiene), `fe780ba` (Fableplan temp isolation), then this record.
+  `self-update*`, `install.*` and `bootstrap.*` were left to other agents.
+- Fixed, each with a regression:
+  - PowerShell classifies Claude arguments with a port of the Unix grammar:
+    case sensitive names, variadic options, unknown options pass through
+    and stop inspection. `tests/argv-classification-parity.test.cjs` runs
+    50 shared cases through both classifiers (wired into `npm test`,
+    `test.sh` and `test.ps1`), plus end to end cases in both suites.
+  - Shortcuts, model names, fallbacks and config values are case sensitive
+    on Windows as on Unix.
+  - Windows env reader accepts `export`, comments after quoted values and a
+    leading `~`, and names the line of an unterminated quote.
+  - Leader guard text is identical on both platforms
+    (`tests/fixtures/leader-guard.txt`).
+  - Release barriers are never restored by contenders while the owner lives
+    (usage and credential locks, both platforms); the stalled release
+    regression failed before the fix.
+  - Unadvertised model, missing proxy, missing jq and missing CLI messages
+    are actionable and identical across platforms.
+  - Unix resume footer finds sessions for non ASCII project paths.
+  - `ModuleAnalysisCache` in the checkout: written by the
+    `windows-lock-forced-publication-failure-test` launcher child (about 14
+    seconds under a fake USERPROFILE without `AppData\Local`). Fixed in the
+    harness; the new end of suite assertion failed on a run without the
+    fix and passed with it.
+- Verification on `fe780ba` (local only, no hosted CI): full `test.ps1`
+  under Windows PowerShell 5.1 in a fresh clone passed with no
+  `Microsoft` folder left behind; full `./test.sh` in WSL Ubuntu from a
+  Linux side clone passed, including the parity test with both Bash and
+  pwsh; `npm test`, `node scripts/check-docs.mjs`, `bash -n` and
+  `git diff --check` passed. An earlier Windows run failed only because a
+  concurrent suite from another session shared the temporary directory;
+  `fe780ba` isolates that check.
+- Not fixed (documented or out of scope): Claude Code hashes project folder
+  names longer than 200 characters, which neither launcher's resume footer
+  handles; Windows keeps an unquoted inline `#` literal (documented in
+  `docs/configuration.md`); the Windows env reader exports non CLAUDEX
+  names while Unix only sources them; installer quoting of values that
+  contain ` #` belongs to the installer owner.
+- Next action: owner review of the branch, then push and PR through the
+  normal gated flow.
 
 ## CLX-2026-12-14-02: helper script audit fixes (child branch)
 
@@ -242,11 +291,10 @@ claim against current source before acting on it.
   does not collapse; the launcher now uses `%%cd:~,%`. Done in `69e1fd0`:
   `ConvertTo-CmdArgument` in `self-update.ps1` now matches the launcher, and a
   manual `.cmd` round trip kept `100% done` and `%PATH%` literal.
-- Bash and PowerShell parity differences reported but not changed: case
-  insensitive flag matching in PowerShell, multi value option parsing, the
-  private env file readers, and leader guard prompt wording.
-- Next action: open a separate task per item with regression tests on both
-  platforms.
+- Bash and PowerShell parity differences (case insensitive flag matching in
+  PowerShell, multi value option parsing, the private env file readers, and
+  leader guard prompt wording): resolved on `t3/improvement-sweep`, see
+  CLX-2026-12-14-03.
 
 ### UW-1 resolution, 2026-12-14
 
@@ -256,6 +304,6 @@ claim against current source before acting on it.
   that wait to 60 seconds; the assertion still catches a real hang.
 - Also found: a stray `Microsoft/Windows/PowerShell/ModuleAnalysisCache` file
   appears in the checkout root during `test.ps1`, which means some test child
-  starts PowerShell without `LOCALAPPDATA`. It is harmless test noise; the
-  spawning test is not yet identified. Next action: bisect `test.ps1` stages
-  for the file's creation time.
+  starts PowerShell without `LOCALAPPDATA`. It is harmless test noise. Resolved in
+  CLX-2026-12-14-03: the writer is the long running
+  `windows-lock-forced-publication-failure-test` launcher child.

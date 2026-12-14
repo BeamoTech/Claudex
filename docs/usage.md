@@ -245,7 +245,19 @@ state are not interchangeable.
 
 ## Claude Code passthrough
 
-Unknown options and subcommands are forwarded in order. Management commands
+Unknown options and subcommands are forwarded in order. Both launchers read
+Claude Code's global options with the same grammar:
+
+- Option and subcommand names are case sensitive, as they are in Claude Code.
+  `--SOL` or `--Model` is not a Claudex shortcut and passes through
+  unchanged.
+- Options that accept several values (`--add-dir`, `--tools`,
+  `--allowedTools`, `--disallowedTools`, `--mcp-config`, `--betas`, and
+  `--file`) take every following argument up to the next option. Put a
+  prompt before them or after `--`.
+- An option Claudex does not recognize ends its inspection; the remaining
+  arguments still pass through unchanged.
+ Management commands
 such as `mcp`, `plugin`, `auth`, `update`, and `doctor` bypass the GPT proxy and
 Claudex session injection. `--bare` and `--safe-mode` suppress the custom
 leader prompt, agents, and default permission override.

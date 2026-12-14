@@ -424,11 +424,11 @@ function Recover-RefreshLockBarriers {
         $legacy = Get-LegacyRefreshOwnerRecord $barrier
         $age = Get-RefreshLockAgeSeconds $barrier
         # A live owner releasing its own generation renames it to a release
-        # barrier and deletes it a moment later. Restoring it as the canonical
-        # lock would leave that lock behind the exiting owner, so wait out the
-        # release grace first.
+        # barrier and then deletes or restores it itself. Restoring it here,
+        # even after a stall, would race that cleanup and could leave the lock
+        # behind the exiting owner, so only the owner resolves it while alive.
         if ($info.Name.StartsWith('refresh.lock.quarantine.release.', [StringComparison]::Ordinal) -and
-            $nonce -and $age -lt 2 -and (Test-RefreshOwnerCurrent $owner)) { continue }
+            $nonce -and (Test-RefreshOwnerCurrent $owner)) { continue }
         if ($nonce -and (Test-RefreshOwnerCurrent $owner)) {
             if (-not (Test-Path -LiteralPath $refreshLock)) { try { Move-Item -LiteralPath $barrier -Destination $refreshLock -ErrorAction Stop } catch { } }
         } elseif ($legacy -and (Test-LegacyRefreshOwnerCurrent $legacy)) {
@@ -448,8 +448,8 @@ function Remove-OwnedRefreshGeneration([string] $ExpectedNonce, [string] $Purpos
     $currentOwner = Get-RefreshLockField $refreshOwnerFile 'nonce'
     if ($currentGeneration -ne $ExpectedNonce -and $currentOwner -ne $ExpectedNonce) { return $false }
     if ($Purpose -eq 'release') {
-        # Renaming keeps the directory time, so refresh it first: contenders
-        # measure the release grace from now, not from the acquisition.
+        # Renaming keeps the directory time, so refresh it first: if this
+        # owner dies mid release, contenders age the barrier from now.
         try { [IO.Directory]::SetLastWriteTimeUtc($refreshLock, [DateTime]::UtcNow) } catch { }
         $quarantine = $refreshLock + '.quarantine.release.' + $PID + '.' + [guid]::NewGuid().ToString('N')
     } else {

@@ -230,7 +230,7 @@ namespace Claudex
             if (String.IsNullOrEmpty(path) || String.IsNullOrEmpty(nonce)) return;
             if (!String.Equals(ReadNonce(path), nonce, StringComparison.Ordinal)) return;
             // A release barrier tells contenders not to restore this live
-            // owner's generation; the fresh time starts its release grace.
+            // owner's generation; the fresh time ages it if the owner dies.
             try { Directory.SetLastWriteTimeUtc(path, DateTime.UtcNow); } catch { }
             string quarantine = path + ".quarantine.release.exit." + Guid.NewGuid().ToString("N");
             try { Directory.Move(path, quarantine); } catch { return; }
@@ -477,11 +477,11 @@ function Recover-LockBarriers([string] $LockDirectory, [int] $LegacyOwnerlessSec
         $generationNonce = Get-LockGenerationNonce $barrier
         $age = Get-OwnedLockAgeSeconds $barrier
         # A live owner releasing its own generation renames it to a release
-        # barrier and deletes it a moment later. Restoring it as the canonical
-        # lock would leave that owner holding the lock for the rest of its
-        # life, so wait out the release grace first.
+        # barrier and then deletes or restores it itself. Restoring it here,
+        # even after a stall, would race that cleanup and could leave that
+        # owner holding the lock for the rest of its life.
         if ($barrierInfo.Name.StartsWith((Split-Path $LockDirectory -Leaf) + '.quarantine.release.', [StringComparison]::Ordinal) -and
-            $ownerNonce -and $age -lt 2 -and (Test-OwnedLockOwnerCurrent $ownerFile)) { continue }
+            $ownerNonce -and (Test-OwnedLockOwnerCurrent $ownerFile)) { continue }
         if ($legacyOwner -and $generationNonce) {
             if (-not (Withdraw-LegacyBarrierGeneration $barrier $legacyOwner $generationNonce)) { continue }
             $generationNonce = ''
@@ -504,8 +504,8 @@ function Remove-OwnedLockGeneration([string] $LockDirectory, [string] $ExpectedN
     if (-not $currentNonce) { $currentNonce = Get-OwnedLockField $ownerFile 'nonce' }
     if ($currentNonce -ne $ExpectedNonce) { return $false }
     if ($Purpose -eq 'release') {
-        # Renaming keeps the directory time, so refresh it first: contenders
-        # measure the release grace from now, not from the acquisition.
+        # Renaming keeps the directory time, so refresh it first: if this
+        # owner dies mid release, contenders age the barrier from now.
         try { [IO.Directory]::SetLastWriteTimeUtc($LockDirectory, [DateTime]::UtcNow) } catch { }
         $quarantine = $LockDirectory + '.quarantine.release.' + $PID + '.' + [guid]::NewGuid().ToString('N')
     } else {

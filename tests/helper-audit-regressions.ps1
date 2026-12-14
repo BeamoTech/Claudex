@@ -135,6 +135,9 @@ function Test-LockReleaseRace {
     try {
         if (-not (Wait-TestPath $env:CLAUDEX_TEST_LOCK_AFTER_RENAME_READY 60)) { Write-Fail $name 'watcher never released its lock'; return }
         Remove-Item Env:CLAUDEX_TEST_LOCK_AFTER_RENAME_READY, Env:CLAUDEX_TEST_LOCK_AFTER_RENAME_CONTINUE
+        # A release that stalls between its rename and its cleanup for longer
+        # than any grace period must still never be restored as the lock.
+        Start-Sleep -Milliseconds 2500
         $env:CLAUDEX_TEST_SESSION_SYNC_LOCK_WAIT_READY_FILE = Join-Path $caseRoot 'contending'
         $contender = Start-Helper $sessionHelper @('sync') (Join-Path $caseRoot 'contender')
         [void] (Wait-TestPath $env:CLAUDEX_TEST_SESSION_SYNC_LOCK_WAIT_READY_FILE 60)
@@ -324,6 +327,9 @@ function Test-UsageRefreshLockReleaseRace {
         $owner = Start-Helper $usageHelper @('-RefreshCache') (Join-Path $caseRoot 'a')
         Remove-Item Env:CLAUDEX_TEST_REFRESH_LOCK_AFTER_RENAME_READY_FILE, Env:CLAUDEX_TEST_REFRESH_LOCK_AFTER_RENAME_CONTINUE_FILE -ErrorAction SilentlyContinue
         if (-not (Wait-TestPath $released)) { Write-Fail $name 'refresher never released its lock'; return }
+        # A release that stalls between its rename and its cleanup for longer
+        # than any grace period must still never be restored as the lock.
+        Start-Sleep -Milliseconds 2500
         $env:CLAUDEX_TEST_REFRESH_LOCK_CONTENDED_READY_FILE = $contended
         $contender = Start-Helper $usageHelper @('-RefreshCache') (Join-Path $caseRoot 'b')
         Remove-Item Env:CLAUDEX_TEST_REFRESH_LOCK_CONTENDED_READY_FILE -ErrorAction SilentlyContinue

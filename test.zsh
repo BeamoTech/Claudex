@@ -150,7 +150,8 @@ if [[ -n "${FAKE_CLAUDE_SIGNAL_READY_FILE:-}" ]]; then
   exit $?
 fi
 if [[ "${FAKE_CLAUDE_RESUME:-0}" == 1 ]]; then
-  project_key=$(printf '%s' "$PWD" | sed 's/[^A-Za-z0-9]/-/g')
+  # Mirror Claude Code, which replaces UTF-16 code units in JavaScript.
+  project_key=$(node -e 'process.stdout.write(process.argv[1].replace(/[^a-zA-Z0-9]/g, "-"))' "$PWD")
   project_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$project_key"
   mkdir -p "$project_dir"
   printf '{"sessionId":"123e4567-e89b-12d3-a456-426614174000","cwd":"%s","isSidechain":false}\n' "$PWD" > "$project_dir/123e4567-e89b-12d3-a456-426614174000.jsonl"
@@ -208,6 +209,7 @@ if [[ "${FAKE_PROXY_TRANSIENT_ONCE:-0}" == 1 ]]; then
   : > "$FAKE_PROXY_READY_FILE"
   sleep 1.2
 fi
+[[ -z "${FAKE_CLAUDE_ARGUMENT_LOG:-}" ]] || printf '%s\0' "$@" > "$FAKE_CLAUDE_ARGUMENT_LOG"
 printf '%s\n' "AUTO=${CLAUDE_CODE_AUTO_MODE_MODEL}"
 printf '%s\n' "BG=${CLAUDE_CODE_BG_CLASSIFIER_MODEL}"
 printf '%s\n' "SUBAGENT=${CLAUDE_CODE_SUBAGENT_MODEL}"
@@ -737,7 +739,8 @@ jq -e '[.additionalModelOptionsCache[]? | select(.value | startswith("gpt-5.6-")
 [[ "$default_output" != *'"claudex-fast"'* ]]
 [[ "$default_output" == *'Astra capacity is reserved for the leader'* ]]
 [[ "$default_output" == *'Create a native Agent Team only when the user explicitly requests one'* ]]
-[[ "$default_output" == *'outside an explicitly requested native Agent Team'* ]]
+[[ "$default_output" == *'When the user explicitly requests a native Agent Team, the team lead owns team task lifecycle'* ]]
+[[ "$default_output" == *'for ordinary Agent delegation, the leader owns'* ]]
 [[ "$default_output" != *'"model":"gpt-6.3-astra"'* ]]
 
 managed_provider_output=$(CLAUDE_CODE_USE_BEDROCK=1 CLAUDE_CODE_USE_VERTEX=1 CLAUDE_CODE_USE_FOUNDRY=1 \
@@ -1336,6 +1339,46 @@ disallowed_lifecycle_tools=$(run_wrapper --disallowedTools 'TaskList Agent' rest
 disallowed_unrelated_tools=$(run_wrapper --disallowed-tools 'Bash WebFetch' unrelated-tools-test)
 [[ "$disallowed_unrelated_tools" == *'Before every final answer, call TaskList'* ]]
 
+# Launcher parity: Claude Code matches option names case sensitively, so a
+# differently cased Claudex shortcut is a Claude argument, not a shortcut.
+cased_shortcut=$(run_wrapper --SOL cased-shortcut-test)
+[[ "$cased_shortcut" == *'--model gpt-6.3-astra'* && "$cased_shortcut" == *'--SOL cased-shortcut-test'* ]]
+# Variadic tool options consume every following value, as Claude Code does.
+variadic_tools=$(run_wrapper --tools Read Agent TaskList --print variadic-tools-test)
+[[ "$variadic_tools" == *'Before every final answer, call TaskList'* ]]
+variadic_denial=$(run_wrapper --disallowedTools Bash Agent --print variadic-deny-test)
+[[ "$variadic_denial" != *'Before every final answer, call TaskList'* ]]
+# Both launchers send the same leader guard text.
+FAKE_CLAUDE_ARGUMENT_LOG="$tmp/leader-guard-args" run_wrapper leader-guard-test >/dev/null
+leader_guard_arguments=()
+while IFS= read -r -d '' leader_guard_argument; do leader_guard_arguments+=("$leader_guard_argument"); done < "$tmp/leader-guard-args"
+leader_guard_value=""
+for (( leader_guard_index = 0; leader_guard_index + 1 < ${#leader_guard_arguments[@]}; leader_guard_index++ )); do
+  if [[ "${leader_guard_arguments[$leader_guard_index]}" == --append-system-prompt ]]; then
+    leader_guard_value="${leader_guard_arguments[$((leader_guard_index + 1))]}"
+  fi
+done
+[[ "$leader_guard_value" == "$(tr -d '\r' < "$root/tests/fixtures/leader-guard.txt")" ]]
+# An unadvertised model names its routes and the next step, as on Windows.
+if unavailable_model_output=$(FAKE_ONLY_MODEL=gpt-6-luna run_wrapper --sol --fallback-model sonnet unavailable-model-test 2>&1); then
+  printf '%s\n' 'unadvertised model unexpectedly launched' >&2
+  exit 1
+fi
+[[ "$unavailable_model_output" == *'claudex: the signed in Codex account does not advertise any requested model route (gpt-6.2-sol). Start with a model your plan includes, such as claudex --luna, or run claudex --doctor to list the advertised models.'* ]]
+# Config values are case sensitive on both platforms.
+if CLAUDEX_USAGE_DISPLAY=ON run_wrapper cased-config-test >/dev/null 2>&1; then
+  printf '%s\n' 'uppercase CLAUDEX_USAGE_DISPLAY unexpectedly launched' >&2
+  exit 1
+fi
+# The private env file accepts an export prefix and a comment after a quoted value.
+env_syntax_backup=$(<"$tmp/home/.config/claudex/env")
+printf '%s\n' 'export CLAUDEX_MODEL=gpt-6.2-sol' 'CLAUDEX_PLAN_MODE_POLICY="normal" # a comment after a quoted value' \
+  >> "$tmp/home/.config/claudex/env"
+env_syntax_output=$(run_wrapper env-syntax-test)
+printf '%s\n' "$env_syntax_backup" > "$tmp/home/.config/claudex/env"
+[[ "$env_syntax_output" == *'--model gpt-6.2-sol'* ]]
+[[ "$env_syntax_output" == *'Claudex capacity rule'* && "$env_syntax_output" != *'Claudex plan mode rule'* ]]
+
 no_persistence_launch=$(run_wrapper --no-session-persistence --print test-prompt)
 [[ "$no_persistence_launch" == *'NO_SESSION_PERSISTENCE=1'* ]]
 
@@ -1451,6 +1494,12 @@ done
 resume_footer_output=$(FAKE_CLAUDE_RESUME=1 CLAUDEX_TEST_TTY_OUTPUT=1 run_wrapper)
 [[ "$resume_footer_output" != *$'\033[2A'* ]]
 [[ "$resume_footer_output" == *$'Resume this session with Claudex:\nclaudex --resume 123e4567-e89b-12d3-a456-426614174000'* ]]
+# A project path with non ASCII characters resolves to the same project folder
+# as Claude Code in any locale, including characters outside the BMP.
+unicode_project="$tmp/resume café 😀"
+mkdir -p "$unicode_project"
+unicode_resume_output=$(cd "$unicode_project" && LC_ALL=C FAKE_CLAUDE_RESUME=1 CLAUDEX_TEST_TTY_OUTPUT=1 run_wrapper)
+[[ "$unicode_resume_output" == *$'Resume this session with Claudex:\nclaudex --resume 123e4567-e89b-12d3-a456-426614174000'* ]]
 background_footer_output=$(FAKE_CLAUDE_RESUME=1 CLAUDEX_TEST_TTY_OUTPUT=1 \
   CLAUDEX_SKIP_AUTH_WATCHER=1 CLAUDEX_SKIP_PROXY_WATCHER=1 run_wrapper --bg)
 [[ "$background_footer_output" != *'Resume this session with Claudex:'* ]]

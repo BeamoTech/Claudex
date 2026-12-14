@@ -42,7 +42,8 @@ directory. Noninteractive installations never start a browser login; run
 
 ## Model is not advertised
 
-Run `claudex --doctor`. The signed in account must advertise Astra, Sol, Terra,
+A launch that stops with `does not advertise any requested model route` names
+the model IDs it asked for. Run `claudex --doctor`. The signed in account must advertise Astra, Sol, Terra,
 and Luna. ChatGPT Free accounts do not include GPT-6.3 Astra or GPT-6.2 Sol;
 start them with `claudex --luna` or set `CLAUDEX_MODEL=gpt-6-luna`. Sign into the intended Codex account, update Codex and Claudex, and try
 again. Claudex will not silently map an unavailable model to a different one.

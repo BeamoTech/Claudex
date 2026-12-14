@@ -435,7 +435,7 @@ if (( ! early_runtime_bypass )) && [[ ! -r "$settings_file" ]]; then
 fi
 
 if (( ! early_runtime_bypass )) && ! command -v jq >/dev/null 2>&1; then
-  printf '%s\n' "claudex: jq is required but was not found in PATH." >&2
+  printf '%s\n' "claudex: jq is required but was not found in PATH. Rerun the Claudex installer to install it." >&2
   exit 1
 fi
 
@@ -1708,7 +1708,7 @@ ensure_proxy() {
   else
     proxy_bin=$(proxy_executable) || {
       record_proxy_recovery "proxy executable is missing"
-      printf '%s\n' "claudex: CLIProxyAPI is not reachable and no proxy executable was found." >&2
+      printf '%s\n' "claudex: CLIProxyAPI is not reachable and no proxy executable was found. Rerun the Claudex installer to restore the pinned compatibility service." >&2
       release_proxy_lock "$lock_dir" "$owner_nonce"
       trap - EXIT
       return 1
@@ -2567,8 +2567,17 @@ if (( use_proxy )); then
   fi
   if (( selected_model_status != 0 )); then
     if (( selected_model_status == 44 )); then
-      printf '%s\n' "claudex: selected model '$start_model' and its managed fallbacks are not advertised by the authenticated Codex account." >&2
-      printf '%s\n' 'claudex: choose an available managed model/fallback or run `claudex --doctor` for the full catalog check.' >&2
+      unavailable_routes="$start_model"
+      IFS=',' read -r -a unavailable_fallbacks <<< "$forwarded_fallback_model"
+      for unavailable_fallback in ${unavailable_fallbacks[@]+"${unavailable_fallbacks[@]}"}; do
+        unavailable_fallback="${unavailable_fallback#"${unavailable_fallback%%[![:space:]]*}"}"
+        unavailable_fallback="${unavailable_fallback%"${unavailable_fallback##*[![:space:]]}"}"
+        unavailable_fallback=$(normalize_managed_model "$unavailable_fallback" 2>/dev/null || true)
+        case ", $unavailable_routes, " in *", $unavailable_fallback, "*) continue ;; esac
+        [[ -z "$unavailable_fallback" ]] || unavailable_routes+=", $unavailable_fallback"
+      done
+      printf 'claudex: the signed in Codex account does not advertise any requested model route (%s). %s\n' "$unavailable_routes" \
+        'Start with a model your plan includes, such as claudex --luna, or run claudex --doctor to list the advertised models.' >&2
     else
       printf '%s\n' 'claudex: the local Codex bridge became unavailable while validating the selected model.' >&2
       printf '%s\n' 'claudex: run `claudex --doctor` and retry.' >&2
@@ -2641,7 +2650,7 @@ export CLAUDE_CODE_ACCESSIBILITY=1
 readonly no_nested_agents="Do not spawn or delegate to additional agents, or send intermediate progress messages to the parent. Unless you are a teammate in a native Agent Team that the user explicitly requested, do not create, claim, or update entries in a shared task list; ordinary Agent task lifecycle belongs to the leader. Complete the assigned task yourself and return one final result through the normal agent result channel. If the provider reports a 429 or model cooldown, do not launch a replacement agent or start a retry loop."
 readonly claudex_agents="{\"Sol (high)\":{\"description\":\"Sol at high reasoning effort for delegated architecture, debugging, implementation, testing, security review, and other substantial engineering work.\",\"prompt\":\"You are GPT-6.2 Sol running at high reasoning effort. Investigate thoroughly, make robust focused progress, verify the result, and return concise findings backed by evidence. ${no_nested_agents}\",\"model\":\"gpt-6.2-sol\",\"effort\":\"high\"},\"Luna (medium)\":{\"description\":\"Luna at medium reasoning effort for delegated search, triage, inventory, and bounded mechanical tasks.\",\"prompt\":\"You are GPT-6 Luna running at medium reasoning effort. Complete the scoped task efficiently and report only relevant verified findings. ${no_nested_agents}\",\"model\":\"gpt-6-luna\",\"effort\":\"medium\"}}"
 readonly claudex_capacity_guard="Claudex capacity rule: keep at most ${CLAUDEX_MAX_AGENT_CONCURRENCY} delegated workers active at once across Agent tasks and native Agent Teams. For ordinary delegation, launch no more than ${CLAUDEX_MAX_AGENT_CONCURRENCY} named agents in a wave and wait for one to finish before starting another. Create a native Agent Team only when the user explicitly requests one, and keep its active teammates within the same ${CLAUDEX_MAX_AGENT_CONCURRENCY}-worker limit. Astra capacity is reserved for the leader; use the named Sol (high) or Luna (medium) agents for delegated work. For every Agent call, make its description '- <concise task>' so the activity list renders labels such as 'Sol (high) - Audit JSON parser bugs'. If a model reports a 429 or cooldown, do not launch replacement agents or create a retry storm; continue useful local work and retry at most once after active agents settle."
-readonly claudex_task_guard="Claudex task lifecycle rule: outside an explicitly requested native Agent Team, the leader is the sole owner of the shared task list. Keep it compact and create only tasks that represent real remaining deliverables, not duplicate discovery lanes or speculative work. Mark a task in_progress only while the leader or a currently active agent is working on it; queued or blocked work stays pending. After every agent result, immediately reconcile its parent task and mark it completed once its outcome is integrated and verified. Before every final answer, call TaskList and reconcile every entry: completed work must be completed, inactive work must not remain in_progress, and genuinely unfinished pending work must be explicitly reported instead of being hidden behind a completion claim. Never leave stale in_progress tasks after their work is done."
+readonly claudex_task_guard="Claudex task lifecycle rule: for ordinary Agent delegation, the leader owns the shared task list. When the user explicitly requests a native Agent Team, the team lead owns team task lifecycle and teammates may claim only their assigned work. Keep task state compact and create only tasks that represent real remaining deliverables, not duplicate discovery lanes or speculative work. Mark a task in_progress only while the leader or a currently active worker is working on it; queued or blocked work stays pending. After every worker result, immediately reconcile its parent task and mark it completed once its outcome is integrated and verified. Before every final answer, call TaskList and reconcile every entry: completed work must be completed, inactive work must not remain in_progress, and genuinely unfinished pending work must be explicitly reported instead of being hidden behind a completion claim. Never leave stale in_progress tasks after their work is done."
 readonly claudex_codex_guard="Claudex Codex model rule: operate as a Codex coding agent inside Claude Code's interface. Treat the available Claude Code tools and their schemas as the authoritative execution protocol. Prefer direct implementation and verification for concrete change requests. Ask as few questions as possible: inspect available context first, make safe reasonable assumptions, and continue without confirmation for routine, reversible work inside the requested scope. Never repeat a question the user already answered. Ask only when the missing answer cannot be discovered and would materially change the result, authorize a meaningful scope expansion, or precede an irreversible action. Treat the user's explicit approval as decisive for the specifically named action and target: after a soft auto mode denial, ask for precise consent only when it is missing, then retry once when the user grants it instead of claiming the denial is permanent. Hard deny security boundaries still apply. Do not invent unsupported provider behavior, do not expose raw internal tool protocol, and keep progress updates concise and based on evidence."
 if [[ "$CLAUDEX_PLAN_MODE_POLICY" == conservative ]]; then
   readonly claudex_plan_guard="Claudex plan mode rule: remain in the current execution mode by default. Do not call EnterPlanMode or switch into plan permission mode merely because work is large, complex, unfamiliar, or benefits from private reasoning. Enter plan mode only when the user explicitly asks for a planning or design only response, when a required user decision would materially change the implementation, or when the requested action is irreversible and needs approval before execution. For ordinary bug fixes and implementation requests, inspect, implement, test, and report directly."
@@ -2814,7 +2823,13 @@ set -e
 trap - TERM INT HUP
 
 if (( rewrite_resume_footer )); then
-  project_key=$(printf '%s' "$PWD" | sed 's/[^A-Za-z0-9]/-/g')
+  # Claude Code names a project folder by replacing each UTF-16 code unit of
+  # the working directory that is not an ASCII letter or digit with "-", as
+  # the Windows launcher does. Count code units, not locale dependent
+  # characters or bytes, so paths with non ASCII names still match.
+  project_key=$(jq -nr --arg cwd "$PWD" '$cwd | [explode[]
+    | if (. >= 48 and . <= 57) or (. >= 65 and . <= 90) or (. >= 97 and . <= 122) then [.] | implode
+      elif . > 65535 then "--" else "-" end] | join("")')
   project_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$project_key"
   latest_session_file=""
   matching_session_count=0

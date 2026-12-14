@@ -205,10 +205,10 @@ recover_refresh_lock_barriers() {
     legacy_record=$(read_legacy_refresh_owner "$barrier")
     age=$(refresh_lock_age_seconds "$barrier")
     # A live owner releasing its own generation renames it to a release
-    # barrier and deletes it a moment later. Restoring it as the canonical
-    # lock would leave that lock behind the exiting owner, so wait out the
-    # release grace before treating it like any other barrier.
-    if [[ "$barrier" == "$refresh_lock.quarantine.release."* && -n "$nonce" && "$age" -lt 2 ]] \
+    # barrier and then deletes or restores it itself. Restoring it here, even
+    # after a stall, would race that cleanup and could leave the lock behind
+    # the exiting owner, so only the owner resolves it while it is alive.
+    if [[ "$barrier" == "$refresh_lock.quarantine.release."* && -n "$nonce" ]] \
         && refresh_owner_is_current "$barrier/owner-pid"; then
       continue
     fi
@@ -238,8 +238,8 @@ remove_owned_refresh_generation() {
   [[ -n "$expected_nonce" ]] || return 1
   { [[ "$current_generation" == "$expected_nonce" ]] || [[ "$current_owner_nonce" == "$expected_nonce" ]]; } || return 1
   if [[ "$purpose" == release ]]; then
-    # Renaming keeps the directory time, so refresh it first: contenders
-    # measure the release grace from now, not from the acquisition.
+    # Renaming keeps the directory time, so refresh it first: if this owner
+    # dies mid release, contenders age the barrier from now.
     touch "$refresh_lock" 2>/dev/null || true
     quarantine="$refresh_lock.quarantine.release.$$.$RANDOM"
   else

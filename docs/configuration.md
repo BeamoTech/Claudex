@@ -8,6 +8,24 @@ shows the most common values.
 Do not commit the installed `env` file. It contains a generated local proxy
 key.
 
+## Env file format
+
+On macOS and Linux the launcher sources the env file with Bash. On Windows the
+launcher reads the same format without running it:
+
+- One `NAME=value` assignment per line, optionally prefixed with `export`.
+- Blank lines and lines that start with `#` are ignored.
+- A value in single or double quotes is taken literally and may be followed by
+  a `# comment`.
+- An unquoted value that starts with `~/` names the home directory, and `\ `
+  stands for a space.
+
+Put a comment on its own line or after a quoted value. On Windows an unquoted
+value runs to the end of the line so that Windows paths keep their
+backslashes, and a broken quote stops the launch with the line number. Shell
+expansion such as `$HOME` works only on macOS and Linux. Values are case
+sensitive on every platform, so `CLAUDEX_USAGE_DISPLAY=ON` is rejected.
+
 ## Core runtime
 
 | Variable | Default | Accepted values or purpose |
