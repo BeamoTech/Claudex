@@ -410,6 +410,11 @@ if "$root/self-update" --apply >"$temporary/missing-bridge.stdout" 2>"$temporary
   exit 1
 fi
 grep -F 'release archive is missing its skill bridge' "$temporary/missing-bridge.stderr" >/dev/null
+[[ "$(grep -cF 'release archive is missing its skill bridge' "$temporary/missing-bridge.stderr")" == 1 ]]
+# A failed apply is recorded like a failed check so status explains it.
+jq -e '.failureCount >= 1 and .lastError == "release archive is missing its skill bridge"' \
+  "$config/update/claudex/state.json" >/dev/null
+"$root/self-update" --status | grep -F 'release archive is missing its skill bridge' >/dev/null
 
 # Every shipped shell entrypoint is syntax-checked as its own script. Passing
 # additional paths to one `bash -n` invocation only treats them as arguments

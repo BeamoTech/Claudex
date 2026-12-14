@@ -18,7 +18,17 @@ readonly background="${CLAUDEX_UPDATE_BACKGROUND:-0}"
 readonly interval="${CLAUDEX_UPDATE_INTERVAL_SECONDS:-86400}"
 action="status"
 
-fail() { printf 'claudex self-update: %s\n' "$*" >&2; exit 1; }
+apply_in_progress=0
+fail() {
+  # Match the PowerShell updater: a failed apply is recorded with backoff so
+  # `self-update --status` reports why the release was not installed.
+  if (( apply_in_progress )); then
+    apply_in_progress=0
+    if record_failure "$*" 2>/dev/null; then (( background )) || printf 'claudex self-update: %s\n' "$*" >&2; exit 1; fi
+  fi
+  printf 'claudex self-update: %s\n' "$*" >&2
+  exit 1
+}
 say() { (( background )) || printf '%s\n' "$*"; }
 usage() {
   printf '%s\n' 'Usage: claudex self-update [--check|--apply|--status]'
@@ -612,10 +622,12 @@ case "$action" in
       exit "$check_result"
     fi
     state_available || { say "Claudex $current is up to date."; exit 0; }
+    apply_in_progress=1
     case "$method" in
       homebrew|scoop|winget) apply_manager_update ;;
       archive|git) apply_archive_update ;;
     esac
+    apply_in_progress=0
     applied="$latest"; current="$latest"
     now=$(date +%s); write_state "$now" "" "" 0 $(( now + interval )) "$applied"
     say "Updated Claudex to $applied. New sessions will use the updated release."

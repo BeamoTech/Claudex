@@ -3292,7 +3292,9 @@ exit `$LASTEXITCODE
         (Join-Path $env:CLAUDEX_BIN_DIR 'claudex.cmd'),
         (Join-Path $env:CLAUDEX_CONFIG_DIR 'env'),
         (Join-Path $env:CLAUDEX_CONFIG_DIR 'cliproxyapi.yaml'),
-        (Join-Path $env:CLAUDEX_CONFIG_DIR 'bin\cliproxyapi-8.1.27.exe'),
+        # A transaction interrupted under an earlier release names that
+        # release's versioned proxy; recovery must still accept it.
+        (Join-Path $env:CLAUDEX_CONFIG_DIR 'bin\cliproxyapi-7.2.80.exe'),
         (Join-Path $env:CLAUDEX_CONFIG_DIR 'settings.json'),
         (Join-Path $env:CLAUDEX_CONFIG_DIR 'statusline.ps1'),
         (Join-Path $env:CLAUDEX_CONFIG_DIR 'usage-limit.ps1'),

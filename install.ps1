@@ -482,7 +482,13 @@ function Restore-InstallTransactionEntries([string] $RootPath, $Entries, [string
         $entry = @($Entries)[$index]
         $expectedPath = [IO.Path]::GetFullPath($ManagedPaths[$index])
         $recordedPath = [IO.Path]::GetFullPath([string] $entry.Path)
-        if (-not $recordedPath.Equals($expectedPath, [StringComparison]::OrdinalIgnoreCase)) {
+        # The managed proxy path carries the pinned version, so a transaction
+        # interrupted under an earlier release records a different proxy file.
+        # Accept only another Claudex managed proxy name in the same directory.
+        $isEarlierManagedProxy = $expectedPath.Equals([IO.Path]::GetFullPath($managedProxy), [StringComparison]::OrdinalIgnoreCase) -and
+            [IO.Path]::GetDirectoryName($recordedPath).Equals([IO.Path]::GetDirectoryName($expectedPath), [StringComparison]::OrdinalIgnoreCase) -and
+            [IO.Path]::GetFileName($recordedPath) -match '^cliproxyapi(-\d+\.\d+\.\d+)?\.exe$'
+        if (-not $recordedPath.Equals($expectedPath, [StringComparison]::OrdinalIgnoreCase) -and -not $isEarlierManagedProxy) {
             $restoreErrors += "transaction manifest contains an unexpected target: $recordedPath"
             continue
         }
