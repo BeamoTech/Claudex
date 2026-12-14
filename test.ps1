@@ -1960,7 +1960,9 @@ process.stdout.write(JSON.stringify({
 
         $env:CLAUDEX_TEST_FORCE_PUBLICATION_FAILURE = '1'
         $publicationFailureProcess = Start-TrackedTestProcess $shellPath @($modelLockLauncherBaseArguments + 'windows-lock-forced-publication-failure-test') 'windows-lock-publication-failure'
-        Assert-True ($publicationFailureProcess.WaitForExit(20000)) 'Windows forced publication failure contender exits'
+        # Every publication fails, so the launcher exhausts 100 attempts on each
+        # state lock before continuing; slower hosts need more than 20 seconds.
+        Assert-True ($publicationFailureProcess.WaitForExit(60000)) 'Windows forced publication failure contender exits'
         Remove-Item Env:CLAUDEX_TEST_FORCE_PUBLICATION_FAILURE
         Assert-True (-not (Test-Path -LiteralPath $modelLock)) 'Windows publication failure removes its incomplete lock'
         Assert-True (@(Get-ChildItem -LiteralPath $runDirectory -Directory -Filter 'model-display.lock.quarantine.*' -ErrorAction SilentlyContinue).Count -eq 0) 'Windows publication failure leaves no quarantine barrier'

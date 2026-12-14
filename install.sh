@@ -643,7 +643,8 @@ settings_tmp=""
 
 install_method="${CLAUDEX_INSTALL_METHOD:-}"
 if [[ -z "$install_method" ]]; then
-  if [[ -d "$root/.git" ]]; then install_method=git; else install_method=archive; fi
+  # A linked git worktree has a .git file rather than a directory.
+  if [[ -e "$root/.git" ]]; then install_method=git; else install_method=archive; fi
 fi
 [[ "$install_method" =~ ^(homebrew|scoop|winget|archive|git)$ ]] || fail "unsupported CLAUDEX_INSTALL_METHOD: $install_method"
 install_version=$(jq -r '.version' "$root/package.json")
