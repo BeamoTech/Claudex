@@ -42,9 +42,12 @@ wait_file() {
 b64url() { printf '%s' "$1" | base64 | tr -d '\n=' | tr '+/' '-_'; }
 id_token_for() {
   # Unsigned test JWT carrying the ChatGPT account, user, and email claims.
-  local account="$1" user="$2" email="$3"
-  printf '%s.%s.sig' "$(b64url '{"alg":"none"}')" \
-    "$(b64url "{\"email\":\"$email\",\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"$account\",\"chatgpt_user_id\":\"$user\"}}")"
+  # Build the claims in a variable: bash 3.2 (the macOS /bin/bash) mis-parses
+  # escaped quotes inside "$(...)", which brace expanded this JSON at its commas.
+  local account="$1" user="$2" email="$3" claims
+  claims=$(jq -cn --arg account "$account" --arg user "$user" --arg email "$email" \
+    '{email: $email, "https://api.openai.com/auth": {chatgpt_account_id: $account, chatgpt_user_id: $user}}')
+  printf '%s.%s.sig' "$(b64url '{"alg":"none"}')" "$(b64url "$claims")"
 }
 
 new_home() {

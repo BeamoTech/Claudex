@@ -17,6 +17,12 @@ claim against current source before acting on it.
   verification workflows, verify installers, test a real update from 1.6.4
   in a throwaway WSL home, merge and deploy the website (needs a Cloudflare
   login; wrangler is not authenticated on this machine).
+- PR #39 open. macOS CI failed `relaxed-auth-validation` and
+  `same-workspace-member-switch`. Diagnostics showed the test helper's JWT
+  claims were brace expanded under the macOS `/bin/bash` 3.2; the helper now
+  builds the claims with jq. Production code was not affected.
+  The optional labeler workflow has a startup failure on this PR (unchanged
+  file that succeeded in October); cause unknown so far.
 - WinGet: declined by policy for scripted apps (`microsoft/winget-pkgs` PR 403006); docs
   updated. The BeamoINT name cannot be registered through the API.
 ## CLX-2026-12-14-04: automatic update hardening (child branch)
