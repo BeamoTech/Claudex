@@ -229,7 +229,10 @@ namespace Claudex
         {
             if (String.IsNullOrEmpty(path) || String.IsNullOrEmpty(nonce)) return;
             if (!String.Equals(ReadNonce(path), nonce, StringComparison.Ordinal)) return;
-            string quarantine = path + ".quarantine.exit." + Guid.NewGuid().ToString("N");
+            // A release barrier tells contenders not to restore this live
+            // owner's generation; the fresh time starts its release grace.
+            try { Directory.SetLastWriteTimeUtc(path, DateTime.UtcNow); } catch { }
+            string quarantine = path + ".quarantine.release.exit." + Guid.NewGuid().ToString("N");
             try { Directory.Move(path, quarantine); } catch { return; }
             string movedNonce = ReadNonce(quarantine);
             if (String.Equals(movedNonce, nonce, StringComparison.Ordinal))
@@ -473,6 +476,12 @@ function Recover-LockBarriers([string] $LockDirectory, [int] $LegacyOwnerlessSec
         $legacyOwner = Get-LegacyLockOwner $ownerFile
         $generationNonce = Get-LockGenerationNonce $barrier
         $age = Get-OwnedLockAgeSeconds $barrier
+        # A live owner releasing its own generation renames it to a release
+        # barrier and deletes it a moment later. Restoring it as the canonical
+        # lock would leave that owner holding the lock for the rest of its
+        # life, so wait out the release grace first.
+        if ($barrierInfo.Name.StartsWith((Split-Path $LockDirectory -Leaf) + '.quarantine.release.', [StringComparison]::Ordinal) -and
+            $ownerNonce -and $age -lt 2 -and (Test-OwnedLockOwnerCurrent $ownerFile)) { continue }
         if ($legacyOwner -and $generationNonce) {
             if (-not (Withdraw-LegacyBarrierGeneration $barrier $legacyOwner $generationNonce)) { continue }
             $generationNonce = ''
@@ -488,13 +497,20 @@ function Recover-LockBarriers([string] $LockDirectory, [int] $LegacyOwnerlessSec
     }
 }
 
-function Remove-OwnedLockGeneration([string] $LockDirectory, [string] $ExpectedNonce) {
+function Remove-OwnedLockGeneration([string] $LockDirectory, [string] $ExpectedNonce, [string] $Purpose = '') {
     if ([string]::IsNullOrWhiteSpace($ExpectedNonce)) { return $false }
     $ownerFile = Join-Path $LockDirectory 'owner'
     $currentNonce = Get-LockGenerationNonce $LockDirectory
     if (-not $currentNonce) { $currentNonce = Get-OwnedLockField $ownerFile 'nonce' }
     if ($currentNonce -ne $ExpectedNonce) { return $false }
-    $quarantine = $LockDirectory + '.quarantine.' + $PID + '.' + [guid]::NewGuid().ToString('N')
+    if ($Purpose -eq 'release') {
+        # Renaming keeps the directory time, so refresh it first: contenders
+        # measure the release grace from now, not from the acquisition.
+        try { [IO.Directory]::SetLastWriteTimeUtc($LockDirectory, [DateTime]::UtcNow) } catch { }
+        $quarantine = $LockDirectory + '.quarantine.release.' + $PID + '.' + [guid]::NewGuid().ToString('N')
+    } else {
+        $quarantine = $LockDirectory + '.quarantine.' + $PID + '.' + [guid]::NewGuid().ToString('N')
+    }
     Invoke-LockTestPause 'BEFORE_RENAME' $LockDirectory
     try { Move-Item -LiteralPath $LockDirectory -Destination $quarantine -ErrorAction Stop } catch { return $false }
     Invoke-LockTestPause 'AFTER_RENAME' $LockDirectory
@@ -614,7 +630,19 @@ function Acquire-OwnedLock([string] $LockDirectory, [int] $Attempts = 100, [int]
     return ''
 }
 
-function Release-OwnedLock([string] $LockDirectory, [string] $Nonce) { [void] (Remove-OwnedLockGeneration $LockDirectory $Nonce) }
+function Release-OwnedLock([string] $LockDirectory, [string] $Nonce) {
+    if (-not $LockDirectory -or -not $Nonce) { return }
+    foreach ($attempt in 1..50) {
+        if (Remove-OwnedLockGeneration $LockDirectory $Nonce 'release') { return }
+        # A contender from an older release can still restore this live
+        # owner's release barrier as the canonical lock. Release again only
+        # while the canonical generation is still exactly this one.
+        $currentNonce = Get-LockGenerationNonce $LockDirectory
+        if (-not $currentNonce) { $currentNonce = Get-OwnedLockField (Join-Path $LockDirectory 'owner') 'nonce' }
+        if ($currentNonce -ne $Nonce) { return }
+        Start-Sleep -Milliseconds 20
+    }
+}
 
 function Release-SessionSyncLock {
     if (-not $script:sessionSyncOwned) { return }
@@ -682,20 +710,75 @@ function Get-JsonProperty($Object, [string] $Name, $Default = $null) {
     return $value
 }
 
-function Get-SafeEmailFromIdToken($IdToken) {
-    if ($IdToken -isnot [string] -or [string]::IsNullOrWhiteSpace($IdToken)) { return '' }
+function Get-RawJsonString([string] $Json, [string] $Name) {
+    # PowerShell 7 ConvertFrom-Json turns ISO 8601 strings such as
+    # last_refresh into DateTime values whose text depends on the culture.
+    # Read the original top level string instead. Windows PowerShell 5.1
+    # keeps strings intact, so its parsed value is already the original.
+    if ($PSVersionTable.PSVersion.Major -lt 6) { return $null }
+    try {
+        $document = [Text.Json.JsonDocument]::Parse($Json)
+        try {
+            if ($document.RootElement.ValueKind -ne [Text.Json.JsonValueKind]::Object) { return $null }
+            foreach ($property in $document.RootElement.EnumerateObject()) {
+                if ($property.Name -cne $Name) { continue }
+                if ($property.Value.ValueKind -eq [Text.Json.JsonValueKind]::String) { return $property.Value.GetString() }
+                return $null
+            }
+        } finally { $document.Dispose() }
+    } catch { }
+    return $null
+}
+
+function Get-JsonStringField([string] $Json, $Object, [string] $Name) {
+    $raw = Get-RawJsonString $Json $Name
+    if ($null -ne $raw) { return $raw }
+    $value = Get-JsonProperty $Object $Name ''
+    if ($value -is [DateTime]) { return $value.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'", [Globalization.CultureInfo]::InvariantCulture) }
+    return [string] $value
+}
+
+function Get-IdTokenClaims($IdToken) {
+    # The unverified claims only identify the account and member locally.
+    if ($IdToken -isnot [string] -or [string]::IsNullOrWhiteSpace($IdToken)) { return $null }
     try {
         $parts = $IdToken.Split('.')
-        if ($parts.Count -lt 2) { return '' }
+        if ($parts.Count -lt 2) { return $null }
         $body = $parts[1].Replace('-', '+').Replace('_', '/')
         switch ($body.Length % 4) {
             0 { }
             2 { $body += '==' }
             3 { $body += '=' }
-            default { return '' }
+            default { return $null }
         }
-        $payloadText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($body))
-        $payload = $payloadText | ConvertFrom-Json
+        $payload = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($body)) | ConvertFrom-Json
+        if ($payload -isnot [Management.Automation.PSCustomObject]) { return $null }
+        return $payload
+    } catch { return $null }
+}
+
+function Get-IdTokenAuthClaims($IdToken) {
+    $auth = Get-JsonProperty (Get-IdTokenClaims $IdToken) 'https://api.openai.com/auth' $null
+    if ($auth -is [Management.Automation.PSCustomObject]) { return $auth }
+    return $null
+}
+
+# The account and member a managed credential belongs to. Members of one
+# ChatGPT workspace share account_id, so the ID token user claim (or the
+# email when no claim exists) distinguishes them.
+function Get-ManagedIdentityKey([string] $AccountId, [string] $IdToken, [string] $Email) {
+    $auth = Get-IdTokenAuthClaims $IdToken
+    $user = Get-JsonProperty $auth 'chatgpt_user_id' $null
+    if ($null -eq $user) { $user = Get-JsonProperty $auth 'user_id' $null }
+    if ($null -eq $user) { $user = Get-JsonProperty (Get-IdTokenClaims $IdToken) 'sub' $null }
+    if ($null -eq $user) { $user = $Email }
+    return "$AccountId|$user"
+}
+
+function Get-SafeEmailFromIdToken($IdToken) {
+    try {
+        $payload = Get-IdTokenClaims $IdToken
+        if ($null -eq $payload) { return '' }
         $emailValue = Get-JsonProperty $payload 'email' $null
         if ($emailValue -isnot [string]) { return '' }
         $email = [string] $emailValue
@@ -714,15 +797,26 @@ function Get-CodexSourceSnapshot {
     } catch {
         return [pscustomobject]@{ Valid = $false; Raw = ''; Source = $null }
     }
-    $tokens = Get-JsonProperty $source 'tokens' $null
-    $authMode = Get-JsonProperty $source 'auth_mode' $null
-    $accessToken = Get-JsonProperty $tokens 'access_token' $null
-    $refreshToken = Get-JsonProperty $tokens 'refresh_token' $null
-    $accountId = Get-JsonProperty $tokens 'account_id' $null
-    $valid = $authMode -is [string] -and $authMode -eq 'chatgpt' -and $tokens -and
-        $accessToken -is [string] -and -not [string]::IsNullOrWhiteSpace($accessToken) -and
-        $refreshToken -is [string] -and -not [string]::IsNullOrWhiteSpace($refreshToken) -and
-        $accountId -is [string] -and -not [string]::IsNullOrWhiteSpace($accountId)
+    # Codex itself requires only the token pair for a ChatGPT session: current
+    # auth files may omit auth_mode (an API key then selects API key mode)
+    # and tokens.account_id (the ID token carries it).
+    $isObject = $source -is [Management.Automation.PSCustomObject]
+    $tokens = if ($isObject) { Get-JsonProperty $source 'tokens' $null } else { $null }
+    $authMode = if ($isObject) { Get-JsonProperty $source 'auth_mode' $null } else { $null }
+    $apiKey = if ($isObject) { Get-JsonProperty $source 'OPENAI_API_KEY' $null } else { $null }
+    $tokensAreObject = $tokens -is [Management.Automation.PSCustomObject]
+    $accessToken = if ($tokensAreObject) { Get-JsonProperty $tokens 'access_token' $null } else { $null }
+    $refreshToken = if ($tokensAreObject) { Get-JsonProperty $tokens 'refresh_token' $null } else { $null }
+    $accountId = if ($tokensAreObject) { Get-JsonProperty $tokens 'account_id' $null } else { $null }
+    $idToken = if ($tokensAreObject) { Get-JsonProperty $tokens 'id_token' $null } else { $null }
+    $modeIsChatGpt = if ($null -ne $authMode) {
+        $authMode -is [string] -and ($authMode -ceq 'chatgpt' -or $authMode -ceq 'chatgptAuthTokens')
+    } else { $null -eq $apiKey -or ($apiKey -is [string] -and $apiKey.Length -eq 0) }
+    $valid = $isObject -and $modeIsChatGpt -and $tokensAreObject -and
+        $accessToken -is [string] -and $accessToken.Length -gt 0 -and
+        $refreshToken -is [string] -and $refreshToken.Length -gt 0 -and
+        ($null -eq $accountId -or $accountId -is [string]) -and
+        ($null -eq $idToken -or $idToken -is [string])
     return [pscustomobject]@{ Valid = [bool] $valid; Raw = $raw; Source = $source }
 }
 
@@ -869,8 +963,10 @@ function Sync-Session {
         $refreshToken = if ($refreshTokenValue -is [string]) { $refreshTokenValue } else { '' }
         $accountId = if ($accountIdValue -is [string]) { $accountIdValue } else { '' }
         $idToken = [string] (Get-JsonProperty $tokens 'id_token' '')
+        if (-not $accountId) { $accountId = [string] (Get-JsonProperty (Get-IdTokenAuthClaims $idToken) 'chatgpt_account_id' '') }
         $email = Get-SafeEmailFromIdToken $idToken
-        $sourceRefresh = [string] (Get-JsonProperty $source 'last_refresh' '')
+        $sourceRefresh = Get-JsonStringField $sourceRaw $source 'last_refresh'
+        $sourceIdentity = Get-ManagedIdentityKey $accountId $idToken $email
         $sourceFingerprint = Get-TextFingerprint $sourceRaw
         $candidate = [ordered]@{
             type = 'codex'
@@ -890,13 +986,14 @@ function Sync-Session {
             catch { $currentFingerprint = 'unreadable' }
             if ($currentFingerprint -ne $sourceFingerprint) { continue }
 
-            $previousAccount = ''
+            $previousIdentity = ''
             $shouldWrite = $true
             if (Test-Path -LiteralPath $bridgeAuthFile -PathType Leaf) {
                 try {
-                    $existing = Get-Content -LiteralPath $bridgeAuthFile -Raw | ConvertFrom-Json
-                    $previousAccount = [string] $existing.account_id
-                    $existingRefresh = [string] $existing.last_refresh
+                    $existingRaw = [IO.File]::ReadAllText($bridgeAuthFile)
+                    $existing = $existingRaw | ConvertFrom-Json
+                    $previousIdentity = Get-ManagedIdentityKey ([string] (Get-JsonProperty $existing 'account_id' '')) ([string] (Get-JsonProperty $existing 'id_token' '')) ([string] (Get-JsonProperty $existing 'email' ''))
+                    $existingRefresh = Get-JsonStringField $existingRaw $existing 'last_refresh'
                     $existingDisabled = $null -ne $existing.PSObject.Properties['disabled'] -and [bool] $existing.disabled
                     $existingExpired = $null -ne $existing.PSObject.Properties['expired'] -and [bool] $existing.expired
                     $existingEmail = [string] (Get-JsonProperty $existing 'email' '')
@@ -917,7 +1014,7 @@ function Sync-Session {
                 [Claudex.CredentialSyncCleanup]::TrackTemporary($script:sessionTemporary)
                 [IO.File]::WriteAllText($script:sessionTemporary, (($candidate | ConvertTo-Json -Compress) + "`n"), $utf8)
                 Protect-PrivatePath $script:sessionTemporary $false
-                if (-not $previousAccount -or $previousAccount -ne $accountId) { Clear-AccountScopedState }
+                if (-not $previousIdentity -or $previousIdentity -ne $sourceIdentity) { Clear-AccountScopedState }
                 Move-Item -LiteralPath $script:sessionTemporary -Destination $bridgeAuthFile -Force
                 $script:sessionTemporary = ''
                 [Claudex.CredentialSyncCleanup]::ClearTemporaryTracking()
@@ -1036,6 +1133,9 @@ function Watch-Session {
         [IO.File]::WriteAllText($env:CLAUDEX_AUTH_WATCH_READY_FILE, "ready`n", $utf8)
     }
     $emptyPolls = 0
+    $failedFingerprint = ''
+    $failureBackoff = 0
+    $retryAfter = [DateTime]::MinValue
     while ($true) {
         if (Test-WatchParentCurrent) { $emptyPolls = 0 }
         elseif ($BackgroundWatch) {
@@ -1049,13 +1149,28 @@ function Watch-Session {
         Start-Sleep -Seconds $interval
         $next = Get-AuthFingerprint
         if ($next -eq $fingerprint) { continue }
+        # The same rejected content is retried only with exponential backoff;
+        # a different content is synchronized at the next poll.
+        if ($next -eq $failedFingerprint -and [DateTime]::UtcNow -lt $retryAfter) { continue }
+        $synchronized = $false
         try {
             $result = Sync-Session
             if ($result -eq 0 -and $script:lastSessionSyncFingerprint) {
                 $fingerprint = $script:lastSessionSyncFingerprint
-            } elseif ($next -eq 'missing') { $fingerprint = $next }
-        } catch {
-            if ($next -eq 'missing') { $fingerprint = $next }
+                $synchronized = $true
+            }
+        } catch { }
+        if ($synchronized -or $next -eq 'missing') {
+            # A missing source has already cleared the bridge. Wait quietly
+            # for the next login.
+            if (-not $synchronized) { $fingerprint = $next }
+            $failedFingerprint = ''
+            $failureBackoff = 0
+        } else {
+            $failureBackoff = if ($next -eq $failedFingerprint) { $failureBackoff * 2 } else { $interval * 2 }
+            if ($failureBackoff -gt 60) { $failureBackoff = 60 }
+            $failedFingerprint = $next
+            $retryAfter = [DateTime]::UtcNow.AddSeconds($failureBackoff)
         }
     }
     if ($env:CLAUDEX_TEST_MODE -eq '1' -and $env:CLAUDEX_TEST_AUTH_WATCH_EXIT_FILE) {
