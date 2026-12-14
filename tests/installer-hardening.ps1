@@ -31,6 +31,17 @@ $managedVariables = @(
 $savedEnvironment = @{}
 foreach ($name in $managedVariables) { $savedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
 $originalPath = $env:PATH
+# Seed a private module analysis cache from the caller's (see test.ps1).
+$moduleAnalysisCache = ''
+$moduleAnalysisCacheSource = $env:PSModuleAnalysisCachePath
+if (-not $moduleAnalysisCacheSource) {
+    $localApplicationData = [Environment]::GetFolderPath('LocalApplicationData')
+    if ($localApplicationData) { $moduleAnalysisCacheSource = Join-Path $localApplicationData 'Microsoft\Windows\PowerShell\ModuleAnalysisCache' }
+}
+if ($moduleAnalysisCacheSource -and (Test-Path -LiteralPath $moduleAnalysisCacheSource -PathType Leaf)) {
+    $moduleAnalysisCache = Join-Path $temporary 'ModuleAnalysisCache'
+    Copy-Item -LiteralPath $moduleAnalysisCacheSource -Destination $moduleAnalysisCache
+}
 
 [IO.File]::WriteAllText((Join-Path $fakeBin 'codex.cmd'), "@exit /b 0`r`n", $utf8)
 [IO.File]::WriteAllText((Join-Path $fakeBin 'codex.ps1'), "exit 0`r`n", $utf8)
@@ -63,8 +74,9 @@ function Use-InstallHome([string] $Name, [string] $Path = '') {
     $env:CLAUDEX_TEST_USER_ENVIRONMENT_KEY = $environmentKey
     # With USERPROFILE overridden, Windows PowerShell resolves the local
     # application data folder to an empty path and would write its module
-    # analysis cache into the current directory.
-    $env:PSModuleAnalysisCachePath = Join-Path $temporary 'ModuleAnalysisCache'
+    # analysis cache into the current directory. A path without a cache slows
+    # every child shell, so only a seeded copy is used.
+    if ($moduleAnalysisCache) { $env:PSModuleAnalysisCachePath = $moduleAnalysisCache }
     $env:PATH = if ($Path) { $Path } else { $fakeBin + [IO.Path]::PathSeparator + $originalPath }
     return $env:CLAUDEX_CONFIG_DIR
 }

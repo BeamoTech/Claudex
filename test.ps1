@@ -59,9 +59,21 @@ function Remove-TestPathWithRetry([string] $Path, [int] $TimeoutMilliseconds = 5
 $testUserEnvironmentKey = "Software\ClaudexTest\Environment-$([guid]::NewGuid().ToString('N'))"
 # With USERPROFILE pointed at a fake home, Windows PowerShell resolves the local
 # application data folder to an empty path, so child shells would write their
-# module analysis cache into the current directory (the repository root).
+# module analysis cache into the current directory (the repository root). Give
+# them a private copy of the existing cache instead. A cache path that holds no
+# cache adds about two seconds to every child shell, which defeats the timing
+# windows of the lock race tests, so without a cache to copy keep the default.
 $savedModuleAnalysisCachePath = $env:PSModuleAnalysisCachePath
-$env:PSModuleAnalysisCachePath = Join-Path $temporary 'ModuleAnalysisCache'
+$moduleAnalysisCacheSource = $env:PSModuleAnalysisCachePath
+if (-not $moduleAnalysisCacheSource) {
+    $localApplicationData = [Environment]::GetFolderPath('LocalApplicationData')
+    if ($localApplicationData) { $moduleAnalysisCacheSource = Join-Path $localApplicationData 'Microsoft\Windows\PowerShell\ModuleAnalysisCache' }
+}
+if ($moduleAnalysisCacheSource -and (Test-Path -LiteralPath $moduleAnalysisCacheSource -PathType Leaf)) {
+    [IO.Directory]::CreateDirectory($temporary) | Out-Null
+    Copy-Item -LiteralPath $moduleAnalysisCacheSource -Destination (Join-Path $temporary 'ModuleAnalysisCache')
+    $env:PSModuleAnalysisCachePath = Join-Path $temporary 'ModuleAnalysisCache'
+}
 $env:CLAUDEX_TEST_USER_ENVIRONMENT_KEY = $testUserEnvironmentKey
 if ($isWindowsPlatform) {
     $seededEnvironmentKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($testUserEnvironmentKey)

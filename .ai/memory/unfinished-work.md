@@ -5,7 +5,7 @@ claim against current source before acting on it.
 
 ## CLX-2026-12-14-03: installer hardening (child branch)
 
-- Status: source work committed locally; final verification in progress
+- Status: complete locally; awaiting parent review and merge
 - Date/author: 2026-12-14, Claude Code implementation subagent for the
   repository owner
 - Repo/branch: BeamoTech/Claudex, `t3/installer-hardening` from `322085a`
@@ -26,18 +26,17 @@ claim against current source before acting on it.
   from `test.ps1` (open under CLX-2026-12-14-01). Cause: with USERPROFILE
   overridden, Windows PowerShell 5.1 resolves the local application data
   folder to an empty path; the suites now set `PSModuleAnalysisCachePath`.
-- Remaining acceptance criteria: full `./test.ps1` (Windows PowerShell 5.1,
-  normal clone) and full `./test.sh` (WSL clone) pass on the final head;
-  parent reviews and merges.
+- Verified locally: full `./test.ps1` (Windows PowerShell 5.1, normal clone)
+  and full `./test.sh` (WSL Ubuntu clone) pass; focused suites, `npm test`,
+  docs lint, `bash -n` and `git diff --check` pass.
+- Remaining acceptance criteria: parent reviews and merges.
 - Next action: parent reviews and merges `t3/installer-hardening`.
-- Flaky, preexisting: `usage-refresh-lock-release-race` in
-  `tests/helper-audit-regressions.ps1` failed 2 of 4 Windows PowerShell 5.1
-  runs ("contender restored the releasing owner's barrier" once, "refresh
-  failed (A 1, B 0)" once). `usage-limit.ps1` and that test are unchanged
-  from `322085a`. The test ignores whether `Wait-TestPath $contended`
-  timed out, so a contender that took the released lock without contention
-  is read as a restored barrier. Next action: the usage helper owner makes the
-  case wait for contention before judging, then reruns it in a loop.
+- Found and fixed during verification: pointing `PSModuleAnalysisCachePath`
+  at an empty path (first ModuleAnalysisCache fix) added about two seconds to
+  every child Windows PowerShell 5.1 shell, past the 2 second release grace of
+  `usage-refresh-lock-release-race`, which then failed in 4 of 4 full runs
+  while `322085a` passed. The suites now seed a private copy of the existing
+  cache and otherwise keep the default.
 - Not run: hosted CI matrix, including macOS (BSD `ln`, `stat`, `mv`) and
   ARM64 paths of the new lock and Node pin; it runs on the PR.
 
