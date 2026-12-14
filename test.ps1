@@ -65,6 +65,7 @@ if ($isWindowsPlatform) {
 }
 try {
     & (Join-Path $root 'tests/bootstrap-windows.test.ps1')
+    & (Join-Path $root 'tests/installer-hardening.ps1')
     & (Join-Path $root 'tests/windows-private-acl.test.ps1')
     & (Join-Path $root 'tests/proxy-recovery-powershell.test.ps1')
     & (Join-Path $root 'tests/helper-audit-regressions.ps1')

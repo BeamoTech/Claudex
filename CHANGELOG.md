@@ -22,11 +22,24 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
   `--model gpt-5.6-*` fails with the successor named.
 - Upgraded the verified CLIProxyAPI dependency to 8.1.27 with independently
   hashed macOS, Linux, and Windows x64 and ARM64 assets.
+- Pinned the fallback Node.js runtime to 22.24.0 with SHA-256 digests for every
+  macOS, Linux, and Windows archive the installers download, instead of
+  trusting a checksum file served from the same moving location as the archive.
 
 ### Fixed
 
 - Kept private Windows state repair working for non elevated users whose files
   already carry a protected access list.
+- Kept only the newest five installer backup generations after a successful
+  reinstall instead of letting them accumulate without bound.
+- Stopped a second installer from deleting a newer live install lock when both
+  judged the same abandoned lock stale. A stale lock is now removed only when it
+  is exactly the lock that was judged stale.
+- Made a Unix rollback rename each previous file into place, so restoring a
+  running compatibility service no longer fails with a busy text file.
+- Refused a Claude Code installer download on Windows whose redirects left
+  HTTPS, and named the failing step when the Claude Code installer cannot be
+  downloaded or exits with an error.
 - Stopped the status line from showing the plan label after the model was
   switched away from the plan pair.
 - Refreshed the managed compatibility service during archive self updates so a

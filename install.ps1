@@ -17,6 +17,10 @@ function Get-AbsoluteInstallDirectory([string] $Value, [string] $VariableName) {
 
 $root = $PSScriptRoot
 $proxyVersion = '8.1.27'
+# Managed Node.js fallback: an exact release with SHA-256 digests pinned in
+# Install-ManagedNode for every archive this installer can download.
+$managedNodeVersion = '22.24.0'
+$installBackupGenerations = 5
 $requestedBinDir = if ($env:CLAUDEX_BIN_DIR) { $env:CLAUDEX_BIN_DIR } else { Join-Path $env:USERPROFILE '.local\bin' }
 $requestedConfigDir = if ($env:CLAUDEX_CONFIG_DIR) { $env:CLAUDEX_CONFIG_DIR } else { Join-Path $env:USERPROFILE '.config\claudex' }
 $binDir = Get-AbsoluteInstallDirectory $requestedBinDir 'CLAUDEX_BIN_DIR'
@@ -37,6 +41,7 @@ $selfUpdateTarget = Join-Path $configDir 'self-update.ps1'
 $installReceiptTarget = Join-Path $configDir 'install.json'
 $proxyConfigTarget = Join-Path $configDir 'cliproxyapi.yaml'
 $runDir = Join-Path $configDir 'run'
+$installLockPath = Join-Path $runDir 'install.lock'
 $usageCacheDir = Join-Path $configDir 'usage-cache'
 $launcherTarget = Join-Path $binDir 'claudex.ps1'
 $cmdTarget = Join-Path $binDir 'claudex.cmd'
@@ -236,19 +241,47 @@ function Test-TransientDownloadFailure($ErrorRecord) {
     return $null -eq $response
 }
 
-function Receive-FileWithRetry([string] $Uri, [string] $Destination, [int] $TimeoutSeconds = 180) {
+function Get-ResponseUri($Response) {
+    if ($null -eq $Response) { return $null }
+    $base = $Response.PSObject.Properties['BaseResponse']
+    if ($null -eq $base -or $null -eq $base.Value) { return $null }
+    # Windows PowerShell exposes HttpWebResponse.ResponseUri; PowerShell 7
+    # exposes the final request of HttpResponseMessage.
+    $responseUri = $base.Value.PSObject.Properties['ResponseUri']
+    if ($null -ne $responseUri -and $null -ne $responseUri.Value) { return [Uri] $responseUri.Value }
+    $requestMessage = $base.Value.PSObject.Properties['RequestMessage']
+    if ($null -ne $requestMessage -and $null -ne $requestMessage.Value) {
+        $requestUri = $requestMessage.Value.PSObject.Properties['RequestUri']
+        if ($null -ne $requestUri -and $null -ne $requestUri.Value) { return [Uri] $requestUri.Value }
+    }
+    return $null
+}
+
+function Receive-FileWithRetry([string] $Uri, [string] $Destination, [int] $TimeoutSeconds = 180, [switch] $RequireHttps) {
     $lastError = $null
     for ($attempt = 1; $attempt -le 4; $attempt++) {
         Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
+        $response = $null
         try {
-            Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $Destination -TimeoutSec $TimeoutSeconds
-            Protect-PrivatePath $Destination $false
-            return
+            if ($RequireHttps) { $response = Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $Destination -TimeoutSec $TimeoutSeconds -PassThru }
+            else { Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $Destination -TimeoutSec $TimeoutSeconds }
         } catch {
             $lastError = $_
             if ($attempt -eq 4 -or -not (Test-TransientDownloadFailure $_)) { throw }
             Start-Sleep -Seconds ([Math]::Pow(2, $attempt - 1))
+            continue
         }
+        if ($RequireHttps) {
+            # Invoke-WebRequest follows redirects; refuse any download whose
+            # final hop left HTTPS.
+            $finalUri = Get-ResponseUri $response
+            if ($null -eq $finalUri -or $finalUri.Scheme -ne [Uri]::UriSchemeHttps) {
+                Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
+                throw "the download from $Uri did not stay on HTTPS"
+            }
+        }
+        Protect-PrivatePath $Destination $false
+        return
     }
     throw $lastError
 }
@@ -308,11 +341,14 @@ function Add-ProcessPathFirst([string] $Directory) {
 
 function Install-ManagedNode {
     $architecture = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
+    # Digests of the official nodejs.org archives, hashed independently from
+    # the downloaded files and matched against the signed SHASUMS256.txt.
     switch ($architecture) {
-        'x64' { $arch = 'x64' }
-        'arm64' { $arch = 'arm64' }
+        'x64' { $nodeArch = 'x64'; $nodeSha256 = '4263b6f719b291ceec663d4416100e745429f3981e76eb97d362409e635e3366' }
+        'arm64' { $nodeArch = 'arm64'; $nodeSha256 = '05f458a6f16a9f035b1ee8e007416892b081fc3e3ce89f8f60feba99a8efae61' }
         default { Fail "Node.js 18 or newer is unavailable for Windows/$architecture" }
     }
+    $arch = $nodeArch
     $temporary = Join-Path $configDir ('.node-install-' + [guid]::NewGuid().ToString('N'))
     Ensure-PrivateDirectory $temporary
     try {
@@ -325,21 +361,14 @@ function Install-ManagedNode {
             $extracted = Join-Path $temporary 'node-v22-test-win'
             Copy-Item -LiteralPath $source -Destination $extracted -Recurse
         } else {
-            $baseUrl = 'https://nodejs.org/dist/latest-v22.x'
-            $checksums = Join-Path $temporary 'SHASUMS256.txt'
-            Receive-FileWithRetry "$baseUrl/SHASUMS256.txt" $checksums 180
-            $archivePattern = '^([0-9A-Fa-f]{64})\s+(node-v\d+\.\d+\.\d+-win-' + [regex]::Escape($arch) + '\.zip)$'
-            $archiveMatches = @([IO.File]::ReadAllLines($checksums) | ForEach-Object {
-                if ($_ -match $archivePattern) {
-                    [pscustomobject]@{ Digest = $Matches[1].ToLowerInvariant(); Name = $Matches[2] }
-                }
-            })
-            if ($archiveMatches.Count -ne 1) { Fail 'official Node.js checksums did not contain one supported Windows archive' }
-            $archiveName = $archiveMatches[0].Name
+            $archiveName = "node-v$managedNodeVersion-win-$arch.zip"
             $archive = Join-Path $temporary $archiveName
-            Receive-FileWithRetry "$baseUrl/$archiveName" $archive 300
+            [Console]::WriteLine("Downloading verified Node.js $managedNodeVersion for Windows/$arch...")
+            $nodeUri = "https://nodejs.org/dist/v$managedNodeVersion/$archiveName"
+            try { Receive-FileWithRetry $nodeUri $archive 300 -RequireHttps }
+            catch { Fail "could not download Node.js $managedNodeVersion from ${nodeUri}: $($_.Exception.Message)" }
             $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($actual -cne $archiveMatches[0].Digest) { Fail 'official Node.js archive checksum mismatch' }
+            if ($actual -cne $nodeSha256) { Fail "official Node.js archive checksum mismatch for $archiveName" }
             Expand-Archive -LiteralPath $archive -DestinationPath $temporary
             $extracted = Join-Path $temporary $archiveName.Substring(0, $archiveName.Length - 4)
         }
@@ -434,40 +463,147 @@ function Install-CodexCli {
     if (-not (Get-Command codex -ErrorAction SilentlyContinue)) { Fail "Codex CLI was installed but 'codex' was not found in $($script:codexInstalledBinDir)" }
 }
 
+function Invoke-InstallLockTestPause([string] $Stage) {
+    if ($env:CLAUDEX_TEST_MODE -ne '1') { return }
+    $readyFile = [Environment]::GetEnvironmentVariable("CLAUDEX_TEST_INSTALL_LOCK_$($Stage)_READY", 'Process')
+    $continueFile = [Environment]::GetEnvironmentVariable("CLAUDEX_TEST_INSTALL_LOCK_$($Stage)_CONTINUE", 'Process')
+    if (-not $readyFile -or (Test-Path -LiteralPath $readyFile)) { return }
+    [IO.File]::WriteAllText($readyFile, '')
+    if (-not $continueFile) { return }
+    while (-not (Test-Path -LiteralPath $continueFile)) { Start-Sleep -Milliseconds 20 }
+}
+
+# The install lock is run\install.lock with an owner.json record. A stale lock
+# is reclaimed by renaming it to a unique install.lock.quarantine.* barrier and
+# checking that the barrier holds exactly the owner record judged stale. A live
+# lock taken by mistake is renamed back; Directory.Move never replaces or
+# descends into an existing lock. While any barrier exists no installer
+# acquires the lock, and an installer that published its lock while one
+# appeared withdraws it.
 function Read-InstallLockOwner([string] $LockPath) {
     $ownerPath = Join-Path $LockPath 'owner.json'
-    try { return Get-Content -LiteralPath $ownerPath -Raw | ConvertFrom-Json } catch { return $null }
+    try { return Get-Content -LiteralPath $ownerPath -Raw -ErrorAction Stop | ConvertFrom-Json } catch { return $null }
+}
+
+function Get-InstallLockOwnerField($Owner, [string] $Name) {
+    if ($null -eq $Owner) { return '' }
+    $property = $Owner.PSObject.Properties[$Name]
+    if ($null -eq $property -or $null -eq $property.Value) { return '' }
+    return [string] $property.Value
+}
+
+function Test-InstallLockOwnerAlive($Owner) {
+    $ownerPid = 0
+    if (-not [int]::TryParse((Get-InstallLockOwnerField $Owner 'pid'), [ref] $ownerPid) -or $ownerPid -le 0) { return $false }
+    return $null -ne (Get-Process -Id $ownerPid -ErrorAction SilentlyContinue)
+}
+
+function Test-InstallLockOwnerIsSelf($Owner) {
+    return $script:installLockNonce -and (Get-InstallLockOwnerField $Owner 'nonce') -ceq $script:installLockNonce -and
+        (Get-InstallLockOwnerField $Owner 'pid') -eq [string] $PID
+}
+
+function Get-InstallLockAgeSeconds([string] $Path) {
+    try { return ([DateTime]::UtcNow - [IO.Directory]::GetLastWriteTimeUtc($Path)).TotalSeconds } catch { return 0 }
+}
+
+function Get-InstallLockBarriers {
+    return @(Get-ChildItem -LiteralPath (Split-Path $installLockPath -Parent) -Force -Filter 'install.lock.quarantine.*' -ErrorAction SilentlyContinue)
+}
+
+function New-InstallLockQuarantine([string] $Purpose) {
+    return "$installLockPath.quarantine.$Purpose.$PID.$([guid]::NewGuid().ToString('N'))"
+}
+
+function Restore-InstallLockBarrier([string] $Barrier, [int] $Attempts = 250) {
+    for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
+        if (-not (Test-Path -LiteralPath $Barrier)) { return $true }
+        try { [IO.Directory]::Move($Barrier, $installLockPath); return $true } catch { }
+        if ($attempt -lt $Attempts) { Start-Sleep -Milliseconds 20 }
+    }
+    return $false
+}
+
+function Remove-InstallLockDirectory([string] $Path) {
+    Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+function Recover-InstallLockBarriers {
+    foreach ($barrier in Get-InstallLockBarriers) {
+        $owner = Read-InstallLockOwner $barrier.FullName
+        if (Test-InstallLockOwnerIsSelf $owner) { continue }
+        if (Test-InstallLockOwnerAlive $owner) { [void] (Restore-InstallLockBarrier $barrier.FullName 1) }
+        elseif ((Get-InstallLockAgeSeconds $barrier.FullName) -ge 2) { Remove-InstallLockDirectory $barrier.FullName }
+    }
+}
+
+# Renames the canonical lock aside and removes it only when it still carries
+# the owner record that was judged stale.
+function Invoke-InstallLockReclaim([string] $ExpectedNonce, [string] $ExpectedPid) {
+    $quarantine = New-InstallLockQuarantine 'stale'
+    try { [IO.Directory]::Move($installLockPath, $quarantine) } catch { return }
+    $moved = Read-InstallLockOwner $quarantine
+    if ((Get-InstallLockOwnerField $moved 'nonce') -ceq $ExpectedNonce -and (Get-InstallLockOwnerField $moved 'pid') -ceq $ExpectedPid -and
+        -not (Test-InstallLockOwnerAlive $moved) -and (Get-InstallLockAgeSeconds $quarantine) -ge 2) {
+        Remove-InstallLockDirectory $quarantine
+        return
+    }
+    [void] (Restore-InstallLockBarrier $quarantine)
+}
+
+# Removes this installer's own lock, wherever a reclaimer may have moved it.
+function Remove-OwnInstallLock {
+    $candidates = @($installLockPath) + @(Get-InstallLockBarriers | ForEach-Object { $_.FullName })
+    foreach ($candidate in $candidates) {
+        if (-not (Test-InstallLockOwnerIsSelf (Read-InstallLockOwner $candidate))) { continue }
+        $quarantine = New-InstallLockQuarantine 'release'
+        try { [IO.Directory]::Move($candidate, $quarantine) } catch { continue }
+        if (Test-InstallLockOwnerIsSelf (Read-InstallLockOwner $quarantine)) { Remove-InstallLockDirectory $quarantine }
+        elseif ($candidate -eq $installLockPath) { [void] (Restore-InstallLockBarrier $quarantine) }
+        else { try { [IO.Directory]::Move($quarantine, $candidate) } catch { } }
+    }
 }
 
 function Acquire-InstallLock {
-    $lockPath = Join-Path $configDir 'run\install.lock'
-    Ensure-PrivateDirectory (Split-Path $lockPath -Parent)
+    Ensure-PrivateDirectory (Split-Path $installLockPath -Parent)
+    $script:installLockNonce = [guid]::NewGuid().ToString('N')
     $deadline = [DateTime]::UtcNow.AddMinutes(5)
     while ([DateTime]::UtcNow -lt $deadline) {
-        try {
-            [IO.Directory]::CreateDirectory($lockPath) | Out-Null
-            Protect-PrivatePath $lockPath $true
-            # CreateDirectory succeeds for an existing directory, so ownership is
-            # acquired only when owner.json can be created atomically.
-            $ownerPath = Join-Path $lockPath 'owner.json'
-            $stream = New-Object IO.FileStream($ownerPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        Recover-InstallLockBarriers
+        if (@(Get-InstallLockBarriers).Count -gt 0) { Start-Sleep -Milliseconds 100; continue }
+        if (-not (Test-InstallLockOwnerIsSelf (Read-InstallLockOwner $installLockPath))) {
             try {
-                $script:installLockNonce = [guid]::NewGuid().ToString('N')
-                $bytes = $utf8.GetBytes((@{ pid = $PID; nonce = $script:installLockNonce; startedAt = [DateTime]::UtcNow.ToString('o') } | ConvertTo-Json -Compress) + "`n")
-                $stream.Write($bytes, 0, $bytes.Length)
-            } finally { $stream.Dispose() }
-            Protect-PrivatePath $ownerPath $false
-            $script:installLockOwned = $true
-            return
-        } catch [IO.IOException] { }
+                [IO.Directory]::CreateDirectory($installLockPath) | Out-Null
+                Protect-PrivatePath $installLockPath $true
+                # CreateDirectory succeeds for an existing directory, so ownership
+                # is published only when owner.json can be created atomically.
+                $ownerPath = Join-Path $installLockPath 'owner.json'
+                $stream = New-Object IO.FileStream($ownerPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+                try {
+                    $bytes = $utf8.GetBytes((@{ pid = $PID; nonce = $script:installLockNonce; startedAt = [DateTime]::UtcNow.ToString('o') } | ConvertTo-Json -Compress) + "`n")
+                    $stream.Write($bytes, 0, $bytes.Length)
+                } finally { $stream.Dispose() }
+                Protect-PrivatePath $ownerPath $false
+            } catch [IO.IOException], [UnauthorizedAccessException], [Management.Automation.ItemNotFoundException] { }
+        }
+        if (Test-InstallLockOwnerIsSelf (Read-InstallLockOwner $installLockPath)) {
+            # A reclaimer may have moved a live lock aside just before this one
+            # was published. Its barrier must be resolved before anyone proceeds.
+            if (@(Get-InstallLockBarriers).Count -eq 0) {
+                $script:installLockOwned = $true
+                Invoke-InstallLockTestPause 'HELD'
+                return
+            }
+            Remove-OwnInstallLock
+            Start-Sleep -Milliseconds 100
+            continue
+        }
 
-        $owner = Read-InstallLockOwner $lockPath
-        $age = try { [DateTime]::UtcNow - (Get-Item -LiteralPath $lockPath).LastWriteTimeUtc } catch { [TimeSpan]::Zero }
-        $alive = $false
-        if ($owner -and [int] $owner.pid -gt 0) { $alive = $null -ne (Get-Process -Id ([int] $owner.pid) -ErrorAction SilentlyContinue) }
-        if ($age.TotalSeconds -ge 2 -and -not $alive) {
-            $quarantine = "$lockPath.stale.$PID.$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())"
-            try { Move-Item -LiteralPath $lockPath -Destination $quarantine -ErrorAction Stop; Remove-Item -LiteralPath $quarantine -Recurse -Force; continue } catch { }
+        $owner = Read-InstallLockOwner $installLockPath
+        if ((Test-Path -LiteralPath $installLockPath -PathType Container) -and (Get-InstallLockAgeSeconds $installLockPath) -ge 2 -and
+            -not (Test-InstallLockOwnerAlive $owner)) {
+            Invoke-InstallLockTestPause 'RECLAIM'
+            Invoke-InstallLockReclaim (Get-InstallLockOwnerField $owner 'nonce') (Get-InstallLockOwnerField $owner 'pid')
         }
         Start-Sleep -Milliseconds 100
     }
@@ -476,11 +612,7 @@ function Acquire-InstallLock {
 
 function Release-InstallLock {
     if (-not $script:installLockOwned) { return }
-    $lockPath = Join-Path $configDir 'run\install.lock'
-    $owner = Read-InstallLockOwner $lockPath
-    if ($owner -and [string] $owner.nonce -eq $script:installLockNonce -and [int] $owner.pid -eq $PID) {
-        Remove-Item -LiteralPath $lockPath -Recurse -Force -ErrorAction SilentlyContinue
-    }
+    Remove-OwnInstallLock
     $script:installLockOwned = $false
 }
 
@@ -601,6 +733,21 @@ function Recover-IncompleteInstallTransactions([string[]] $ManagedPaths) {
     if ($recovered) { [Console]::WriteLine('Recovered the previous interrupted Claudex installation before continuing.') }
 }
 
+# Keep the newest $installBackupGenerations backup generations. Only directories
+# carrying the installer's own generation name are considered (never links or
+# junctions), and the generation written by this installation is always kept.
+function Remove-OldInstallBackups([string] $Current) {
+    $currentName = Split-Path $Current -Leaf
+    $older = @(Get-ChildItem -LiteralPath (Split-Path $Current -Parent) -Directory -Force -ErrorAction SilentlyContinue | Where-Object {
+        $_.Name -cmatch '^install-\d{8}-\d{6}-\d+$' -and $_.Name -cne $currentName -and
+            -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)
+    } | Sort-Object -Property Name -Descending)
+    for ($index = $installBackupGenerations - 1; $index -lt $older.Count; $index++) {
+        try { Remove-Item -LiteralPath $older[$index].FullName -Recurse -Force -ErrorAction Stop }
+        catch { [Console]::Error.WriteLine("install.ps1: could not remove the old backup $($older[$index].FullName): $($_.Exception.Message)") }
+    }
+}
+
 function Complete-InstallTransaction {
     if ($null -eq $script:installTransaction) { return }
     $transaction = $script:installTransaction
@@ -610,6 +757,7 @@ function Complete-InstallTransaction {
         Move-Item -LiteralPath $transaction.Root -Destination $backupDir
         Protect-PrivatePath $backupDir $true
         [Console]::WriteLine("Backed up the previous managed files to $backupDir")
+        Remove-OldInstallBackups $backupDir
     } else {
         Remove-Item -LiteralPath $transaction.Root -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -737,7 +885,10 @@ if (-not $skipDependencies) {
         Ensure-PrivateDirectory $installerDirectory
         $installer = Join-Path $installerDirectory 'install.ps1'
         try {
-            Receive-FileWithRetry 'https://claude.ai/install.ps1' $installer 180
+            # Fetched only over HTTPS from the official host; see
+            # docs/installation.md for why this tracks the latest release.
+            try { Receive-FileWithRetry 'https://claude.ai/install.ps1' $installer 180 -RequireHttps }
+            catch { Fail "could not download Claude Code's native installer from https://claude.ai/install.ps1: $($_.Exception.Message)" }
             & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File $installer
             if ($LASTEXITCODE -ne 0) { Fail "Claude Code's native installer failed with exit code $LASTEXITCODE" }
         } finally { Remove-Item -LiteralPath $installerDirectory -Recurse -Force -ErrorAction SilentlyContinue }

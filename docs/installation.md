@@ -23,11 +23,12 @@ jobs; see the [platform evidence table](../README.md#supported-platforms).
 
 The Unix installer also needs `curl`, `tar`, and a supported package manager if
 `jq`, Node.js, or npm is missing. On legacy Linux distributions whose stock
-repository is below Node.js 18, it installs a checksum verified official Node.js
-22 LTS runtime under the private Claudex config directory. The Windows installer uses built in PowerShell
-download and archive commands and can install Node.js through WinGet,
-Chocolatey, or Scoop. Codex CLI is installed from OpenAI's official
-`@openai/codex` npm package.
+repository is below Node.js 18, it installs the official Node.js 22.24.0 LTS
+runtime under the private Claudex config directory after checking it against a
+SHA-256 digest pinned in the installer. The Windows installer uses built in
+PowerShell download and archive commands, can install Node.js through WinGet,
+Chocolatey, or Scoop, and falls back to the same pinned Node.js release. Codex
+CLI is installed from OpenAI's official `@openai/codex` npm package.
 
 ## Download
 
@@ -104,8 +105,9 @@ missing.
 The installer:
 
 1. checks required commands and installs `jq`, Node.js, and npm when needed,
-   falling back to a checksum verified private Node.js 22 runtime when the
-   platform package manager is unavailable, unprivileged, or unsuccessful;
+   falling back to a private Node.js 22.24.0 runtime verified against a pinned
+   SHA-256 digest when the platform package manager is unavailable,
+   unprivileged, or unsuccessful;
 2. installs Codex CLI from OpenAI's official npm package and Claude Code from Anthropic's installer when missing;
 3. updates Claude Code on a best effort basis;
 4. downloads the pinned CLIProxyAPI archive and verifies its SHA-256 digest;
@@ -118,7 +120,33 @@ The installer:
 Transient Claude Code and compatibility service downloads use bounded retries
 and timeouts. Reinstalls keep a private rollback generation until every managed
 file, environment value, authentication step, and health check succeeds; a
-later failure restores the complete prior managed installation.
+later failure restores the complete prior managed installation. A restore
+renames each previous file into place, so it also succeeds while the
+compatibility service is running. Concurrent installers wait for one shared
+lock, and an abandoned lock is reclaimed only after its owner has exited.
+
+### Dependency versions
+
+Claudex pins what it executes on the request path: CLIProxyAPI and the fallback
+Node.js runtime are fixed releases verified against SHA-256 digests in both
+installers. Claude Code and Codex CLI deliberately track their latest releases
+instead. The launcher reads `claude --help` at every start and passes only
+the flags the installed Claude Code supports, and Codex CLI handles login,
+`claudex codex`, and the usage fallback, while managed model traffic goes
+through the pinned CLIProxyAPI. A pinned Claude Code or Codex release would
+age into an unsupported client without making Claudex safer.
+
+Their installation is still constrained:
+
+- Claude Code comes only from Anthropic's official installer at
+  `https://claude.ai/install.sh` or `https://claude.ai/install.ps1`. The
+  script is saved to a private temporary file, never piped into a shell, and
+  every redirect must stay on HTTPS; the Windows installer refuses a download
+  whose final address is not HTTPS. A failed download or a failing installer
+  stops the installation with the failing step named and rolls back.
+- Codex CLI comes only from the official `@openai/codex` npm package. The
+  installer does not require a minimum Codex version, because no managed
+  model request depends on the installed Codex release.
 
 If `~/.local/bin` is not on `PATH`, add it to the shell profile:
 
@@ -201,7 +229,8 @@ powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 For a release archive, download the latest archive, extract it to a new
 directory, and rerun the installer. Existing private credentials and custom
 environment entries are preserved. Replaced managed files are backed up under
-`~/.config/claudex/backups`.
+`~/.config/claudex/backups`; the newest five backup generations are kept and
+older ones are removed after a successful reinstall.
 
 The separate Claude Code update check also runs every 24 hours by default. See
 [configuration.md](configuration.md) to configure either update channel.
