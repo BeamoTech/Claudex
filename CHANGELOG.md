@@ -5,6 +5,29 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
 
 ## [Unreleased]
 
+### Fixed
+
+- Kept the caller's umask for the Unix Fableplan planner and implementer, so
+  files written in the project are no longer private to the user.
+- Passed the Fableplan task after `--`, so a task that starts with a dash is
+  never parsed as a Claude Code option, and validated the managed Unix
+  configuration before the planner runs.
+- Rejected numeric settings with leading zeros, signs, whitespace, or
+  overflowing values on both platforms instead of accepting them on Unix.
+- Rejected unmanaged `--fallback-model` values on Unix, as on Windows.
+- Kept maintenance commands such as `claudex mcp add` on the isolated Claudex
+  profile when they run from a shell inside a managed session.
+- Stopped Windows proxy recovery and `--doctor` from requiring the configured
+  default model, released the proxy startup lock after a failed recovery, and
+  normalized a trailing slash in `CLAUDEX_PROXY_URL`.
+- Applied the same exact loopback host allowlist on Windows as on Unix.
+- Restored launch only environment variables after an in process PowerShell
+  launch, suppressed the leader prompt for `--agent`, and routed
+  `ultrareview` after global options to the first party profile on Windows.
+- Passed literal percent signs to `.cmd` Claude Code shims unchanged, and
+  preserved `--` and `-name:value` arguments when PowerShell starts the
+  launcher directly.
+
 ## [1.6.4] - 2026-09-27
 
 ### Fixed
