@@ -2655,7 +2655,8 @@ process.stdout.write(JSON.stringify({
             $percentExit = $LASTEXITCODE
         } finally { $env:PATH = $savedCmdOnlyClaudePath }
         Assert-True ($percentExit -eq 0) "cmd shim launch succeeds; output=$percentOutput"
-        Assert-True ($percentOutput.Contains('--print "100% done" "%PATH%"')) "cmd shim receives literal percent arguments; output=$percentOutput"
+        # The launcher quotes every cmd argument, including option names.
+        Assert-True ($percentOutput.Contains('"--print" "100% done" "%PATH%"') -and -not $percentOutput.Contains('%%') -and -not $percentOutput.Contains('cd:~')) "cmd shim receives literal percent arguments; output=$percentOutput"
         } finally { $ErrorActionPreference = $savedDoctorErrorPreference }
     }
 
