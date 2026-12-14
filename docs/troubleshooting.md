@@ -98,6 +98,22 @@ bounded retry window. If `ConnectionRefused` persists:
 
 Do not expose the generated proxy port to the network.
 
+## Compatibility service version after an update
+
+An update installs the newly pinned compatibility service, but a service that an
+earlier release already started keeps serving open sessions until it stops.
+`claudex --doctor` reports the installed binary. To switch right away, close
+every Claudex session and stop the old service; the next `claudex` starts the
+pinned version.
+
+```bash
+pkill -x cliproxyapi
+```
+
+```powershell
+Get-Process -Name 'cliproxyapi*' -ErrorAction SilentlyContinue | Stop-Process
+```
+
 ## `jq` is missing
 
 Rerun `./install.sh`; it supports Homebrew, apt, dnf, yum, zypper, pacman, and
