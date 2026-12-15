@@ -18,18 +18,38 @@ readonly install_log="$temporary/install.log"
 failures=0
 mkdir -p "$bin" "$bootstrap_tmp"
 
+# The fake curl serves the fixture release. Every request must cap redirects
+# and keep them on HTTPS. FAKE_BOOTSTRAP_LATEST and FAKE_BOOTSTRAP_ARCHIVE_FINAL
+# replace the final URL a redirect would end on.
 cat > "$bin/curl" <<'EOF'
 #!/usr/bin/env bash
-output="" url=""
+output="" url="" write_out="" proto_redir="" max_redirs=""
 while (( $# > 0 )); do
-  case "$1" in --output) output="$2"; shift 2 ;; --write-out) shift 2 ;; -*) shift ;; *) url="$1"; shift ;; esac
+  case "$1" in
+    --output) output="$2"; shift 2 ;;
+    --write-out) write_out="$2"; shift 2 ;;
+    --proto-redir) proto_redir="$2"; shift 2 ;;
+    --max-redirs) max_redirs="$2"; shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
 done
-if [[ "$output" == /dev/null ]]; then printf '%s' 'https://github.com/BeamoTech/Claudex/releases/tag/v9.8.7'; exit 0; fi
-case "$url" in
-  https://github.com/BeamoTech/Claudex/releases/download/v9.8.7/SHA256SUMS) cp "$FAKE_BOOTSTRAP_FIXTURE/SHA256SUMS" "$output" ;;
-  https://github.com/BeamoTech/Claudex/releases/download/v9.8.7/claudex-9.8.7.tar.gz) cp "$FAKE_BOOTSTRAP_FIXTURE/archive.tar.gz" "$output" ;;
-  *) exit 22 ;;
-esac
+if [[ "$proto_redir" != '=https' || ! "$max_redirs" =~ ^[0-9]+$ ]]; then
+  printf 'fake curl: request without HTTPS redirect limits: %s\n' "$url" >&2; exit 2
+fi
+final="$url"
+if [[ "$output" == /dev/null ]]; then
+  final="${FAKE_BOOTSTRAP_LATEST:-https://github.com/BeamoTech/Claudex/releases/tag/v9.8.7}"
+else
+  case "$url" in
+    https://github.com/BeamoTech/Claudex/releases/download/v9.8.7/SHA256SUMS) cp "$FAKE_BOOTSTRAP_FIXTURE/SHA256SUMS" "$output" ;;
+    https://github.com/BeamoTech/Claudex/releases/download/v9.8.7/claudex-9.8.7.tar.gz)
+      cp "$FAKE_BOOTSTRAP_FIXTURE/archive.tar.gz" "$output"
+      final="${FAKE_BOOTSTRAP_ARCHIVE_FINAL:-https://release-assets.githubusercontent.com/github-production-release-asset/claudex-9.8.7.tar.gz}" ;;
+    *) exit 22 ;;
+  esac
+fi
+[[ "$write_out" != '%{url_effective}' ]] || printf '%s' "$final"
 EOF
 chmod +x "$bin/curl"
 
@@ -59,15 +79,18 @@ valid_sums() {
   printf '%s  %s\n' "$(sha256 "$1/archive.tar.gz")" "$archive_name" > "$1/SHA256SUMS"
 }
 
+# run_bootstrap FIXTURE [NAME=VALUE...] runs the bootstrap with extra fake
+# curl settings.
 run_bootstrap() {
+  local fixture="$1"; shift
   rm -f "$install_log"
-  PATH="$bin:/usr/bin:/bin" TMPDIR="$bootstrap_tmp" FAKE_BOOTSTRAP_FIXTURE="$1" FAKE_BOOTSTRAP_INSTALL_LOG="$install_log" \
+  env PATH="$bin:/usr/bin:/bin" TMPDIR="$bootstrap_tmp" FAKE_BOOTSTRAP_FIXTURE="$fixture" FAKE_BOOTSTRAP_INSTALL_LOG="$install_log" "$@" \
     "$root/bootstrap.sh" --login >"$temporary/bootstrap.out" 2>"$temporary/bootstrap.err"
 }
 
 expect_rejected() {
-  local name="$1" fixture="$2" expected="$3"
-  if run_bootstrap "$fixture"; then
+  local name="$1" fixture="$2" expected="$3"; shift 3
+  if run_bootstrap "$fixture" "$@"; then
     printf 'FAIL %s: bootstrap accepted the release\n' "$name" >&2; failures=$(( failures + 1 ))
   elif ! grep -F -- "Claudex bootstrap: $expected" "$temporary/bootstrap.err" >/dev/null; then
     printf "FAIL %s: missing '%s' in: %s\n" "$name" "$expected" "$(<"$temporary/bootstrap.err")" >&2; failures=$(( failures + 1 ))
@@ -87,6 +110,13 @@ else
   printf 'FAIL %s: %s\n' 'a release with a valid checksum runs its installer' "$(<"$temporary/bootstrap.err")" >&2
   failures=$(( failures + 1 ))
 fi
+
+expect_rejected 'a download redirected to a host outside the allowlist is rejected' "$fixture" \
+  'refusing redirect to non-allowlisted URL: https://downloads.example.invalid/claudex-9.8.7.tar.gz' \
+  FAKE_BOOTSTRAP_ARCHIVE_FINAL=https://downloads.example.invalid/claudex-9.8.7.tar.gz
+expect_rejected 'a latest release redirect away from the repository is rejected' "$fixture" \
+  'the latest-release redirect did not stay on the expected GitHub repository' \
+  FAKE_BOOTSTRAP_LATEST=https://github.example.invalid/BeamoTech/Claudex/releases/tag/v9.8.7
 
 fixture=$(new_fixture mismatch)
 pack_fixture "$fixture" "claudex-$version"
