@@ -118,8 +118,11 @@ write_auth() {
 # Unsigned test access token that expires the given number of seconds from
 # now. The second argument makes the token distinct.
 access_token_expiring_in() {
-  local expiry=$(( $(date +%s) + $1 ))
-  printf '%s.%s.sig' "$(b64url '{"alg":"none"}')" "$(b64url "{\"exp\":$expiry,\"marker\":\"$2\"}")"
+  # Build the claims in a variable, as id_token_for does: bash 3.2 brace
+  # expands escaped JSON inside "$(...)" at its commas, which dropped exp.
+  local expiry=$(( $(date +%s) + $1 )) claims
+  claims=$(jq -cn --argjson exp "$expiry" --arg marker "$2" '{exp: $exp, marker: $marker}')
+  printf '%s.%s.sig' "$(b64url '{"alg":"none"}')" "$(b64url "$claims")"
 }
 
 # A Codex auth.json whose access token expires the given number of seconds
