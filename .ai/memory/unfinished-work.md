@@ -3,36 +3,105 @@
 Canonical backlog for incomplete Claudex work. Newest items first. Verify each
 claim against current source before acting on it.
 
+## CLX-2026-12-14-09: automated review and labeler availability (open)
+
+- Status: open. 2026-12-14, Claude Code session for the repository owner.
+- Repo: BeamoTech/Claudex (also `BeamoTech/claudex-website` for Greptile).
+- Problem 1: Greptile has not reviewed any BeamoTech PR since 2026-12-12
+  (Claudex #39 and #40, website #2 and #3). The org installation is active
+  and not suspended; one `@greptileai review` request on #39 got no reply in
+  25 minutes. Cause unknown; no quota or billing evidence was found.
+- Problem 2: the optional labeler workflow (`pull_request_target`) fails at
+  startup on every PR run since 2026-12-14T21:23Z, the first PR after the
+  repository moved to the BeamoTech org; its last success was 2026-10-25.
+  No job is created and GitHub reports only "a workflow file issue". Checked
+  and ruled out: the file is unchanged since `32319c0`; the pinned
+  `actions/labeler` SHA exists; org and repository allow all actions with no
+  SHA pinning rule. Both org and repository default the token to read, which
+  the workflow's explicit permissions should override. Not a required check.
+- Acceptance criteria: Greptile reviews a new BeamoTech PR again, or the
+  confirmed cause is recorded; the labeler either runs on a PR or its startup
+  failure has a recorded cause and fix.
+- Next action: owner checks the Greptile dashboard (repository selection,
+  review triggers, plan status) for the BeamoTech org; then open the
+  "Pull request labeling" run on PR #40 (event `pull_request_target`,
+  conclusion `startup_failure`) and read its startup error.
+- Blockers: the Greptile dashboard needs the owner's login. Until review
+  returns, every PR needs a recorded independent review of the final diff
+  (AGENTS.md, Greptile rules).
+
+## CLX-2026-12-14-08: follow ups deferred from the 1.7.0 work (open)
+
+- Status: open. 2026-12-14, Claude Code session for the repository owner.
+  Each item was checked against `main` at `d0ada93` and is not done there.
+- Repo: BeamoTech/Claudex, `main` at `d0ada93`. No branch exists yet.
+- Engineering items (each needs a regression test on both platforms):
+  - Unix `self-update` ignores `GITHUB_TOKEN`; Windows sends it to
+    `api.github.com` (`self-update.ps1:591`). The redirect fallback covers
+    the rate limit, so this is parity, not breakage.
+  - Unix manager and installer commands run with no timeout (macOS has no
+    `timeout`), so a stuck `brew` or installer holds the update lock.
+  - Switching `CLAUDEX_AUTO_UPDATE` from notify to on waits for the next
+    interval instead of applying at the next launch.
+  - The failure backoff starts at 5 minutes on Unix (`self-update:453`) and
+    1 hour on Windows (`self-update.ps1:843`). Pick one and align both.
+  - Claude Code hashes project folder names longer than 200 characters;
+    neither launcher's resume footer finds those sessions.
+  - The Windows env reader exports names other than `CLAUDEX_*` into the
+    process, while Unix only sources them.
+  - A proxy started before an update keeps serving the old binary until it
+    stops (stopping it would break live sessions). Document this in
+    `docs/troubleshooting.md` or add a restart command.
+- Owner decisions:
+  - Register the free BeamoINT GitHub name defensively. Already published
+    updaters (1.6.4 and earlier) still reach BeamoINT URLs through GitHub's
+    rename redirect; whoever registers the name could take those URLs over.
+    It cannot be registered through the API, only by the owner in a browser.
+  - Whether to add a manual approval gate to the release workflow.
+  - Settled, not open: WinGet is declined by policy for scripted apps
+    (`microsoft/winget-pkgs` PR 403006); CODEOWNERS, MAINTAINERS and LICENSE
+    name `jallieson` (`322085a`); Claude Code and Codex CLI stay unpinned by
+    decision (`docs/installation.md`).
+- Acceptance criteria: each engineering item fixed with a regression or
+  documented as an OS limitation; each owner decision recorded here.
+- Next action: owner decides on the BeamoINT name; then branch from `main`
+  for the Unix `GITHUB_TOKEN` and backoff parity items.
+- Blockers: owner decisions above; nothing else.
+
 ## CLX-2026-12-14-07: Claudex 1.7.0 release closeout
 
-- Status: done, except the open items below. 2026-12-15, Claude Code
-  session for the repository owner, under the owner's full release grant.
+- Status: done. Open follow ups are CLX-2026-12-14-08 and
+  CLX-2026-12-14-09. 2026-12-14 local time (the merge, tag and deploys ran
+  late on 2026-12-14 and early 2026-12-15 UTC), Claude Code session for the
+  repository owner, under the owner's full release grant.
 - Claudex: PR #39 squash merged as `d0ada93` after all required checks
   passed on `0dad177`; main CI passed on `d0ada93`. Annotated tag `v1.7.0`
   on `d0ada93`; the release workflow passed its full gate and published
-  `claudex-1.7.0.tar.gz` (sha256 `06b7e96c...`) and
-  `claudex-1.7.0-windows.zip` (sha256 `f077a1fe...`), both verified against
-  `SHA256SUMS` and the GitHub digests after an independent download.
+  `claudex-1.7.0.tar.gz` (sha256
+  `06b7e96c49f96cb00ed8c45db3b108544eb25e2bf622ce58fab2547323bd9ee9`) and
+  `claudex-1.7.0-windows.zip` (sha256
+  `f077a1fe7c895caf274c178014e2bdf101d4ed99240f0d533705f6ccc056c06f`), both
+  verified against `SHA256SUMS` and the GitHub digests after an independent
+  download.
 - Real upgrade: a published v1.6.4 install in a throwaway WSL home ran
   `claudex self-update --apply` and reached 1.7.0 (Claude Code and Codex were
   stand ins there). The 1.7.0 updater always downloads from `BeamoTech/Claudex`
   and accepts the legacy `BeamoINT` receipt spelling only as a trust value.
-- Packages: the Homebrew tap (`67f0b1a`) and Scoop bucket (`c5cf4eb`) point at 1.7.0
-  with the exact hashes; their manual verify workflows passed (Homebrew on
-  macOS 15; Scoop on Windows including the upgrade from 1.6.4).
-- Website: PR #2 (`01e9fd4`) and PR #3 (`LF deploy guard`) merged with
+- Packages: the Homebrew tap (`67f0b1a`) and Scoop bucket (`c5cf4eb`) point
+  at 1.7.0 with the exact hashes; their manual verify workflows passed
+  (Homebrew on macOS 15; Scoop on Windows including the upgrade from 1.6.4).
+- Website: PR #2 (`01e9fd4`) and PR #3 (`1f978d1`) merged with
   recorded independent reviews. The first deploy came from a Windows CRLF
   checkout and broke `curl | bash` for a few minutes; it was redeployed from
   an LF tree (version `83ba4cf2`). Production checks: no CR bytes, one hop
   `www` and `http` redirects, HSTS, `noindex` on installers, and the live
   `install.sh` installs 1.7.0. `npm run deploy` now refuses CRLF assets.
-- Open: Greptile has not reviewed any BeamoTech PR since 2026-12-12 (cause
-  unknown; installation active). The optional labeler workflow has a startup
-  failure on PRs (cause not investigated; not a required check).
 
 ## CLX-2026-12-14-03: public release with owner approval
 
-- Status: done. Shipped in Claudex 1.7.0 (squash merge `d0ada93`, PR #39); see CLX-2026-12-14-07. Original: in progress. 2026-12-14, Claude Code session. The owner granted
+- Status: done. Shipped in Claudex 1.7.0 (squash merge `d0ada93`, PR #39);
+  see CLX-2026-12-14-07. The "Then" and "Next" lines below are superseded.
+  Original: in progress. 2026-12-14, Claude Code session. The owner granted
   full permission to decide, push, release and deploy, and named `jallieson`
   as the account (CODEOWNERS, MAINTAINERS and LICENSE updated in `322085a`).
 - Running in parallel worktrees from `322085a`: `t3/auto-update-hardening`,
@@ -65,7 +134,8 @@ claim against current source before acting on it.
   `export` managed lines; update notices reused unrelated check errors
   and announced older failed releases (both platforms); Fableplan repeated
   retired model notices (both platforms); Windows kept an unquoted inline
-  `# comment` in env values (a parity gap that predates this branch). Disputed: the preload
+  `# comment` in env values (a parity gap that predates this branch).
+  Disputed: the preload
   continuation check stays conservative (never rewrites possible prompt text).
   The optional labeler workflow has a startup failure on this PR (unchanged
   file that succeeded in October); cause unknown so far.
@@ -121,11 +191,15 @@ claim against current source before acting on it.
   passed on `48da286` and `9ec9331` (later rounds changed only Windows files
   and Markdown). Next: record the review on PR #39, merge after required
   checks pass on the final head, then release 1.7.0.
-- WinGet: declined by policy for scripted apps (`microsoft/winget-pkgs` PR 403006); docs
+- WinGet: declined by policy for scripted apps (`microsoft/winget-pkgs`
+  PR 403006); docs
   updated. The BeamoINT name cannot be registered through the API.
 ## CLX-2026-12-14-04: automatic update hardening (child branch)
 
-- Status: done. Shipped in Claudex 1.7.0 (squash merge `d0ada93`, PR #39); see CLX-2026-12-14-07. Original: source work complete and committed locally; waiting for the parent
+- Status: done. Shipped in Claudex 1.7.0 (squash merge `d0ada93`, PR #39);
+  see CLX-2026-12-14-07. The "Next action" line is superseded; the "Not
+  fixed" items moved to CLX-2026-12-14-08.
+  Original: source work complete and committed locally; waiting for the parent
   to review and merge. Nothing is pushed, tagged or opened as a PR.
 - Date/author: 2026-12-14, Claude Code implementation subagent for the
   repository owner
@@ -162,9 +236,12 @@ claim against current source before acting on it.
     rename redirect; registering the name defensively is the owner decision
     recorded under CLX-2026-12-14-01.
 - Next action: the parent reviews and merges `t3/auto-update-hardening`.
-## CLX-2026-12-14-05: improvement sweep (launcher parity, test hygiene, user review)
+## CLX-2026-12-14-05: improvement sweep (parity, test hygiene, user review)
 
-- Status: done. Shipped in Claudex 1.7.0 (squash merge `d0ada93`, PR #39); see CLX-2026-12-14-07. Original: done locally; not pushed, no PR (the parent task forbids both).
+- Status: done. Shipped in Claudex 1.7.0 (squash merge `d0ada93`, PR #39);
+  see CLX-2026-12-14-07. The "Next action" line is superseded; the open "Not
+  fixed" items moved to CLX-2026-12-14-08.
+  Original: done locally; not pushed, no PR (the parent task forbids both).
 - Date/author: 2026-12-14, Claude Code implementation subagent for the
   repository owner.
 - Repo/branch: BeamoTech/Claudex, `t3/improvement-sweep` from `322085a`
@@ -213,7 +290,10 @@ claim against current source before acting on it.
   normal gated flow.
 ## CLX-2026-12-14-06: installer hardening (child branch)
 
-- Status: done. Shipped in Claudex 1.7.0 (squash merge `d0ada93`, PR #39); see CLX-2026-12-14-07. Original: complete locally; awaiting parent review and merge
+- Status: done. Shipped in Claudex 1.7.0 (squash merge `d0ada93`, PR #39);
+  see CLX-2026-12-14-07. The "Remaining acceptance criteria", "Next action"
+  and "Not run" lines are superseded (hosted CI passed on PR #39).
+  Original: complete locally; awaiting parent review and merge
 - Date/author: 2026-12-14, Claude Code implementation subagent for the
   repository owner
 - Repo/branch: BeamoTech/Claudex, `t3/installer-hardening` from `322085a`
@@ -250,7 +330,11 @@ claim against current source before acting on it.
 
 ## CLX-2026-12-14-02: helper script audit fixes (child branch)
 
-- Status: merged locally into `fix/gpt6-models-and-production-audit` as
+- Status: done. Shipped in Claudex 1.7.0 (squash merge `d0ada93`, PR #39).
+  The "Remaining acceptance criteria" and "Next action" lines are
+  superseded. The `ModuleAnalysisCache` item was fixed in CLX-2026-12-14-05
+  and CLX-2026-12-14-06 and shipped in 1.7.0.
+  Earlier: merged locally into `fix/gpt6-models-and-production-audit` as
   `5a0304c`; follow ups below are fixed there
 - Date/author: 2026-12-14, Claude Code implementation subagent for the
   repository owner
@@ -280,12 +364,18 @@ claim against current source before acting on it.
   server window without a duration on Windows as on Unix; the next commit
   gives the usage refresh lock the same release barrier as the credential
   lock on both platforms. Each has a regression in both helper audit suites
-  that failed before the fix. The `ModuleAnalysisCache` item stays open
-  under CLX-2026-12-14-01.
+  that failed before the fix. The `ModuleAnalysisCache` item was later fixed
+  in CLX-2026-12-14-05 and CLX-2026-12-14-06.
 
 ## CLX-2026-12-14-01: production audit, GPT-6 model migration, bug sweep
 
-- Status: done. Shipped in Claudex 1.7.0 (squash merge `d0ada93`, PR #39); see CLX-2026-12-14-07.
+- Status: done. Shipped in Claudex 1.7.0 (squash merge `d0ada93`, PR #39);
+  see CLX-2026-12-14-07. Every "Next action" in this entry and its
+  checkpoints is superseded. Owner decisions and deferred items that did not
+  ship moved to CLX-2026-12-14-08; the installer items shipped through
+  CLX-2026-12-14-06, the `ModuleAnalysisCache` fix through CLX-2026-12-14-05
+  and 06, the UW-3 parity items through CLX-2026-12-14-05, and the
+  CODEOWNERS, MAINTAINERS and LICENSE updates in `322085a`.
 - Date/author: 2026-12-14, Claude Code session for the repository owner
 - Repo/branch: BeamoTech/Claudex, `fix/gpt6-models-and-production-audit`
   from `main` at `ce4099c` (local only, not pushed)
@@ -394,8 +484,9 @@ claim against current source before acting on it.
   - WinGet ID `BeamoINT.Claudex`.
   - Register the BeamoINT name defensively.
   - Release workflow approval gate.
-- A proxy started before an update keeps serving until it stops, because stopping it
-  would break live sessions. Document this or add a restart command later.
+- A proxy started before an update keeps serving until it stops, because
+  stopping it would break live sessions. Document this or add a restart
+  command later.
 
 ## UW-1: Windows forced publication failure contender timeout (resolved)
 
@@ -444,6 +535,6 @@ claim against current source before acting on it.
   that wait to 60 seconds; the assertion still catches a real hang.
 - Also found: a stray `Microsoft/Windows/PowerShell/ModuleAnalysisCache` file
   appears in the checkout root during `test.ps1`, which means some test child
-  starts PowerShell without `LOCALAPPDATA`. It is harmless test noise. Resolved in
-  CLX-2026-12-14-05: the writer is the long running
+  starts PowerShell without `LOCALAPPDATA`. It is harmless test noise.
+  Resolved in CLX-2026-12-14-05: the writer is the long running
   `windows-lock-forced-publication-failure-test` launcher child.
