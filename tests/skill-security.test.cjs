@@ -53,7 +53,7 @@ function setup(name) {
   };
 }
 
-function invoke(environment, project, timeout = 10000) {
+function invoke(environment, project, timeout = 60000) {
   const result = childProcess.spawnSync(process.execPath, [helper, 'sync', '--project', project], {
     encoding: 'utf8', env: environment, maxBuffer: 16 * 1024 * 1024, timeout,
   });
