@@ -15,6 +15,7 @@ node "$root/tests/background-watcher-powershell.test.cjs"
 node "$root/tests/windows-installer-private-state.test.cjs"
 node "$root/tests/windows-private-environment.test.cjs"
 node "$root/tests/argv-classification-parity.test.cjs"
+node "$root/tests/plan-label-parity.test.cjs"
 bash "$root/tests/test-driver-regressions.sh"
 
 exec "$root/test.zsh" "$@"

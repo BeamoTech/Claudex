@@ -34,7 +34,7 @@ const welcomeDetectionTailLength = 128;
 
 function chatGptPlanLabel(value = process.env.CLAUDEX_CHATGPT_PLAN_LABEL) {
   const label = typeof value === 'string' ? value.trim() : '';
-  return /^ChatGPT(?: (?:Free|Go|Plus|Pro|Business|Enterprise|Edu|Teachers|K-12|Healthcare))?$/.test(label)
+  return /^ChatGPT(?: (?:Free|Go|Plus|Pro|Pro Lite|Pro Max|Business|Enterprise|Edu|Academic|Teachers|K-12|Healthcare))?$/.test(label)
     ? label
     : 'ChatGPT';
 }

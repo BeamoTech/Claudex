@@ -101,9 +101,12 @@ leader unless the user supplies an explicit custom agent configuration.
 
 On interactive startup, Claudex reads the sanitized plan type from the same
 account bound Codex usage snapshot used by `/usage-limit`. The welcome banner
-shows `ChatGPT Free`, `ChatGPT Go`, `ChatGPT Plus`, `ChatGPT Pro`, or the
-applicable workspace tier. If OpenAI does not return a recognized tier, it
-shows the honest fallback `ChatGPT` and never claims API usage billing.
+shows `ChatGPT Free`, `ChatGPT Go`, `ChatGPT Plus`, `ChatGPT Pro`,
+`ChatGPT Pro Lite`, `ChatGPT Pro Max`, or the applicable workspace tier. If
+OpenAI returns a tier Claudex does not recognize, it shows the honest fallback
+`ChatGPT` and never claims API usage billing. Only a missing or unreadable
+snapshot starts a usage refresh before launch; an unrecognized tier does not
+delay every launch.
 
 Enter `/model astraplan` (or the earlier `/model solplan`) as a shortcut for the
 built in plan/execution selector.

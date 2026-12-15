@@ -24,9 +24,14 @@ Run:
 claudex --login
 ```
 
-Claudex uses Codex's official ChatGPT sign in. If `codex login status` succeeds
-but no standard `auth.json` exists, `claudex --login` requests file backed
+Claudex uses Codex's official ChatGPT sign in. Claudex reads only the file
+backed Codex login, so a plain `codex login` that stores credentials in the OS
+keyring leaves Claudex logged out. `claudex --login` requests file backed
 credential storage. Claudex does not scrape the OS keyring.
+
+If Claudex reports that the Codex access token has expired and Codex could not
+refresh it, run `claudex --login`. Claudex asks Codex to refresh a token that
+expires within 48 hours and retries a failed refresh at most every 30 minutes.
 
 When a normal interactive Claudex launch detects that this session is missing,
 it explains the problem, opens Codex's official browser sign in once, and

@@ -59,7 +59,8 @@ authorize testing against third party systems or override their policies.
 Claudex:
 
 - reads the standard local Codex file backed session;
-- writes a minimal bridge credential into a mode restricted private directory;
+- writes a minimal bridge credential, without the Codex refresh token, into a
+  mode restricted private directory;
 - binds its compatibility service to `127.0.0.1` by default;
 - generates a local 256-bit proxy key;
 - downloads a pinned CLIProxyAPI archive over HTTPS and verifies its SHA-256

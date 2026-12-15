@@ -10,11 +10,24 @@ readonly usage_cache_dir="$config_dir/usage-cache"
 readonly usage_account_file="$config_dir/codex-usage-account"
 readonly usage_generation_file="$config_dir/usage-generation"
 readonly session_sync_lock="$bridge_auth_dir/.codex-session-sync.lock"
+# Codex alone refreshes the shared login. The bridge carries no refresh token,
+# so Claudex asks Codex to refresh an access token that expires within this
+# window, and retries a refresh that did not help only after the retry delay.
+readonly token_refresh_lock="$bridge_auth_dir/.codex-token-refresh.lock"
+readonly token_refresh_attempt_file="$config_dir/codex-token-refresh-attempt"
+readonly token_refresh_window_seconds=172800
+readonly token_refresh_retry_seconds=1800
+readonly token_refresh_timeout_seconds=30
 
 session_temporary=""
 session_sync_token=""
 session_sync_owned=0
 last_session_sync_fingerprint=""
+token_refresh_dir=""
+token_refresh_pid=""
+token_refresh_group=""
+token_refresh_input_open=0
+token_refresh_lock_token=""
 
 fail() {
   printf 'claudex: %s\n' "$*" >&2
@@ -431,8 +444,36 @@ release_session_sync_lock() {
   session_sync_token=""
 }
 
+stop_token_refresh_server() {
+  local attempt
+  # A bare `exec 8>&- 2>/dev/null` would also send all later stderr to
+  # /dev/null, so only the group's own stderr is discarded.
+  if (( token_refresh_input_open )); then { exec 8>&-; } 2>/dev/null || true; token_refresh_input_open=0; fi
+  if [[ -n "$token_refresh_pid" ]]; then
+    # Closing stdin lets the server exit by itself; signal it only if it stays.
+    for attempt in {1..20}; do kill -0 "$token_refresh_pid" 2>/dev/null || break; sleep 0.05; done
+    if [[ -n "$token_refresh_group" ]]; then kill -TERM -- "-$token_refresh_group" 2>/dev/null || true; fi
+    kill -TERM "$token_refresh_pid" 2>/dev/null || true
+    for attempt in {1..10}; do kill -0 "$token_refresh_pid" 2>/dev/null || break; sleep 0.05; done
+    if [[ -n "$token_refresh_group" ]]; then kill -KILL -- "-$token_refresh_group" 2>/dev/null || true; fi
+    kill -KILL "$token_refresh_pid" 2>/dev/null || true
+    wait "$token_refresh_pid" 2>/dev/null || true
+    token_refresh_pid=""
+    token_refresh_group=""
+  fi
+  if [[ -n "$token_refresh_dir" ]]; then rm -rf "$token_refresh_dir" 2>/dev/null || true; token_refresh_dir=""; fi
+}
+
+release_token_refresh_lock() {
+  [[ -n "$token_refresh_lock_token" ]] || return 0
+  release_owned_lock "$token_refresh_lock" "$token_refresh_lock_token" || true
+  token_refresh_lock_token=""
+}
+
 cleanup_sensitive_session_state() {
   if [[ -n "$session_temporary" ]]; then rm -f "$session_temporary" 2>/dev/null || true; session_temporary=""; fi
+  stop_token_refresh_server
+  release_token_refresh_lock
   release_session_sync_lock
 }
 
@@ -473,11 +514,19 @@ json_fingerprint() {
 
 clear_bridge_session() {
   (( session_sync_owned )) || { fail 'internal error: bridge mutation requires credential synchronization ownership.'; return 1; }
+  remove_bridge_session
+}
+
+remove_bridge_session() {
   rm -f "$bridge_auth_file"
 }
 
 clear_account_scoped_state() {
   (( session_sync_owned )) || { fail 'internal error: account-state mutation requires credential synchronization ownership.'; return 1; }
+  remove_account_scoped_state
+}
+
+remove_account_scoped_state() {
   rm -f "$usage_account_file" \
     "$usage_cache_dir/limits.json" \
     "$usage_cache_dir/summary" \
@@ -559,9 +608,154 @@ managed_identity_key() {
   ' "$1" 2>/dev/null
 }
 
+# Login status is checked against the file store Claudex reads. A plain
+# `codex login` can store credentials in the OS keyring instead, which leaves
+# this check failing, so only `claudex --login` is a reliable repair.
+report_missing_file_login() {
+  fail 'Codex has no file backed login for Claudex to use. Run `claudex --login` and retry.'
+  fail 'A plain `codex login` can store credentials in the OS keyring, which Claudex cannot read.'
+}
+
 codex_is_logged_in() {
   command -v codex >/dev/null 2>&1 &&
     codex -c 'cli_auth_credentials_store="file"' login status >/dev/null 2>&1
+}
+
+# The unverified exp claim of the Codex access token, in epoch seconds. Prints
+# nothing when the token is not a JWT with a numeric exp claim.
+codex_access_token_expiry() {
+  [[ -r "$codex_auth_file" ]] || return 0
+  jq -r "$jwt_claims_jq"'
+    ((.tokens.access_token // "") | jwt_claims // {} | .exp)
+    | if type == "number" and . > 0 then floor else empty end
+  ' "$codex_auth_file" 2>/dev/null || true
+}
+
+token_refresh_attempt_is_recent() {
+  local last="" now
+  [[ -r "$token_refresh_attempt_file" ]] || return 1
+  IFS= read -r last < "$token_refresh_attempt_file" || last=""
+  [[ "$last" =~ ^[0-9]+$ ]] || return 1
+  now=$(date +%s)
+  (( last <= now && now - last < token_refresh_retry_seconds ))
+}
+
+record_token_refresh_attempt() {
+  local temporary
+  mkdir -p "$config_dir" || return 1
+  temporary=$(mktemp "$config_dir/.codex-token-refresh.tmp.XXXXXX") || return 1
+  (umask 077; date +%s > "$temporary") || { rm -f "$temporary"; return 1; }
+  chmod 600 "$temporary" 2>/dev/null || true
+  mv -f "$temporary" "$token_refresh_attempt_file" || { rm -f "$temporary"; return 1; }
+}
+
+# Print result or error for the JSON-RPC response with this id, or nothing.
+token_refresh_response_state() {
+  jq -rR --argjson id "$1" '
+    fromjson? | select(type == "object" and .id == $id)
+    | if has("error") then "error" elif has("result") then "result" else empty end
+  ' "$token_refresh_dir/output" 2>/dev/null | head -n 1 || true
+}
+
+await_token_refresh_response() {
+  local id="$1" deadline="$2" state=""
+  while :; do
+    state=$(token_refresh_response_state "$id")
+    [[ -z "$state" ]] || { printf '%s\n' "$state"; return 0; }
+    kill -0 "$token_refresh_pid" 2>/dev/null || break
+    (( SECONDS < deadline )) || return 1
+    sleep 0.05
+  done
+  # The server exited; it may still have written the response before exiting.
+  state=$(token_refresh_response_state "$id")
+  [[ -n "$state" ]] || return 1
+  printf '%s\n' "$state"
+}
+
+# Ask Codex to refresh its own login through its app server, exactly like a
+# Codex client would. The token never appears in arguments or output; Codex
+# persists the rotated tokens in its own auth.json.
+request_codex_token_refresh() {
+  local deadline state=""
+  command -v codex >/dev/null 2>&1 || return 1
+  token_refresh_dir=$(mktemp -d "${TMPDIR:-/tmp}/claudex-token-refresh.XXXXXX") || { token_refresh_dir=""; return 1; }
+  if ! mkfifo "$token_refresh_dir/input"; then stop_token_refresh_server; return 1; fi
+  : > "$token_refresh_dir/output"
+  if ! exec 8<>"$token_refresh_dir/input"; then stop_token_refresh_server; return 1; fi
+  token_refresh_input_open=1
+  if command -v setsid >/dev/null 2>&1; then
+    setsid codex -c 'cli_auth_credentials_store="file"' app-server \
+      <"$token_refresh_dir/input" >"$token_refresh_dir/output" 2>/dev/null 8>&- &
+    token_refresh_group=$!
+  elif command -v perl >/dev/null 2>&1; then
+    perl -MPOSIX -e 'POSIX::setsid() >= 0 or die "setsid failed: $!"; exec @ARGV' \
+      codex -c 'cli_auth_credentials_store="file"' app-server \
+      <"$token_refresh_dir/input" >"$token_refresh_dir/output" 2>/dev/null 8>&- &
+    token_refresh_group=$!
+  else
+    codex -c 'cli_auth_credentials_store="file"' app-server \
+      <"$token_refresh_dir/input" >"$token_refresh_dir/output" 2>/dev/null 8>&- &
+  fi
+  token_refresh_pid=$!
+  deadline=$(( SECONDS + token_refresh_timeout_seconds ))
+  if ! printf '%s\n' '{"id":1,"method":"initialize","params":{"clientInfo":{"name":"Claudex","title":"Claudex credential refresh","version":"1.0.0"}}}' >&8; then
+    stop_token_refresh_server
+    return 1
+  fi
+  state=$(await_token_refresh_response 1 "$deadline") || state=""
+  if [[ "$state" != result ]]; then stop_token_refresh_server; return 1; fi
+  if ! printf '%s\n' '{"method":"initialized"}' '{"id":2,"method":"account/read","params":{"refreshToken":true}}' >&8; then
+    stop_token_refresh_server
+    return 1
+  fi
+  state=$(await_token_refresh_response 2 "$deadline") || state=""
+  stop_token_refresh_server
+  [[ "$state" == result ]]
+}
+
+report_expired_codex_token() {
+  fail 'the Codex access token has expired and Codex could not refresh it.'
+  fail 'Run `claudex --login` to sign in again, then retry.'
+}
+
+# Keep Codex the only refresher of the shared login. When the access token is
+# close to expiry, ask Codex to refresh it, at most once per retry delay. An
+# expired token that cannot be refreshed is never published.
+ensure_codex_token_fresh() {
+  local expiry now lock_attempts lock_delay
+  expiry=$(codex_access_token_expiry)
+  [[ "$expiry" =~ ^[0-9]+$ ]] || return 0
+  now=$(date +%s)
+  (( expiry - now > token_refresh_window_seconds )) && return 0
+  if token_refresh_attempt_is_recent; then
+    (( expiry > now )) && return 0
+    report_expired_codex_token
+    return 16
+  fi
+  # A valid token never waits for another refresher; an expired one waits so
+  # the concurrent refresh result can be used.
+  if (( expiry > now )); then lock_attempts=1; lock_delay=0.02
+  else lock_attempts=$(( (token_refresh_timeout_seconds + 5) * 10 )); lock_delay=0.1; fi
+  if acquire_owned_lock "$token_refresh_lock" "$lock_attempts" "$lock_delay" 2 60; then
+    token_refresh_lock_token="$owned_lock_nonce"
+    expiry=$(codex_access_token_expiry)
+    now=$(date +%s)
+    if [[ "$expiry" =~ ^[0-9]+$ ]] && (( expiry - now <= token_refresh_window_seconds )) \
+        && ! token_refresh_attempt_is_recent; then
+      record_token_refresh_attempt || true
+      request_codex_token_refresh || true
+    fi
+    release_token_refresh_lock
+  fi
+  expiry=$(codex_access_token_expiry)
+  now=$(date +%s)
+  if [[ ! "$expiry" =~ ^[0-9]+$ ]] || (( expiry - now > token_refresh_window_seconds )); then
+    rm -f "$token_refresh_attempt_file" 2>/dev/null || true
+    return 0
+  fi
+  (( expiry > now )) && return 0
+  report_expired_codex_token
+  return 16
 }
 
 sync_session() {
@@ -580,7 +774,7 @@ sync_session() {
       if command -v codex >/dev/null 2>&1; then release_session_sync_lock; continue; fi
       clear_owned_session_state || { release_session_sync_lock; return 1; }
       release_session_sync_lock
-      fail 'Codex CLI was not found. Install Codex, run `codex login`, and retry.'
+      fail 'Codex CLI was not found. Install Codex, run `claudex --login`, and retry.'
       return 10
     fi
     if ! codex_is_logged_in; then
@@ -588,7 +782,7 @@ sync_session() {
       if codex_is_logged_in; then release_session_sync_lock; continue; fi
       clear_owned_session_state || { release_session_sync_lock; return 1; }
       release_session_sync_lock
-      fail 'Codex is logged out. Run `codex login` (or `claudex --login`) and retry.'
+      report_missing_file_login
       return 11
     fi
     if ! command -v jq >/dev/null 2>&1; then
@@ -624,6 +818,10 @@ sync_session() {
     break
   done
 
+  local refresh_status=0
+  ensure_codex_token_fresh || refresh_status=$?
+  (( refresh_status == 0 )) || return "$refresh_status"
+
   for attempt in 1 2 3; do
     # Consume one coherent snapshot, then fingerprint that exact content. The
     # source is checked again only after publication ownership is acquired.
@@ -643,6 +841,9 @@ sync_session() {
     fi
     source_fingerprint=$(printf '%s' "$source_json" | json_fingerprint)
 
+    # The bridge has no refresh_token: CLIProxyAPI never refreshes a Codex
+    # credential without one, so Codex stays the only party that rotates the
+    # shared refresh token and its reuse detection never signs the user out.
     umask 077
     session_temporary=$(mktemp "$bridge_auth_dir/.codex-session.tmp.XXXXXX")
     if ! printf '%s' "$source_json" | jq "$jwt_claims_jq"'
@@ -656,7 +857,6 @@ sync_session() {
       {
         type: "codex",
         access_token: .tokens.access_token,
-        refresh_token: .tokens.refresh_token,
         id_token: (.tokens.id_token // ""),
         account_id: (
           if ((.tokens.account_id // "") | length) > 0 then .tokens.account_id
@@ -692,7 +892,7 @@ sync_session() {
       and (.access_token | type == "string" and length > 0)
       and .account_id == $source[0].account_id
       and .access_token == $source[0].access_token
-      and .refresh_token == $source[0].refresh_token
+      and ((.refresh_token // "") == "")
       and (.id_token // "") == ($source[0].id_token // "")
       and (.email // "") == ($source[0].email // "")
       and ((.disabled // false) != true)
@@ -779,6 +979,10 @@ watch_session() {
   local parent_pid="${1:-}" parent_identity="${2:-}" background="${3:-0}"
   local interval="${CLAUDEX_AUTH_WATCH_SECONDS:-2}" fingerprint next registry_status empty_polls=0
   local failed_fingerprint="" failure_backoff=0 retry_after=0
+  local token_check_seconds=60 next_token_check=0
+  if [[ "${CLAUDEX_TEST_MODE:-0}" == 1 && "${CLAUDEX_TEST_TOKEN_CHECK_SECONDS:-}" =~ ^[1-9][0-9]*$ ]]; then
+    token_check_seconds="$CLAUDEX_TEST_TOKEN_CHECK_SECONDS"
+  fi
   [[ "$parent_pid" =~ ^[0-9]+$ && "$parent_pid" -gt 1 ]] || {
     fail 'watch requires a valid parent process ID.'
     return 2
@@ -809,6 +1013,7 @@ watch_session() {
   if [[ -n "${CLAUDEX_AUTH_WATCH_READY_FILE:-}" ]]; then
     (umask 077; printf '%s\n' ready > "$CLAUDEX_AUTH_WATCH_READY_FILE")
   fi
+  next_token_check=$(( SECONDS + token_check_seconds ))
   while :; do
     if watch_parent_is_current "$parent_pid" "$parent_identity"; then
       empty_polls=0
@@ -827,6 +1032,12 @@ watch_session() {
       break
     fi
     sleep "$interval"
+    # A multi day session outlives the access token. Ask Codex to refresh it
+    # before expiry; the changed auth.json is then synchronized below.
+    if (( SECONDS >= next_token_check )); then
+      next_token_check=$(( SECONDS + token_check_seconds ))
+      ensure_codex_token_fresh >/dev/null 2>&1 || true
+    fi
     next=$(auth_fingerprint)
     [[ "$next" != "$fingerprint" ]] || continue
     # The same rejected content is retried only with exponential backoff; a
@@ -861,20 +1072,33 @@ login() {
   }
   printf '%s\n' 'Claudex is opening the official Codex sign-in flow...'
   codex -c 'cli_auth_credentials_store="file"' login
+  # A new sign in starts a new refresh history.
+  rm -f "$token_refresh_attempt_file" 2>/dev/null || true
   sync_session
   printf '%s\n' 'Codex authentication is ready for Claudex.'
 }
 
 logout() {
-  local logout_status=0 clear_status=0 codex_found=1
-  acquire_session_sync_lock || return $?
+  local logout_status=0 clear_status=0 codex_found=1 locked=1
+  # Logout always tears down the bridge. When another synchronization holds
+  # the lock past the timeout, clear without it: once Codex has logged out its
+  # source is gone, so a racing synchronization cannot publish it again.
+  if ! acquire_session_sync_lock; then
+    locked=0
+    printf '%s\n' 'codex-session: logging out without the synchronization lock.' >&2
+  fi
   if command -v codex >/dev/null 2>&1; then
     codex -c 'cli_auth_credentials_store="file"' logout || logout_status=$?
   else
     codex_found=0
     logout_status=10
   fi
-  clear_owned_session_state || clear_status=$?
+  if (( locked )); then
+    clear_owned_session_state || clear_status=$?
+  else
+    { remove_bridge_session && remove_account_scoped_state; } || clear_status=$?
+  fi
+  rm -f "$token_refresh_attempt_file" 2>/dev/null || true
   release_session_sync_lock
   (( clear_status == 0 )) || return "$clear_status"
   if (( ! codex_found )); then
