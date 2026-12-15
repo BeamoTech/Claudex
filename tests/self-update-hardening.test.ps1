@@ -178,6 +178,10 @@ try {
     Assert-True ((Get-StateValue 'consecutiveFailures') -eq '1') 'first Scoop failure is counted'
     [void] (Invoke-Helper '-Apply')
     Assert-True ((Get-StateValue 'consecutiveFailures') -eq '2') 'a repeated apply failure grows the failure count'
+    # A later check keeps the failed release until it is installed, so the
+    # launcher can still report it, as on Unix.
+    [void] (Invoke-Helper '-Check')
+    Assert-True ((Get-StateValue 'lastFailedVersion') -eq '1.3.2' -and (Get-StateValue 'latestVersion') -eq '1.3.2') 'a check dropped the failed release before it was installed'
 
     # 4. A WinGet receipt fails clearly without invoking WinGet.
     Reset-State
@@ -288,6 +292,11 @@ Remove-Item Env:CLAUDEX_CONFIG_DIR -ErrorAction SilentlyContinue
     $notice = Invoke-Launcher 'on'
     Assert-True ($notice.Contains('Automatic update to Claudex 1.3.2 failed: checksum mismatch') -and $notice.Contains('claudex self-update --status')) "failed apply notice: $notice"
     Assert-True (-not (Invoke-Launcher 'on').Contains('failed')) 'failed apply notice repeats'
+    # An announced failure must not hide a later available notice in notify mode.
+    Write-Json $launcherStatePath ([ordered]@{ schemaVersion = 1; currentVersion = '1.3.1'; latestVersion = '1.3.2'; lastCheckAt = 1767232000; nextCheckAt = 1767312000
+        consecutiveFailures = 0; lastFailedVersion = '1.3.2'; lastFailedError = 'checksum mismatch for claudex-1.3.2-windows.zip' })
+    $notice = Invoke-Launcher 'notify'
+    Assert-True ($notice.Contains('Claudex 1.3.2 is available (installed: 1.3.1)')) "an announced failure hid the available release notice: $notice"
     # A later check failure must not replace the reason a release failed, and a
     # failed release that is not newer than the installed one is never announced.
     Write-Json $launcherStatePath ([ordered]@{ schemaVersion = 1; currentVersion = '1.3.1'; latestVersion = '1.3.3'; lastCheckAt = 1767229800; nextCheckAt = 1767312000

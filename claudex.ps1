@@ -1049,6 +1049,19 @@ function Release-OwnedLock([string] $LockDirectory, [string] $Nonce) {
     [void] (Remove-OwnedLockGeneration $LockDirectory $Nonce)
 }
 
+# Test mode only: record a detached update worker's attempt. A test may be
+# reading the file at the same moment, so retry a write that is briefly refused.
+function Write-TestUpdateWorkerAttempt([string] $Text) {
+    if ($env:CLAUDEX_TEST_MODE -ne '1' -or -not $env:CLAUDEX_TEST_UPDATE_WORKER_ATTEMPT_FILE) { return }
+    for ($attempt = 0; $attempt -lt 100; $attempt++) {
+        try {
+            $stream = [IO.File]::Open($env:CLAUDEX_TEST_UPDATE_WORKER_ATTEMPT_FILE, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
+            try { $bytes = $utf8.GetBytes("$Text`r`n"); $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+            return
+        } catch [IO.IOException] { Start-Sleep -Milliseconds 20 }
+    }
+}
+
 function Invoke-InternalClaudeUpdate {
     $stamp = Join-Path $internalClaudeUpdateDirectory 'last-success'
     $lock = Join-Path $internalClaudeUpdateDirectory 'lock'
@@ -1059,14 +1072,10 @@ function Invoke-InternalClaudeUpdate {
         [long]::TryParse(([IO.File]::ReadAllText($stamp).Trim()), [ref] $last) | Out-Null
     }
     if ($now - $last -lt $internalClaudeUpdateInterval) { return }
-    if ($env:CLAUDEX_TEST_MODE -eq '1' -and $env:CLAUDEX_TEST_UPDATE_WORKER_ATTEMPT_FILE) {
-        Add-Content -LiteralPath $env:CLAUDEX_TEST_UPDATE_WORKER_ATTEMPT_FILE -Value "start $PID" -Encoding UTF8
-    }
+    Write-TestUpdateWorkerAttempt "start $PID"
     $nonce = Acquire-OwnedLock $lock 5 20 3600
     if (-not $nonce) {
-        if ($env:CLAUDEX_TEST_MODE -eq '1' -and $env:CLAUDEX_TEST_UPDATE_WORKER_ATTEMPT_FILE) {
-            Add-Content -LiteralPath $env:CLAUDEX_TEST_UPDATE_WORKER_ATTEMPT_FILE -Value "blocked $PID" -Encoding UTF8
-        }
+        Write-TestUpdateWorkerAttempt "blocked $PID"
         return
     }
     try {
@@ -1220,7 +1229,9 @@ function Assert-SkillBridgeNode {
 # for a space and a leading `~` for the home directory.
 function ConvertFrom-ClaudexEnvAssignment([string] $Value, [string] $Location) {
     $trimmed = $Value.Trim()
-    $uncommented = ($Value -replace '(?<!\\)\s+#.*$', '').Trim()
+    # Unquoted values keep their backslashes on Windows, so any whitespace
+    # before # starts a comment, even after a path's trailing backslash.
+    $uncommented = ($Value -replace '\s+#.*$', '').Trim()
     if ($trimmed.StartsWith("'") -or $trimmed.StartsWith('"')) {
         if ($trimmed -notmatch '^(["''])(.*?)\1(?:\s+#.*)?$') {
             Fail "$Location has an unterminated quote or text after a closing quote; write NAME=value or NAME=`"value`" and put comments on their own line." 2
@@ -2677,28 +2688,35 @@ function Show-ClaudexUpdateNotice([string] $UpdateDirectory) {
     $installedVersion = $null
     $failedIsNewer = $failed -and [version]::TryParse($failed, [ref] $failedVersion) -and
         [version]::TryParse($installed, [ref] $installedVersion) -and $failedVersion -gt $installedVersion
-    $key = ''
-    $message = ''
+    # Every applicable notice in priority order; the first one not yet shown is
+    # printed, so an announced failure never hides a newer available release.
+    $candidates = @()
     if ($failedIsNewer -and $failedError) {
-        $key = "failed:$failed"
-        $message = "Automatic update to Claudex $failed failed: $failedError. Claudex $installed is still installed; see claudex self-update --status"
-    } elseif ($applied -and $applied -eq $installed) {
-        $key = "applied:$applied"
-        $message = "Claudex was updated to $applied."
-    } elseif ($claudexAutoUpdate -eq 'notify' -and $latest -and (& $text $state 'currentVersion') -eq $installed) {
+        $candidates += ,@("failed:$failed", "Automatic update to Claudex $failed failed: $failedError. Claudex $installed is still installed; see claudex self-update --status")
+    }
+    if ($applied -and $applied -eq $installed) {
+        $candidates += ,@("applied:$applied", "Claudex was updated to $applied.")
+    }
+    if ($claudexAutoUpdate -eq 'notify' -and $latest -and (& $text $state 'currentVersion') -eq $installed) {
         $latestVersion = $null
         $installedVersion = $null
         if ([version]::TryParse($latest, [ref] $latestVersion) -and [version]::TryParse($installed, [ref] $installedVersion) -and
                 $latestVersion -gt $installedVersion) {
-            $key = "available:${latest}:$(& $text $state 'lastCheckAt')"
-            $message = "Claudex $latest is available (installed: $installed). Run: claudex self-update --apply"
+            $candidates += ,@("available:${latest}:$(& $text $state 'lastCheckAt')", "Claudex $latest is available (installed: $installed). Run: claudex self-update --apply")
         }
     }
-    if (-not $key) { return }
     $shownPath = Join-Path $UpdateDirectory 'notices-shown'
     $shown = @()
     if (Test-Path -LiteralPath $shownPath -PathType Leaf) { $shown = @([IO.File]::ReadAllLines($shownPath) | Where-Object { $_ }) }
-    if ($shown -contains $key) { return }
+    $key = ''
+    $message = ''
+    foreach ($candidate in $candidates) {
+        if ($shown -contains $candidate[0]) { continue }
+        $key = $candidate[0]
+        $message = $candidate[1]
+        break
+    }
+    if (-not $key) { return }
     [Console]::Error.WriteLine("claudex: $message")
     $kept = @($shown | Select-Object -Last 19) + $key
     $temporary = "$shownPath.$PID.tmp"

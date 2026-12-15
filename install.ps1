@@ -307,12 +307,12 @@ function Write-TextAtomic([string] $Path, [string] $Value) {
 }
 
 # Read a value the way the launcher does: a quoted value is literal and may be
-# followed by a # comment; an unquoted value ends before an unescaped
-# whitespace # comment, as when Unix sources the file.
+# followed by a # comment; an unquoted value ends before a whitespace # comment
+# and keeps its backslashes.
 function ConvertFrom-ClaudexEnvValue([string] $Value) {
     $parsed = $Value.Trim()
     if ($parsed -match '^(["''])(.*?)\1(?:\s+#.*)?$') { return $Matches[2] }
-    $parsed = ($Value -replace '(?<!\\)\s+#.*$', '').Trim()
+    $parsed = ($Value -replace '\s+#.*$', '').Trim()
     return ($parsed -replace '\\ ', ' ')
 }
 
@@ -323,12 +323,14 @@ function Expand-ClaudexEnvHome([string] $Value) {
     return $Value
 }
 
+# Write the value unquoted when it reads back unchanged, otherwise quoted (a
+# path may contain " #", for example); fail only when neither form round trips.
 function ConvertTo-ClaudexEnvLine([string] $Name, [string] $Value) {
     if ($Value.Contains("`r") -or $Value.Contains("`n")) { Fail "$Name contains an unsupported newline" }
-    if ((ConvertFrom-ClaudexEnvValue $Value) -cne $Value) {
-        Fail "$Name cannot be represented exactly in the cross-platform Claudex environment file"
+    foreach ($candidate in @($Value, ('"' + $Value + '"'), ("'" + $Value + "'"))) {
+        if ((ConvertFrom-ClaudexEnvValue $candidate) -ceq $Value) { return "$Name=$candidate" }
     }
-    return "$Name=$Value"
+    Fail "$Name cannot be represented exactly in the cross-platform Claudex environment file"
 }
 
 function Get-NodeMajorVersion {

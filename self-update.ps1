@@ -792,6 +792,8 @@ function New-State($OldState, [hashtable] $Changes) {
     return $result
 }
 
+# A failed release stays recorded until it is installed or no newer release is
+# available, so the launcher can still report it after a later check.
 function Record-CheckSuccess($State, $CurrentVersion, $Release) {
     $now = Get-UnixTime
     $interval = 86400
@@ -802,7 +804,7 @@ function Record-CheckSuccess($State, $CurrentVersion, $Release) {
         }
         $interval = $parsed
     }
-    Write-JsonAtomic $script:StatePath (New-State $State @{
+    $changes = @{
         schemaVersion = 1
         currentVersion = $CurrentVersion.Text
         latestVersion = $Release.Version.Text
@@ -810,9 +812,12 @@ function Record-CheckSuccess($State, $CurrentVersion, $Release) {
         nextCheckAt = $now + $interval
         consecutiveFailures = 0
         lastError = $null
-        lastFailedVersion = $null
-        lastFailedError = $null
-    })
+    }
+    if ((Compare-StableVersion $Release.Version $CurrentVersion) -le 0) {
+        $changes.lastFailedVersion = $null
+        $changes.lastFailedError = $null
+    }
+    Write-JsonAtomic $script:StatePath (New-State $State $changes)
 }
 
 # A failure while applying a known release also records that version and its

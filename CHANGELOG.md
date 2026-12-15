@@ -153,7 +153,8 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
   line of an unterminated quote instead of reading the rest of the line as the
   value. The Windows installer now reads and replaces managed lines written
   with `export`, so a reinstall can no longer leave a stale local key that
-  overrides the new one.
+  overrides the new one, and quotes a managed value that contains a space
+  followed by `#` instead of refusing to install.
 - Gave the leader on Windows the same capacity, task, Codex, and plan guidance
   as on Unix, so Agent Teams and ordinary delegation behave alike on both
   platforms.
@@ -175,8 +176,9 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
 - Kept a completed Unix credential synchronization successful when its lock
   cannot be released; the next synchronization recovers that lock as stale.
 - Kept the reason an automatic update failed separate from later check
-  errors, and announced a failed update only when that release is newer than
-  the installed one.
+  errors, announced a failed update only when that release is newer than the
+  installed one, and kept an announced failure from hiding a newer release in
+  notify mode.
 - Reported a retired model setting once during Fableplan instead of twice.
 
 ### Security

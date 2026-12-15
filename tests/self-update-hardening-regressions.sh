@@ -151,11 +151,11 @@ FAKE_BREW_FAIL=1 "$root/self-update" --apply >/dev/null 2>&1 || true
 [[ "$(state_field failureCount)" == 2 ]] || fail_test 'a repeated apply failure reset the backoff counter'
 first_delay=$(( $(state_field nextAttemptAt) - $(state_field lastCheckedAt) ))
 (( first_delay >= 600 )) || fail_test "second apply failure backoff is only ${first_delay}s"
-# A later successful check that is not followed by an apply settles the failed
-# release, as on Windows, so notify mode can announce newer releases again.
+# A later check keeps the failed release until it is installed, so the
+# launcher can still report it, as on Windows.
 "$root/self-update" --check >/dev/null 2>&1 || fail_test 'check after a failed apply failed'
-[[ -z "$(state_field failedVersion)" && -z "$(state_field failedError)" && "$(state_field availableVersion)" == 1.3.2 ]] ||
-  fail_test 'a successful check kept the earlier failed release'
+[[ "$(state_field failedVersion)" == 1.3.2 && -n "$(state_field failedError)" && "$(state_field availableVersion)" == 1.3.2 ]] ||
+  fail_test 'a check dropped the failed release before it was installed'
 
 # 4. A WinGet receipt fails clearly without invoking WinGet.
 reset_state; write_receipt 1.3.1 winget; : > "$FAKE_WINGET_LOG"
@@ -293,6 +293,12 @@ notice=$(run_launcher on)
 [[ "$notice" == *'Automatic update to Claudex 1.3.2 failed: release archive checksum mismatch'* &&
    "$notice" == *'claudex self-update --status'* ]] || fail_test "failed apply was not announced: $notice"
 [[ -z "$(run_launcher on)" ]] || fail_test 'failed apply notice repeated'
+# An announced failure must not hide a later available notice in notify mode.
+jq '.lastCheckedAt = 1767312000' "$launcher_update/state.json" > "$launcher_update/state.next" &&
+  mv "$launcher_update/state.next" "$launcher_update/state.json"
+notice=$(run_launcher notify)
+[[ "$notice" == *'Claudex 1.3.2 is available (installed: 1.3.1)'* ]] ||
+  fail_test "an announced failure hid the available release notice: $notice"
 # A later check failure must not replace the reason a release failed, and a
 # failed release that is not newer than the installed one is never announced.
 jq '.failedVersion = "1.3.3" | .failedError = "release archive checksum mismatch for 1.3.3"

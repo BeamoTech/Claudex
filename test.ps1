@@ -1505,11 +1505,11 @@ process.stdout.write(JSON.stringify({ addDirs: [], pluginDirs: [], instructions:
     $envSyntaxFile = Join-Path $testConfig 'env'
     $envSyntaxBackup = [IO.File]::ReadAllText($envSyntaxFile)
     try {
-        [IO.File]::WriteAllText($envSyntaxFile, $envSyntaxBackup + "export CLAUDEX_MODEL=gpt-6.2-sol # daily driver`r`nCLAUDEX_PLAN_MODE_POLICY=`"normal`" # a comment after a quoted value`r`nCLAUDEX_PROXY_CONFIG=~\tilde-proxy\ #1.yaml`r`n", $utf8)
+        [IO.File]::WriteAllText($envSyntaxFile, $envSyntaxBackup + "export CLAUDEX_MODEL=gpt-6.2-sol # daily driver`r`nCLAUDEX_PLAN_MODE_POLICY=`"normal`" # a comment after a quoted value`r`nCLAUDEX_PROXY_CONFIG=~\tilde-proxy.yaml # a comment after an unquoted value`r`n", $utf8)
         $envSyntaxOutput = (& (Join-Path $root 'claudex.ps1') env-syntax-test | Out-String)
         Assert-True ($envSyntaxOutput.Contains('--model gpt-6.2-sol')) "an export prefixed env line with an unquoted value and a trailing comment is applied; output=$envSyntaxOutput"
         Assert-True ($envSyntaxOutput.Contains('Claudex capacity rule') -and -not $envSyntaxOutput.Contains('Claudex plan mode rule')) 'a quoted env value may be followed by a comment'
-        Assert-True ($envSyntaxOutput.Contains("PROXY_CONFIG=$testHome\tilde-proxy #1.yaml")) "a leading ~ names the home directory and an escaped space before # is not a comment; output=$envSyntaxOutput"
+        Assert-True ($envSyntaxOutput.Contains("PROXY_CONFIG=$testHome\tilde-proxy.yaml") -and -not $envSyntaxOutput.Contains('a comment after an unquoted')) "a leading ~ names the home directory and a trailing comment is dropped; output=$envSyntaxOutput"
         [IO.File]::WriteAllText($envSyntaxFile, $envSyntaxBackup + "CLAUDEX_MODEL=`"`n", $utf8)
         $brokenQuote = Invoke-LauncherCapturingError @('broken-quote-test')
         $brokenQuoteOutput = $brokenQuote.Output
@@ -2432,11 +2432,13 @@ process.stdout.write(JSON.stringify({
             $liveUpdateContender = Start-TrackedTestProcess $shellPath $updateLauncherArguments 'windows-live-update-contender'
             Wait-ForTestProcess $liveUpdateContender 'Windows live update owner contender launcher exits'
             $blockedSeen = $false
-            for ($attempt = 0; $attempt -lt 200 -and -not $blockedSeen; $attempt++) {
+            # The detached worker records its attempt after the launcher exits;
+            # allow a loaded machine up to 30 seconds.
+            for ($attempt = 0; $attempt -lt 1500 -and -not $blockedSeen; $attempt++) {
                 $blockedSeen = (Read-TestTextShared $updateAttempt).Contains('blocked ')
                 if (-not $blockedSeen) { Start-Sleep -Milliseconds 20 }
             }
-            Assert-True $blockedSeen 'Windows live owner contender reaches a deterministic blocked result'
+            Assert-True $blockedSeen "Windows live owner contender reaches a deterministic blocked result; attempts=[$((Read-TestTextShared $updateAttempt).Trim())]"
             Remove-Item Env:CLAUDEX_TEST_UPDATE_WORKER_ATTEMPT_FILE
             Assert-True (@(Get-Content -LiteralPath $updateLog).Count -eq 1) 'Windows old live update owner is not stolen'
             [IO.File]::WriteAllText($updateRelease, "release`n", $utf8)
@@ -2466,11 +2468,13 @@ process.stdout.write(JSON.stringify({
             $legacyUpdateContender = Start-TrackedTestProcess $shellPath $updateLauncherArguments 'windows-legacy-update-contender'
             Wait-ForTestProcess $legacyUpdateContender 'Windows legacy ownerless update contender launcher exits'
             $blockedSeen = $false
-            for ($attempt = 0; $attempt -lt 200 -and -not $blockedSeen; $attempt++) {
+            # The detached worker records its attempt after the launcher exits;
+            # allow a loaded machine up to 30 seconds.
+            for ($attempt = 0; $attempt -lt 1500 -and -not $blockedSeen; $attempt++) {
                 $blockedSeen = (Read-TestTextShared $legacyAttempt).Contains('blocked ')
                 if (-not $blockedSeen) { Start-Sleep -Milliseconds 20 }
             }
-            Assert-True $blockedSeen 'Windows recent legacy ownerless update lock blocks a duplicate worker'
+            Assert-True $blockedSeen "Windows recent legacy ownerless update lock blocks a duplicate worker; attempts=[$((Read-TestTextShared $legacyAttempt).Trim())]"
             Assert-True (Test-Path -LiteralPath (Join-Path $updateDirectory 'lock') -PathType Container) 'Windows legacy ownerless lock is preserved for the transition hour'
             Assert-True (-not (Test-Path -LiteralPath $updateLog)) 'Windows legacy ownerless lock prevents duplicate update execution'
             Remove-Item Env:CLAUDEX_TEST_UPDATE_WORKER_ATTEMPT_FILE
@@ -3574,17 +3578,18 @@ exit `$LASTEXITCODE
     $tokenLine = [IO.File]::ReadAllLines((Join-Path $env:CLAUDEX_CONFIG_DIR 'env')) | Where-Object { $_.StartsWith('CLAUDEX_PROXY_TOKEN=') } | Select-Object -First 1
     Assert-True ($tokenLine.Substring('CLAUDEX_PROXY_TOKEN='.Length) -ceq $specialInstallerToken) 'Windows installer token round-trips exactly through env serialization'
 
-    # The installer reads existing values as the launcher does: comments end an
-    # unquoted value only after unescaped whitespace, and a leading ~ names the
-    # home directory.
+    # The installer reads existing values as the launcher does: whitespace and #
+    # end an unquoted value, which keeps its backslashes, and a leading ~ names
+    # the home directory. Values it cannot write unquoted are quoted.
     $installerSource = [IO.File]::ReadAllText((Join-Path $root 'install.ps1'))
-    foreach ($installerFunction in @('ConvertFrom-ClaudexEnvValue', 'Expand-ClaudexEnvHome')) {
+    function Fail([string] $Message) { throw $Message }
+    foreach ($installerFunction in @('ConvertFrom-ClaudexEnvValue', 'Expand-ClaudexEnvHome', 'ConvertTo-ClaudexEnvLine')) {
         $functionMatch = [regex]::Match($installerSource, "(?ms)^function $installerFunction\b.*?^\}")
         Assert-True $functionMatch.Success "install.ps1 defines $installerFunction"
         Invoke-Expression $functionMatch.Value
     }
     $installerEnvCases = [ordered]@{
-        ' value # note' = 'value'; ' #note' = ''; 'C:\cfg\ #1.yaml' = 'C:\cfg #1.yaml'; 'abc#def' = 'abc#def'
+        ' value # note' = 'value'; ' #note' = ''; 'C:\auth\ # my auth dir' = 'C:\auth\'; 'abc#def' = 'abc#def'
         '"quoted # kept" # note' = 'quoted # kept'; "'single'" = 'single'
     }
     foreach ($installerEnvCase in $installerEnvCases.Keys) {
@@ -3593,6 +3598,8 @@ exit `$LASTEXITCODE
     }
     Assert-True ((Expand-ClaudexEnvHome '~\codex-auth') -ceq ($env:USERPROFILE + '\codex-auth')) 'install.ps1 expands a leading ~ in an existing value'
     Assert-True ((Expand-ClaudexEnvHome 'C:\a~b') -ceq 'C:\a~b') 'install.ps1 expands ~ only at the start of a value'
+    Assert-True ((ConvertTo-ClaudexEnvLine 'CLAUDEX_PROXY_CONFIG' 'C:\a #b.yaml') -ceq 'CLAUDEX_PROXY_CONFIG="C:\a #b.yaml"') 'install.ps1 quotes a value that contains a comment marker'
+    Assert-True ((ConvertTo-ClaudexEnvLine 'CLAUDEX_PROXY_TOKEN' 'plain-token') -ceq 'CLAUDEX_PROXY_TOKEN=plain-token') 'install.ps1 writes a plain value unquoted'
 
     # A managed line written with an export prefix is read and replaced, never
     # kept below the new value where the launcher would apply it last.

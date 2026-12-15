@@ -510,9 +510,7 @@ check_release() {
     write_state "$now" "$latest" "" "$(read_state_number failureCount)" $(( now + interval )) \
       "$(read_state_text appliedVersion)" "$(read_state_text failedVersion)"
   elif [[ -n "$latest" ]]; then
-    # A successful check that is not followed by an apply settles any earlier
-    # failure, as on Windows, so notify mode can announce the newer release.
-    write_state "$now" "$latest" "" 0 $(( now + interval )) "$(read_state_text appliedVersion)" ""
+    write_state "$now" "$latest" "" 0 $(( now + interval ))
   else
     write_state "$now" "" "" 0 $(( now + interval )) "$(read_state_text appliedVersion)" ""
   fi

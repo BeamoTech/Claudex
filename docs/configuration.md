@@ -23,7 +23,9 @@ launcher reads the same format without running it:
   stands for a space.
 
 On Windows an unquoted value keeps its backslashes so that Windows paths work
-unquoted, and a broken quote stops the launch with the line number. Shell
+unquoted, so `C:\auth\ # note` reads as `C:\auth\`. Quote a value that itself
+contains a space followed by `#`. A broken quote stops the launch with the
+line number. Shell
 expansion such as `$HOME` works only on macOS and Linux. Values are case
 sensitive on every platform, so `CLAUDEX_USAGE_DISPLAY=ON` is rejected.
 
