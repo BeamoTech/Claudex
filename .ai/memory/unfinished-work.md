@@ -57,12 +57,16 @@ claim against current source before acting on it.
     neither launcher's resume footer finds those sessions.
   - The Windows env reader exports names other than `CLAUDEX_*` into the
     process, while Unix only sources them.
-  - Local cleanup: six clean T3 worktrees under `~/.t3/worktrees/Claudex`
-    and their `t3/*` branches, the local `fix/gpt6-models-and-production-audit`
-    branch (squash merged as `d0ada93`), and WSL clones `~/claudex-autoupdate`,
-    `~/claudex-final`, `~/claudex-helper-audit`, `~/claudex-launcher-fix`,
-    `~/claudex-old` with their `~/claudex-*.log` files. Remove through Git
-    only after confirming each is clean and its work is in `d0ada93`.
+- Local cleanup (no regression needed): six clean T3 worktrees under
+  `~/.t3/worktrees/Claudex`, the seven local `t3/*` branches (including
+  `t3/gpt6-parity-user-audit`, which has no worktree), the local
+  `fix/gpt6-models-and-production-audit` branch (tree identical to
+  `d0ada93`), and WSL clones `~/claudex-autoupdate`, `~/claudex-final`,
+  `~/claudex-helper-audit`, `~/claudex-launcher-fix`, `~/claudex-old` with
+  their `~/claudex-*.log` files. Remove worktrees and branches through Git
+  and the WSL clones and logs directly, each only after confirming it is
+  clean and its work is in `d0ada93`. Done when each is removed or kept
+  with a recorded reason.
 - Done, not open: the proxy that an earlier release started is documented in
   `docs/troubleshooting.md` ("Compatibility service version after an
   update", added in `d0ada93`).
@@ -77,7 +81,8 @@ claim against current source before acting on it.
     name `jallieson` (`322085a`); Claude Code and Codex CLI stay unpinned by
     decision (`docs/installation.md`).
 - Acceptance criteria: each engineering item fixed with a regression or
-  documented as an OS limitation; each owner decision recorded here.
+  documented as an OS limitation; each owner decision recorded here; the
+  local cleanup done as described above.
 - Next action: owner decides on the BeamoINT name; then branch from `main`
   for the Unix `GITHUB_TOKEN` and backoff parity items.
 - Blockers: owner decisions above; nothing else.
