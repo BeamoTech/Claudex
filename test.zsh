@@ -733,6 +733,14 @@ jq '.additionalModelOptionsCache += [{"value":"gpt-5.6-sol","label":"GPT-5.6 Sol
 mv "$tmp/retired-model-cache.json" "$state_file"
 run_wrapper --version >/dev/null
 jq -e '[.additionalModelOptionsCache[]? | select(.value | startswith("gpt-5.6-"))] | length == 0' "$state_file" >/dev/null
+# Claude Code state that is not a JSON object is left for Claude Code to
+# repair instead of being replaced by a model cache.
+cp "$state_file" "$tmp/model-cache-backup.json"
+printf '%s' '{"truncated":' > "$state_file"
+corrupt_state_output=$(run_wrapper --version 2>&1)
+[[ "$(<"$state_file")" == '{"truncated":' ]]
+[[ "$corrupt_state_output" == *'is not a JSON object; GPT model names in the Claude Code picker were not refreshed'* ]]
+mv "$tmp/model-cache-backup.json" "$state_file"
 [[ "$default_output" == *'AUTO=gpt-6.2-sol'* ]]
 [[ "$default_output" == *'BG=gpt-6-luna'* ]]
 [[ "$default_output" == *$'SUBAGENT=\n'* ]]

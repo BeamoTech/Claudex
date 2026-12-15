@@ -1303,9 +1303,17 @@ ensure_model_display_names() {
     return 0
   fi
 
+  # Never replace Claude Code state that is not a JSON object; it may hold
+  # data a later Claude Code repair can still recover.
+  if [[ -s "$state_file" ]] && ! jq -e 'type == "object"' "$state_file" >/dev/null 2>&1; then
+    printf 'claudex: warning: %s is not a JSON object; GPT model names in the Claude Code picker were not refreshed and %s was left unchanged.\n' \
+      "$state_file" "$state_file" >&2
+    release_state_lock "$lock_dir"
+    return 0
+  fi
   mkdir -p "$CLAUDE_CONFIG_DIR"
   tmp_file=$(mktemp "$CLAUDE_CONFIG_DIR/.claude.json.tmp.XXXXXX")
-  if [[ -s "$state_file" ]] && jq -e 'type == "object"' "$state_file" >/dev/null 2>&1; then
+  if [[ -s "$state_file" ]]; then
     if ! jq --argjson managed "$managed_options" --argjson retired "$retired_options" '
       (($managed | map(.value)) + $retired) as $managed_ids
       | .additionalModelOptionsCache = (

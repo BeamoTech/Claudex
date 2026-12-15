@@ -178,8 +178,9 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
 - A Windows launch that fails or is interrupted with Ctrl+C restores the
   caller's environment, stops its watchers, and resets the mouse pointer.
 - Refreshing the GPT model names in the managed `.claude.json` no longer
-  replaces a file PowerShell cannot parse, keeps keys that differ only by case,
-  and rewrites the file only when the names are stale.
+  replaces a file that is not a JSON object on any platform; it warns and
+  leaves the file unchanged. On Windows it also keeps keys that differ only by
+  case and rewrites the file only when the names are stale.
 - The resume footer after `--fork-session` names the new forked session, and
   the Windows footer uses the same wording as Unix.
 - `CLAUDEX_SETTINGS_FILE` set in the private env file is honored on Windows,
