@@ -71,8 +71,9 @@ claim against current source before acting on it.
   with a quote). Rounds 11 and 12 found that either reading of a clean but
   legacy shaped token (`'abc' #x`) breaks a custom proxy config, which the
   installer does not rewrite. Decision: keep Unix and launcher parity (design
-  rule 7) and warn, without printing the token, when such a token now reads
-  differently and a custom proxy config is in use.
+  rule 7), except that a custom proxy config that still holds the literal
+  legacy token keeps that value (decided from the config's contents, so it
+  also works in background self updates, which discard installer stderr).
   Local Windows runs under heavy machine load (other projects' test runs)
   timed out the publication ABA creator wait (20 s) twice; with 60 s it
   passed and logged 13 s and 8 s after release, so it was startup and retry

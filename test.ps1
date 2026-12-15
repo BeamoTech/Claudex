@@ -3642,21 +3642,28 @@ exit `$LASTEXITCODE
     # quote but does not end with it unquoted, and read it literally. An
     # unreadable one keeps that literal token and is written quoted, so the
     # launcher reads the same value. One that reads cleanly is read as the
-    # launcher and the Unix installer read it; with a custom proxy config,
-    # which the installer does not rewrite, the change is named.
+    # launcher and the Unix installer read it, unless a custom proxy config
+    # (which the installer does not rewrite) still holds the literal token.
     $legacyQuoteEnvPath = Join-Path $env:CLAUDEX_CONFIG_DIR 'env'
     $legacyQuoteEnvBefore = [IO.File]::ReadAllText($legacyQuoteEnvPath)
     foreach ($legacyCase in @(
-        @{ Line = 'CLAUDEX_PROXY_TOKEN="legacy token'; Expected = 'CLAUDEX_PROXY_TOKEN=""legacy token"'; CustomConfig = $true; Warns = $false },
-        @{ Line = "CLAUDEX_PROXY_TOKEN='legacy' #token"; Expected = 'CLAUDEX_PROXY_TOKEN=legacy'; CustomConfig = $false; Warns = $false },
-        @{ Line = "CLAUDEX_PROXY_TOKEN='legacy' #token"; Expected = 'CLAUDEX_PROXY_TOKEN=legacy'; CustomConfig = $true; Warns = $true }
+        @{ Line = 'CLAUDEX_PROXY_TOKEN="legacy token'; Expected = 'CLAUDEX_PROXY_TOKEN=""legacy token"'; CustomKey = $null },
+        @{ Line = "CLAUDEX_PROXY_TOKEN='legacy' #token"; Expected = 'CLAUDEX_PROXY_TOKEN=legacy'; CustomKey = $null },
+        @{ Line = "CLAUDEX_PROXY_TOKEN='legacy' #token"; Expected = "CLAUDEX_PROXY_TOKEN=`"'legacy' #token`""; CustomKey = "`"'legacy' #token`"" },
+        @{ Line = 'CLAUDEX_PROXY_TOKEN="legacy" # note'; Expected = 'CLAUDEX_PROXY_TOKEN=legacy'; CustomKey = '"legacy"' }
     )) {
-        $legacyQuoteLines = @([IO.File]::ReadAllLines($legacyQuoteEnvPath) | ForEach-Object { if ($_.StartsWith('CLAUDEX_PROXY_TOKEN=')) { $legacyCase.Line } else { $_ } })
+        $customProxyConfigPath = Join-Path $temporary 'custom proxy.yaml'
+        $legacyQuoteLines = @([IO.File]::ReadAllLines($legacyQuoteEnvPath) | ForEach-Object {
+            if ($_.StartsWith('CLAUDEX_PROXY_TOKEN=')) { $legacyCase.Line }
+            elseif ($_.StartsWith('CLAUDEX_PROXY_CONFIG=') -and $null -ne $legacyCase.CustomKey) { 'CLAUDEX_PROXY_CONFIG="' + $customProxyConfigPath + '"' }
+            else { $_ }
+        })
         [IO.File]::WriteAllText($legacyQuoteEnvPath, (($legacyQuoteLines -join "`n") + "`n"), $utf8)
+        if ($null -ne $legacyCase.CustomKey) { [IO.File]::WriteAllText($customProxyConfigPath, "api-keys:`n  - $($legacyCase.CustomKey)`n", $utf8) }
         $savedProxyConfig = $env:CLAUDEX_PROXY_CONFIG
         $savedErrorPreference = $ErrorActionPreference
         Remove-Item Env:CLAUDEX_PROXY_TOKEN
-        if ($legacyCase.CustomConfig) { $env:CLAUDEX_PROXY_CONFIG = Join-Path $temporary 'custom proxy.yaml' }
+        Remove-Item Env:CLAUDEX_PROXY_CONFIG -ErrorAction SilentlyContinue
         try {
             $ErrorActionPreference = 'Continue'
             $legacyQuoteOutput = (& (Get-Process -Id $PID).Path -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'install.ps1') 2>&1 | Out-String -Width 4096) -replace '\s+', ' '
@@ -3664,12 +3671,13 @@ exit `$LASTEXITCODE
         } finally {
             $ErrorActionPreference = $savedErrorPreference
             $env:CLAUDEX_PROXY_TOKEN = $specialInstallerToken
-            if ($null -eq $savedProxyConfig) { Remove-Item Env:CLAUDEX_PROXY_CONFIG -ErrorAction SilentlyContinue } else { $env:CLAUDEX_PROXY_CONFIG = $savedProxyConfig }
+            if ($null -ne $savedProxyConfig) { $env:CLAUDEX_PROXY_CONFIG = $savedProxyConfig }
+            Remove-Item -LiteralPath $customProxyConfigPath -Force -ErrorAction SilentlyContinue
             $legacyQuoteTokenLines = @([IO.File]::ReadAllLines($legacyQuoteEnvPath) | Where-Object { $_ -match '^\s*(?:export\s+)?CLAUDEX_PROXY_TOKEN\s*=' })
             [IO.File]::WriteAllText($legacyQuoteEnvPath, $legacyQuoteEnvBefore, $utf8)
         }
-        Assert-True ($legacyQuoteExit -eq 0 -and $legacyQuoteTokenLines.Count -eq 1 -and $legacyQuoteTokenLines[0] -ceq $legacyCase.Expected) "Windows reinstall reads the legacy value $($legacyCase.Line); exit=$legacyQuoteExit lines=$($legacyQuoteTokenLines -join ' | ') output=$legacyQuoteOutput"
-        Assert-True ($legacyQuoteOutput.Contains('Update the API key in') -eq $legacyCase.Warns) "Windows reinstall names a changed legacy token only with a custom proxy config ($($legacyCase.Line), custom=$($legacyCase.CustomConfig)); output=$legacyQuoteOutput"
+        Assert-True ($legacyQuoteExit -eq 0 -and $legacyQuoteTokenLines.Count -eq 1 -and $legacyQuoteTokenLines[0] -ceq $legacyCase.Expected) "Windows reinstall reads the legacy value $($legacyCase.Line) (custom key $($legacyCase.CustomKey)); exit=$legacyQuoteExit lines=$($legacyQuoteTokenLines -join ' | ') output=$legacyQuoteOutput"
+        Assert-True (-not $legacyQuoteOutput.Contains('legacy')) "Windows reinstall does not print the proxy token; output=$legacyQuoteOutput"
     }
 
     # An unterminated quote on any other line, including a managed URL or an

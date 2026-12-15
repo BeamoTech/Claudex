@@ -1001,21 +1001,25 @@ if (-not $skipDependencies -and $env:CLAUDEX_SKIP_CLAUDE_UPDATE -ne '1') {
 
 $existingVariables = [ordered]@{}
 $existingLines = @()
-$legacyTokenReadChanged = $false
+$legacyTokenLiteral = $null
 if (Test-Path -LiteralPath $envFile -PathType Leaf) {
     foreach ($line in [IO.File]::ReadAllLines($envFile)) {
         if ($line -match '^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$') {
             $name = $Matches[1]
             $rawValue = $Matches[2].Trim()
-            # Keep a legacy proxy token as the earlier installer read it; the
-            # managed line is rewritten quoted, so the launcher then reads the
-            # same value. Any other unreadable line stopped the install
-            # earlier; if the file changed since, stop and roll back here.
+            # A legacy shaped proxy token that is now unreadable keeps the
+            # literal value the earlier installer read; one that reads cleanly
+            # is read as the launcher reads it, and its literal value is kept
+            # aside for a custom proxy config (see below). The managed line is
+            # rewritten quoted, so the launcher then reads the chosen value.
+            # Any other unreadable line stopped the install earlier; if the
+            # file changed since, stop and roll back here.
             $parsedValue = ConvertFrom-ClaudexEnvValue $rawValue
+            if ($name -ceq 'CLAUDEX_PROXY_TOKEN') { $legacyTokenLiteral = $null }
             if (Test-LegacyProxyTokenLine $line) {
                 $legacyTokenValue = $rawValue -replace '\\ ', ' '
                 if ($null -eq $parsedValue) { $parsedValue = $legacyTokenValue }
-                elseif ($parsedValue -cne $legacyTokenValue) { $legacyTokenReadChanged = $true }
+                elseif ($parsedValue -cne $legacyTokenValue) { $legacyTokenLiteral = $legacyTokenValue }
             }
             if ($null -eq $parsedValue) {
                 Fail "$envFile ($name) has an unterminated quote or text after a closing quote; write NAME=value or NAME=`"value`", put comments on their own line, then run the installer again."
@@ -1029,7 +1033,21 @@ if (Test-Path -LiteralPath $envFile -PathType Leaf) {
         if ($line -notmatch '^\s*(?:export\s+)?(CLAUDEX_PROXY_TOKEN|CLAUDEX_PROXY_URL|CLAUDEX_PROXY_CONFIG|CLAUDEX_PROXY_BIN|CLAUDEX_CODEX_AUTH_DIR)\s*=') { $existingLines += $line }
     }
 }
+$runtimeProxyConfig = if ($env:CLAUDEX_PROXY_CONFIG) { $env:CLAUDEX_PROXY_CONFIG } elseif ($existingVariables['CLAUDEX_PROXY_CONFIG']) { $existingVariables['CLAUDEX_PROXY_CONFIG'] } else { $proxyConfigTarget }
 $proxyToken = if ($env:CLAUDEX_PROXY_TOKEN) { $env:CLAUDEX_PROXY_TOKEN } elseif ($existingVariables['CLAUDEX_PROXY_TOKEN']) { $existingVariables['CLAUDEX_PROXY_TOKEN'] } else { '' }
+# The managed proxy config gets the token below, but a custom one is not
+# rewritten. When it still holds the literal legacy token an earlier
+# installer read, keep that value so requests keep matching it.
+if ($null -ne $legacyTokenLiteral -and -not $env:CLAUDEX_PROXY_TOKEN) {
+    $customProxyConfigText = ''
+    try {
+        if ([IO.Path]::GetFullPath($runtimeProxyConfig) -ne [IO.Path]::GetFullPath($proxyConfigTarget) -and
+            (Test-Path -LiteralPath $runtimeProxyConfig -PathType Leaf)) {
+            $customProxyConfigText = [IO.File]::ReadAllText($runtimeProxyConfig)
+        }
+    } catch { $customProxyConfigText = '' }
+    if ($customProxyConfigText.Contains($legacyTokenLiteral)) { $proxyToken = $legacyTokenLiteral }
+}
 if (-not $proxyToken) {
     $bytes = New-Object byte[] 32
     $random = [Security.Cryptography.RandomNumberGenerator]::Create()
@@ -1068,13 +1086,6 @@ $runtimeProxyUrl = if ($callerProxyUrlSet) {
 } elseif ($callerProxyPortSet -and (-not $existingProxyUrl -or $existingProxyUrl -match '^http://127\.0\.0\.1:\d+/?$')) {
     "http://127.0.0.1:$proxyPort"
 } elseif ($existingProxyUrl) { $existingProxyUrl } else { "http://127.0.0.1:$proxyPort" }
-$runtimeProxyConfig = if ($env:CLAUDEX_PROXY_CONFIG) { $env:CLAUDEX_PROXY_CONFIG } elseif ($existingVariables['CLAUDEX_PROXY_CONFIG']) { $existingVariables['CLAUDEX_PROXY_CONFIG'] } else { $proxyConfigTarget }
-# The managed proxy config gets the token below; a custom one is not
-# rewritten, so name the change instead of letting requests fail with 401.
-if ($legacyTokenReadChanged -and -not $env:CLAUDEX_PROXY_TOKEN -and
-    [IO.Path]::GetFullPath($runtimeProxyConfig) -ne [IO.Path]::GetFullPath($proxyConfigTarget)) {
-    [Console]::Error.WriteLine("install.ps1: CLAUDEX_PROXY_TOKEN in $envFile was written by an installer before 1.7.0 and is now read as the launcher and Unix read it (a quoted value ends at its closing quote). Update the API key in $runtimeProxyConfig if it still holds the old text.")
-}
 $existingProxyBin = [string] $existingVariables['CLAUDEX_PROXY_BIN']
 $existingProxyBinLeaf = if ($existingProxyBin) { Split-Path $existingProxyBin -Leaf } else { '' }
 $existingProxyBinParent = if ($existingProxyBin) { Split-Path $existingProxyBin -Parent } else { '' }
