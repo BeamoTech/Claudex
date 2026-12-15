@@ -818,6 +818,32 @@ function Test-InteractiveInstall {
         ([Environment]::UserInteractive -and -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected)
 }
 
+# Typing claudex in PowerShell runs claudex.ps1, which a Restricted or
+# AllSigned execution policy blocks; claudex.cmd starts it with a process
+# only Bypass and always works. This installer itself runs with Bypass, so
+# the Process scope is left out to see the policy a new terminal gets. An
+# Undefined policy means the edition default: Restricted for Windows
+# PowerShell on a Windows client, RemoteSigned otherwise.
+function Get-ClaudexScriptPolicyNotice([object[]] $PolicyList, [string] $Edition, [bool] $IsServer) {
+    $effective = 'Undefined'
+    $effectiveScope = ''
+    foreach ($scope in @('MachinePolicy', 'UserPolicy', 'CurrentUser', 'LocalMachine')) {
+        $entry = @($PolicyList | Where-Object { $null -ne $_ -and [string] $_.Scope -eq $scope }) | Select-Object -First 1
+        if ($null -ne $entry -and [string] $entry.ExecutionPolicy -ne 'Undefined') {
+            $effective = [string] $entry.ExecutionPolicy
+            $effectiveScope = $scope
+            break
+        }
+    }
+    if ($effective -eq 'Undefined') { $effective = if ($Edition -eq 'Desktop' -and -not $IsServer) { 'Restricted' } else { 'RemoteSigned' } }
+    if ($effective -notin @('Restricted', 'AllSigned')) { return '' }
+    $notice = "Note: the PowerShell execution policy is $effective, which blocks claudex.ps1, so typing claudex in PowerShell fails. Run claudex.cmd instead; it works in PowerShell and Command Prompt."
+    if ($effectiveScope -in @('MachinePolicy', 'UserPolicy')) {
+        return "$notice Group Policy sets this policy, so ask your administrator before changing it."
+    }
+    return "$notice To run claudex directly, allow local scripts for your account with: Set-ExecutionPolicy -Scope CurrentUser RemoteSigned"
+}
+
 $proxyPort = 0
 if (-not [int]::TryParse($proxyPortText, [ref] $proxyPort) -or $proxyPort -lt 1 -or $proxyPort -gt 65535) {
     Fail 'CLAUDEX_PROXY_PORT must be an integer from 1 to 65535'
@@ -1159,6 +1185,12 @@ if ($userPathChanged) {
 
 [Console]::WriteLine("Installed Claudex launcher: $cmdTarget")
 [Console]::WriteLine("Installed isolated config: $configDir")
+try {
+    $installationType = [string] (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name InstallationType -ErrorAction Stop).InstallationType
+    $powerShellEdition = if ($PSVersionTable.ContainsKey('PSEdition')) { [string] $PSVersionTable['PSEdition'] } else { 'Desktop' }
+    $policyNotice = Get-ClaudexScriptPolicyNotice @(Get-ExecutionPolicy -List) $powerShellEdition ($installationType -like 'Server*')
+    if ($policyNotice) { [Console]::WriteLine($policyNotice) }
+} catch { }
 
 $authReady = $false
 if ($Login) {

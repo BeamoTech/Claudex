@@ -107,6 +107,12 @@ shows the honest fallback `ChatGPT` and never claims API usage billing.
 
 Enter `/model astraplan` (or the earlier `/model solplan`) as a shortcut for the
 built in plan/execution selector.
+The `/model astraplan` alias and the ChatGPT plan label in the welcome banner
+come from Claudex's terminal preload. Claudex checks at startup whether the
+installed Claude Code build runs that preload. When it does not, Claudex leaves
+it out, keeps any `BUN_OPTIONS` of your own, and says so once for each Claude
+Code build; pick GPT-6.3 Astraplan in the `/model` menu or start with
+`claudex --astraplan` instead.
 Claudex does not activate plan mode merely because a task is large; plan mode
 is reserved for explicit planning or a decision that must precede execution.
 
@@ -242,6 +248,10 @@ paths use the user's Anthropic account, entitlement, and billing context rather
 than the Codex backed provider bridge. Codex cloud and remote control features
 remain available separately through `claudex codex ...`; sessions and account
 state are not interchangeable.
+A Claudex option that only applies to managed GPT sessions, such as `--sol`
+or `--ultracode`, cannot precede one of these first party routes. Claudex exits
+with status 2 and names the option and the route instead of dropping the
+option.
 
 ## Claude Code passthrough
 
@@ -293,7 +303,8 @@ passthrough matrix and upstream limitations.
 - Claude Code and CLIProxyAPI versions;
 - Codex authentication state;
 - loopback proxy health;
-- current model and model advertisement;
+- the launch model, the last `/model` choice saved in the managed settings,
+  and model advertisement;
 - permission, context, compaction, usage, update, and concurrency settings;
 - platform rendering and profile isolation.
 

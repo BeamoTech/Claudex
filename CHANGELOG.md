@@ -5,6 +5,52 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
 
 ## [Unreleased]
 
+### Changed
+
+- `claudex --doctor` on Windows reports the launch model and the last `/model`
+  choice on separate lines, and names the header model after the launch model.
+- The Windows installer prints a notice when the PowerShell execution policy
+  would block `claudex.ps1` in a new terminal, naming `claudex.cmd` and the per
+  user policy change.
+
+### Fixed
+
+- Windows launches start Claude Code, Codex, and the Fableplan planner and
+  implementer in the current PowerShell folder, including provider qualified
+  paths, instead of the folder the PowerShell process started in.
+- `claudex claude ...`, `claudex codex ...`, and managed sessions on Windows
+  start npm installed Claude Code and Codex through Node.js directly, so
+  quotes, empty arguments, JSON, and a trailing backslash arrive unchanged on
+  Windows PowerShell 5.1.
+- A Claude Code batch file that is not an npm shim receives the leader
+  instructions as a file, and an argument with a line break fails clearly
+  instead of silently dropping every later argument. The proxy health check
+  no longer passes a line break to a `curl.cmd` wrapper.
+- A Windows launch that fails or is interrupted with Ctrl+C restores the
+  caller's environment, stops its watchers, and resets the mouse pointer.
+- Refreshing the GPT model names in the managed `.claude.json` no longer
+  replaces a file PowerShell cannot parse, keeps keys that differ only by case,
+  and rewrites the file only when the names are stale.
+- The resume footer after `--fork-session` names the new forked session, and
+  the Windows footer uses the same wording as Unix.
+- `CLAUDEX_SETTINGS_FILE` set in the private env file is honored on Windows,
+  and an invalid `CLAUDEX_ALLOW_REMOTE_PROXY` exits with status 2 as on Unix.
+- The Fableplan implementer prompt uses LF line breaks on Windows, as on Unix.
+- Fableplan cleanup on Windows never asks for confirmation, and stopping an
+  oversized planner also stops the processes it started.
+- The Windows argument classifier recognizes the Claude Code 2.1.347 options,
+  and a managed only Claudex option before a first party route such as
+  `--remote-control` exits with status 2 instead of being ignored.
+- The Windows proxy starts only with its own configuration file and without
+  inherited CLIProxyAPI token store settings.
+- A Claudex launch inside a managed session no longer inherits the parent's
+  session mode, plan label, effort level, or instruction bridge setting.
+- The Windows status line no longer shows Astraplan for a session that started
+  on another model while Astraplan was the saved choice.
+- On a Claude Code build that ignores Claudex's terminal preload, Windows
+  leaves the preload out, keeps the caller's `BUN_OPTIONS`, and says once per
+  build that `/model astraplan` and the plan label are unavailable.
+
 ## [1.7.0] - 2026-12-14
 
 ### Changed
