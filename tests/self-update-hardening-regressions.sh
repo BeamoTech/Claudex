@@ -26,11 +26,19 @@ fail_test() {
 cat > "$fake_bin/curl" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-output="" url=""
+output="" url="" config_from_stdin=0
+[[ -z "${FAKE_CURL_ARGV_LOG:-}" ]] || printf '%s\n' "$*" >> "$FAKE_CURL_ARGV_LOG"
 while (( $# > 0 )); do
-  case "$1" in --output) output="$2"; shift ;; http*) url="$1" ;; esac
+  case "$1" in
+    --output) output="$2"; shift ;;
+    --config) [[ "$2" != - ]] || config_from_stdin=1; shift ;;
+    http*) url="$1" ;;
+  esac
   shift
 done
+if (( config_from_stdin )); then
+  if [[ -n "${FAKE_CURL_CONFIG_LOG:-}" ]]; then { printf '%s ' "$url"; cat; } >> "$FAKE_CURL_CONFIG_LOG"; else cat >/dev/null; fi
+fi
 [[ -n "$output" && -n "$url" ]]
 [[ -z "${FAKE_CURL_CALL_LOG:-}" ]] || printf '%s\n' "$url" >> "$FAKE_CURL_CALL_LOG"
 if [[ "${FAKE_CURL_OFFLINE:-0}" == 1 ]]; then
@@ -58,21 +66,61 @@ esac
 EOF
 cat > "$fake_bin/brew" <<'EOF'
 #!/usr/bin/env bash
-if [[ "${1:-}" == list ]]; then exit 0; fi
+case "${1:-}" in
+  list) exit 0 ;;
+  tap) [[ -z "${FAKE_BREW_TAPS:-}" ]] || printf '%s\n' $FAKE_BREW_TAPS; exit 0 ;;
+  --repo) printf '%s\n' "$FAKE_TAP_ROOT/${2//\//-}"; exit 0 ;;
+esac
 printf '%s\n' "$*" >> "$FAKE_BREW_LOG"
 [[ "${FAKE_BREW_FAIL:-0}" != 1 ]] || { printf '%s\n' 'Error: simulated brew failure' >&2; exit 1; }
+if [[ "${FAKE_BREW_HANG:-0}" == 1 ]]; then
+  # Ignore TERM, as a stuck command might, and leave a descendant that also
+  # ignores it, so only the process group KILL stops both.
+  trap '' TERM
+  sleep 120 &
+  printf '%s %s\n' "$$" "$!" > "$FAKE_BREW_PIDS"
+  wait
+fi
+exit 0
+EOF
+cat > "$fake_bin/scoop" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FAKE_SCOOP_LOG"
+exit 0
+EOF
+cat > "$fake_bin/git" <<'EOF'
+#!/usr/bin/env bash
+# Only `git -C DIR config --get remote.origin.url` is modeled.
+[[ "${1:-}" == -C && "${3:-}" == config && "${5:-}" == remote.origin.url ]] || exit 2
+[[ -r "$2/origin-url" ]] || exit 1
+cat "$2/origin-url"
+EOF
+# The package manager's public wrapper. It reports the packaged release and
+# confirms setup by updating the receipt, as the real bootstrap does.
+cat > "$fake_bin/claudex" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+  --package-version)
+    [[ "${FAKE_PACKAGE_VERSION_FAIL:-0}" != 1 ]] || exit 1
+    printf '%s\n' "${FAKE_PACKAGE_VERSION:-1.3.2}" ;;
+  --package-setup)
+    jq '.version = "1.3.2"' "$CLAUDEX_CONFIG_DIR/install.json" > "$CLAUDEX_CONFIG_DIR/install.next"
+    mv -f "$CLAUDEX_CONFIG_DIR/install.next" "$CLAUDEX_CONFIG_DIR/install.json" ;;
+  *) exit 2 ;;
+esac
 EOF
 cat > "$fake_bin/winget" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$FAKE_WINGET_LOG"
 exit 0
 EOF
-chmod +x "$fake_bin/curl" "$fake_bin/brew" "$fake_bin/winget"
+chmod +x "$fake_bin/curl" "$fake_bin/brew" "$fake_bin/scoop" "$fake_bin/git" "$fake_bin/claudex" "$fake_bin/winget"
 
 export HOME="$home" PATH="$fake_bin:$PATH" CLAUDEX_CONFIG_DIR="$config" CLAUDEX_CURL_BIN="$fake_bin/curl"
 export FAKE_FIXTURES="$fixtures" FAKE_BREW_LOG="$temporary/brew.log" FAKE_WINGET_LOG="$temporary/winget.log"
-export FAKE_WEB_TAG=v1.3.2
-unset CLAUDEX_UPDATE_BACKGROUND CLAUDEX_TEST_MODE GITHUB_TOKEN || true
+export FAKE_SCOOP_LOG="$temporary/scoop.log" FAKE_TAP_ROOT="$temporary/taps" FAKE_BREW_PIDS="$temporary/brew.pids"
+export FAKE_WEB_TAG=v1.3.2 SCOOP="$temporary/scoop"
+unset CLAUDEX_UPDATE_BACKGROUND CLAUDEX_TEST_MODE CLAUDEX_UPDATE_INTERVAL_SECONDS GITHUB_TOKEN FAKE_BREW_TAPS || true
 
 write_receipt() {
   jq -n --arg version "$1" --arg method "$2" --arg binDir "$bin_dir" \
@@ -348,6 +396,157 @@ notice=$(run_launcher on)
 [[ "$notice" == *'Claudex was updated to 1.3.2'* ]] || fail_test "applied update was not announced: $notice"
 [[ -z "$(run_launcher on)" ]] || fail_test 'applied update notice repeated'
 [[ -z "$(run_launcher off)" ]] || fail_test 'off mode printed an update notice'
+
+# 12. GITHUB_TOKEN reaches only api.github.com, through a curl config on stdin
+#     (never argv), with redirects disabled for the authorized request.
+write_receipt 1.3.1 archive; write_release v1.3.2
+reset_state; : > "$temporary/argv.log"; : > "$temporary/config.log"
+readonly test_token='ghp_hardeningTOKEN0123456789'
+GITHUB_TOKEN="$test_token" FAKE_CURL_ARGV_LOG="$temporary/argv.log" FAKE_CURL_CONFIG_LOG="$temporary/config.log" \
+  "$root/self-update" --apply >/dev/null 2>&1 || true
+grep -F "$test_token" "$temporary/argv.log" >/dev/null && fail_test 'GITHUB_TOKEN appeared in a curl argument list'
+grep -Fx "https://api.github.com/repos/BeamoTech/Claudex/releases/latest header = \"Authorization: Bearer $test_token\"" \
+  "$temporary/config.log" >/dev/null || fail_test "GITHUB_TOKEN was not sent to the API through stdin: $(cat "$temporary/config.log")"
+(( $(grep -c . "$temporary/config.log") == 1 )) || fail_test 'GITHUB_TOKEN was sent to a host other than api.github.com'
+grep -E -- '--config - --max-redirs 0 .*https://api\.github\.com/' "$temporary/argv.log" >/dev/null ||
+  fail_test "the authorized API request may follow redirects: $(cat "$temporary/argv.log")"
+grep -F 'releases/download/v1.3.2/claudex-1.3.2.tar.gz' "$temporary/argv.log" >/dev/null ||
+  fail_test 'the release archive was not requested after an authorized check'
+for unsafe_token in 'abc"def' 'abc\def' $'abc\ndef' $'abc\rdef'; do
+  reset_state; : > "$temporary/config.log"
+  GITHUB_TOKEN="$unsafe_token" FAKE_CURL_CONFIG_LOG="$temporary/config.log" "$root/self-update" --check \
+    >/dev/null 2>"$temporary/unsafe-token.err" || fail_test 'a check with an unusable GITHUB_TOKEN failed'
+  [[ ! -s "$temporary/config.log" ]] || fail_test 'an unusable GITHUB_TOKEN was sent'
+  grep -F 'GITHUB_TOKEN contains a quote, backslash or line break' "$temporary/unsafe-token.err" >/dev/null ||
+    fail_test 'an unusable GITHUB_TOKEN was ignored silently'
+done
+write_receipt 1.3.1 homebrew
+
+# 13. Failure backoff matches Windows: one hour plus up to five minutes of
+#     jitter first, doubling to one day, with the counter capped at 16.
+reset_state
+FAKE_CURL_OFFLINE=1 "$root/self-update" --check >/dev/null 2>&1 || true
+first_delay=$(( $(state_field nextAttemptAt) - $(state_field lastCheckedAt) ))
+(( first_delay >= 3600 && first_delay <= 3900 )) || fail_test "first failure backoff is ${first_delay}s, expected 3600 to 3900"
+jq '.failureCount = 40' "$update/state.json" > "$update/state.next" && mv "$update/state.next" "$update/state.json"
+FAKE_CURL_OFFLINE=1 "$root/self-update" --check >/dev/null 2>&1 || true
+capped_delay=$(( $(state_field nextAttemptAt) - $(state_field lastCheckedAt) ))
+[[ "$(state_field failureCount)" == 16 ]] || fail_test "failure counter is $(state_field failureCount), expected the cap of 16"
+(( capped_delay >= 86400 && capped_delay <= 86700 )) || fail_test "capped backoff is ${capped_delay}s, expected 86400 to 86700"
+
+# 14. The schedule: switching from notify to on applies a release a notify
+#     check already found at the next launch, a shortened interval is honored,
+#     and an apply that was interrupted is retried at the next launch.
+reset_state; mkdir -p "$update"; : > "$FAKE_BREW_LOG"; : > "$temporary/schedule.log"
+now=$(date +%s)
+jq -n --argjson now "$now" '{schema:1,currentVersion:"1.3.1",availableVersion:"1.3.2",appliedVersion:"",failedVersion:"",
+  installMethod:"homebrew",lastCheckedAt:$now,failureCount:0,nextAttemptAt:($now + 86400),lastError:""}' > "$update/state.json"
+FAKE_CURL_CALL_LOG="$temporary/schedule.log" CLAUDEX_UPDATE_BACKGROUND=1 "$root/self-update" --check
+[[ ! -s "$temporary/schedule.log" ]] || fail_test 'a background check ran before its interval'
+CLAUDEX_UPDATE_BACKGROUND=1 "$root/self-update" --apply || fail_test 'background apply after notify mode failed'
+grep -Fx 'upgrade beamotech/tap/claudex' "$FAKE_BREW_LOG" >/dev/null ||
+  fail_test 'switching from notify to on waited for the next interval'
+[[ "$(jq -r .version "$config/install.json")" == 1.3.2 ]] || fail_test 'the notify mode release was not installed'
+write_receipt 1.3.1 homebrew
+reset_state; mkdir -p "$update"; : > "$temporary/schedule.log"
+jq -n --argjson now "$now" '{schema:1,currentVersion:"1.3.1",availableVersion:"",appliedVersion:"",failedVersion:"",
+  installMethod:"homebrew",lastCheckedAt:($now - 4000),failureCount:0,nextAttemptAt:($now + 82400),lastError:""}' > "$update/state.json"
+FAKE_CURL_CALL_LOG="$temporary/schedule.log" CLAUDEX_UPDATE_INTERVAL_SECONDS=3600 CLAUDEX_UPDATE_BACKGROUND=1 \
+  "$root/self-update" --check
+[[ -s "$temporary/schedule.log" ]] || fail_test 'a shortened CLAUDEX_UPDATE_INTERVAL_SECONDS was not honored'
+reset_state; : > "$FAKE_BREW_LOG"; rm -f "$FAKE_BREW_PIDS"
+CLAUDEX_TEST_MODE=1 CLAUDEX_TEST_UPDATE_COMMAND_TIMEOUT=60 FAKE_BREW_HANG=1 CLAUDEX_UPDATE_BACKGROUND=1 \
+  "$root/self-update" --apply >/dev/null 2>&1 &
+interrupted=$!
+wait_for_file "$FAKE_BREW_PIDS"
+kill -KILL "$interrupted" 2>/dev/null || true
+read -r brew_pid brew_child < "$FAKE_BREW_PIDS"
+kill -KILL "$brew_pid" "$brew_child" 2>/dev/null || true
+wait "$interrupted" 2>/dev/null || true
+sleep 2  # the dead owner's lock may be reclaimed once it is two seconds old
+CLAUDEX_UPDATE_BACKGROUND=1 "$root/self-update" --apply || fail_test 'retry after an interrupted apply failed'
+(( $(grep -c '^upgrade ' "$FAKE_BREW_LOG") == 2 )) || fail_test 'an interrupted apply was not retried at the next launch'
+write_receipt 1.3.1 homebrew
+
+# 15. A hung manager command is stopped (TERM to its process group, then KILL)
+#     and fails clearly, with or without a timeout command on the host.
+for no_timeout_command in 0 1; do
+  reset_state; rm -f "$FAKE_BREW_PIDS"
+  started=$(date +%s); hung_status=0
+  CLAUDEX_TEST_MODE=1 CLAUDEX_TEST_UPDATE_COMMAND_TIMEOUT=1 CLAUDEX_TEST_UPDATE_KILL_GRACE=1 \
+    CLAUDEX_TEST_UPDATE_NO_TIMEOUT_COMMAND="$no_timeout_command" FAKE_BREW_HANG=1 \
+    "$root/self-update" --apply >/dev/null 2>"$temporary/hung.err" || hung_status=$?
+  elapsed=$(( $(date +%s) - started ))
+  (( hung_status == 1 && elapsed < 30 )) || fail_test "hung brew (fallback $no_timeout_command) exited $hung_status after ${elapsed}s"
+  grep -F 'Homebrew upgrade timed out after 1 seconds' "$temporary/hung.err" >/dev/null ||
+    fail_test "hung brew timeout was not explained: $(cat "$temporary/hung.err")"
+  [[ "$(state_field failedVersion)" == 1.3.2 ]] || fail_test 'hung brew was not recorded as a failed update'
+  [[ ! -e "$update/lock" ]] || fail_test 'hung brew left the update lock behind'
+  if [[ -r "$FAKE_BREW_PIDS" ]]; then
+    read -r brew_pid brew_child < "$FAKE_BREW_PIDS"
+    for attempt in {1..100}; do kill -0 "$brew_pid" 2>/dev/null || kill -0 "$brew_child" 2>/dev/null || break; sleep 0.05; done
+    if kill -0 "$brew_pid" 2>/dev/null || kill -0 "$brew_child" 2>/dev/null; then
+      fail_test "hung brew (fallback $no_timeout_command) left processes running"
+      kill -KILL "$brew_pid" "$brew_child" 2>/dev/null || true
+    fi
+  else fail_test 'hung brew did not start'; fi
+done
+
+# 16. A tap or bucket that still fetches from the former BeamoINT owner is
+#     refused with the documented repair; a repaired tap keeps working.
+mkdir -p "$FAKE_TAP_ROOT/beamoint-tap" "$SCOOP/buckets/beamoint" "$SCOOP/buckets/main"
+printf '%s\n' 'https://github.com/BeamoINT/homebrew-tap' > "$FAKE_TAP_ROOT/beamoint-tap/origin-url"
+reset_state; : > "$FAKE_BREW_LOG"
+legacy_status=0
+FAKE_BREW_TAPS='homebrew/core beamoint/tap' "$root/self-update" --apply >/dev/null 2>"$temporary/legacy-tap.err" || legacy_status=$?
+(( legacy_status == 1 )) || fail_test "a BeamoINT tap update exited $legacy_status"
+grep -F 'brew tap --custom-remote beamoint/tap https://github.com/BeamoTech/homebrew-tap' "$temporary/legacy-tap.err" >/dev/null ||
+  fail_test "a BeamoINT tap did not name the repair: $(cat "$temporary/legacy-tap.err")"
+[[ ! -s "$FAKE_BREW_LOG" ]] || fail_test 'brew upgrade ran through a BeamoINT tap'
+[[ "$(state_field failedError)" == *'former BeamoINT owner'* ]] || fail_test 'a BeamoINT tap failure was not recorded'
+rm -f "$FAKE_TAP_ROOT/beamoint-tap/origin-url"
+reset_state
+FAKE_BREW_TAPS='beamoint/tap' "$root/self-update" --apply >/dev/null 2>"$temporary/legacy-tap.err" &&
+  fail_test 'a beamoint tap with an unreadable remote was trusted'
+printf '%s\n' 'https://github.com/BeamoTech/homebrew-tap' > "$FAKE_TAP_ROOT/beamoint-tap/origin-url"
+reset_state
+FAKE_BREW_TAPS='beamoint/tap' "$root/self-update" --apply >/dev/null 2>&1 || fail_test 'a repaired beamoint tap was refused'
+grep -F 'upgrade ' "$FAKE_BREW_LOG" >/dev/null || fail_test 'a repaired beamoint tap was not upgraded'
+write_receipt 1.3.1 scoop
+printf '%s\n' 'https://github.com/ScoopInstaller/Main' > "$SCOOP/buckets/main/origin-url"
+printf '%s\n' 'https://github.com/beamoint/scoop-bucket.git' > "$SCOOP/buckets/beamoint/origin-url"
+reset_state; : > "$FAKE_SCOOP_LOG"
+"$root/self-update" --apply >/dev/null 2>"$temporary/legacy-bucket.err" && fail_test 'a BeamoINT bucket update succeeded'
+grep -F "remote set-url origin https://github.com/BeamoTech/scoop-bucket" "$temporary/legacy-bucket.err" >/dev/null ||
+  fail_test "a BeamoINT bucket did not name the repair: $(cat "$temporary/legacy-bucket.err")"
+[[ ! -s "$FAKE_SCOOP_LOG" ]] || fail_test 'scoop update ran with a BeamoINT bucket'
+printf '%s\n' 'https://github.com/BeamoTech/scoop-bucket' > "$SCOOP/buckets/beamoint/origin-url"
+reset_state
+"$root/self-update" --apply >/dev/null 2>&1 || fail_test 'a repaired Scoop bucket was refused'
+grep -Fx 'update claudex' "$FAKE_SCOOP_LOG" >/dev/null || fail_test 'a repaired Scoop bucket was not updated'
+write_receipt 1.3.1 homebrew
+
+# 17. A package manager that has not published the release yet leaves it
+#     pending: no failure, no failure notice, and a retry at the interval.
+reset_state; : > "$FAKE_BREW_LOG"
+lag_output=$(FAKE_PACKAGE_VERSION=1.3.1 "$root/self-update" --apply 2>"$temporary/lag.err") ||
+  fail_test "package manager lag failed the update: $(cat "$temporary/lag.err")"
+[[ "$lag_output" == *'Homebrew does not offer Claudex 1.3.2 yet'* ]] || fail_test "package manager lag message: $lag_output"
+[[ -z "$(state_field failedVersion)" && "$(state_field failureCount)" == 0 && "$(state_field pendingVersion)" == 1.3.2 ]] ||
+  fail_test "package manager lag was recorded as a failure: $(cat "$update/state.json")"
+[[ "$("$root/self-update" --status)" == *'Waiting for the package manager to offer: 1.3.2'* ]] ||
+  fail_test 'status does not show the pending release'
+: > "$FAKE_BREW_LOG"
+CLAUDEX_UPDATE_BACKGROUND=1 "$root/self-update" --apply || fail_test 'background apply while pending failed'
+[[ ! -s "$FAKE_BREW_LOG" ]] || fail_test 'a pending release was retried before the interval'
+jq '.lastCheckedAt = 0' "$update/state.json" > "$update/state.next" && mv "$update/state.next" "$update/state.json"
+CLAUDEX_UPDATE_BACKGROUND=1 "$root/self-update" --apply || fail_test 'background apply after the interval failed'
+grep -F 'upgrade ' "$FAKE_BREW_LOG" >/dev/null || fail_test 'a pending release was not retried after the interval'
+[[ "$(jq -r .version "$config/install.json")" == 1.3.2 && -z "$(state_field pendingVersion)" ]] ||
+  fail_test 'a pending release was not installed once the manager offered it'
+write_receipt 1.3.1 homebrew; reset_state
+FAKE_PACKAGE_VERSION_FAIL=1 "$root/self-update" --apply >/dev/null 2>&1 && fail_test 'a failing package wrapper was treated as lag'
+[[ "$(state_field failedVersion)" == 1.3.2 ]] || fail_test 'a failing package wrapper was not recorded as a failure'
 
 (( failures == 0 )) || { printf '%s failing case(s)\n' "$failures" >&2; exit 1; }
 printf '%s\n' 'self-update hardening regressions passed'
