@@ -8,7 +8,7 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
 ### Security
 
 - Started the compatibility service from the private Claudex configuration
-  folder with external token store variables removed on macOS and Linux, so a
+  folder with external token store variables removed, so a
   `.env` file in the project folder can no longer redirect where it stores
   credentials. A missing or unreadable service configuration now fails with a
   repair hint instead of starting with defaults.
@@ -47,6 +47,9 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
 - Kept the permissions of an existing custom `CLAUDEX_BIN_DIR`. The installers
   now restrict only the default launcher directory or one they create, and
   refuse an existing directory that another account owns or can write.
+- The Windows installer prints a notice when the PowerShell execution policy
+  would block `claudex.ps1` in a new terminal, naming `claudex.cmd` and the per
+  user policy change.
 
 ### Fixed
 
@@ -161,6 +164,29 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
   final URL is not on GitHub or its release asset hosts. On Windows, a rate
   limited GitHub API now falls back to the public latest release redirect
   instead of stopping the bootstrap.
+- Windows launches start Claude Code, Codex, and the Fableplan planner and
+  implementer in the current PowerShell folder, including provider qualified
+  paths, instead of the folder the PowerShell process started in.
+- `claudex claude ...`, `claudex codex ...`, and managed sessions on Windows
+  start npm installed Claude Code and Codex through Node.js directly, so
+  quotes, empty arguments, JSON, and a trailing backslash arrive unchanged on
+  Windows PowerShell 5.1.
+- A Claude Code batch file that is not an npm shim receives the leader
+  instructions as a file, and an argument with a line break fails clearly
+  instead of silently dropping every later argument. The proxy health check
+  no longer passes a line break to a `curl.cmd` wrapper.
+- A Windows launch that fails or is interrupted with Ctrl+C restores the
+  caller's environment, stops its watchers, and resets the mouse pointer.
+- Refreshing the GPT model names in the managed `.claude.json` no longer
+  replaces a file PowerShell cannot parse, keeps keys that differ only by case,
+  and rewrites the file only when the names are stale.
+- The resume footer after `--fork-session` names the new forked session, and
+  the Windows footer uses the same wording as Unix.
+- `CLAUDEX_SETTINGS_FILE` set in the private env file is honored on Windows,
+  and an invalid `CLAUDEX_ALLOW_REMOTE_PROXY` exits with status 2 as on Unix.
+- The Fableplan implementer prompt uses LF line breaks on Windows, as on Unix.
+- Fableplan cleanup on Windows never asks for confirmation, and stopping an
+  oversized planner also stops the processes it started.
 
 
 ## [1.7.0] - 2026-12-14

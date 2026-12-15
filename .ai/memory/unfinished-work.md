@@ -3,6 +3,56 @@
 Canonical backlog for incomplete Claudex work. Newest items first. Verify each
 claim against current source before acting on it.
 
+## CLX-2026-12-15-W1: Windows launcher fixes (child worktree, committed locally)
+
+- Status: committed locally, not pushed. 2026-12-15, Claude Code subagent for
+  the repository owner, part of CLX-2026-12-15-01.
+- Repo/branch: BeamoTech/Claudex `worktree-agent-a7dcd3d2e3ba28f37` in
+  `.claude/worktrees/agent-a7dcd3d2e3ba28f37`, based on `fix/1.7.1-audit`
+  at `7974d38`.
+- Files: `claudex.ps1`, `statusline.ps1`, `install.ps1` (only the new
+  execution policy notice), `test.ps1`,
+  `tests/windows-launcher-regressions.test.ps1`,
+  `tests/argv-classification-parity.test.cjs`, docs, and `CHANGELOG.md`.
+- Done locally: Windows items 1 to 12 and coordinator items P1 to P7, with
+  regressions in the focused test and `test.ps1`. Local evidence: the focused
+  test passes on PowerShell 7.7.1 and Windows PowerShell 5.1; run against the
+  `7974d38` launcher it fails the argv, agents JSON, curl, Fableplan folder and
+  LF, P3, P4, P5, P6, fork footer, interrupt, settings file, and remote proxy
+  checks. Full `test.ps1` under Windows PowerShell 5.1 (the CI shell):
+  every part passed except three failures that also occur without these
+  changes (below), and those cases were run separately or skipped.
+- Failures that are not caused by this branch (seen on this loaded machine):
+  - `tests/helper-audit-regressions.ps1` fails `usage-refresh-lock-release-race`
+    (and once `lock-release-race`, `app-server-window-without-duration`) on an
+    unmodified `7974d38` worktree too. Usage helper owner should check.
+  - `tests/self-update-release-upgrade.test.ps1` failed once on "update left
+    its staging directory" (it scans the shared temp folder, so concurrent
+    runs collide) and passed when rerun alone.
+  - The `test.ps1` case "resume footer finds a hashed long project folder"
+    (added in `7974d38`) fails on Windows PowerShell 5.1: a location longer
+    than 260 characters makes every native child fail with "The directory
+    name is invalid" (`node --version` and the Codex helper). Shown with a
+    plain `& node --version` in such a folder. The case needs a fix or a 5.1
+    skip from the owner of that commit.
+- Open dependencies for the parent branch:
+  - P6 needs `preload.cjs` to write a marker to `CLAUDEX_PRELOAD_PROBE_FILE`
+    when it runs. Without that change every launch treats the preload as
+    unsupported and drops it. Owned by the preload or Unix agent.
+  - P7 changed Windows doctor lines; Unix `claudex` still prints
+    `Saved model:` and `test.zsh` expects it. Unix must match.
+  - Unix `ensure_model_display_names` overwrites a `.claude.json` that is
+    not a JSON object; Windows now leaves it unchanged with a warning. Unix
+    should match (owned by the Unix launcher agent).
+  - Item 10e is disputed: both platforms already drop
+    `CLAUDE_CODE_SUBAGENT_MODEL` for the Fableplan implementer.
+  - Item 3 proposal, not built: a native `claudex.exe` forwarder would make
+    Command Prompt callers lossless; today the documented workaround is
+    `powershell.exe -File claudex.ps1`.
+- Not run: hosted CI, the Unix suites, the release matrix.
+- Next action: parent merges this branch into `fix/1.7.1-audit`, resolves the
+  dependencies above, and reruns both full suites.
+
 ## CLX-2026-12-15-01: second production audit pass (in progress)
 
 - Status: in progress. 2026-12-15, Claude Code session for the repository

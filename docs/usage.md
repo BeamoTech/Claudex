@@ -251,6 +251,10 @@ paths use the user's Anthropic account, entitlement, and billing context rather
 than the Codex backed provider bridge. Codex cloud and remote control features
 remain available separately through `claudex codex ...`; sessions and account
 state are not interchangeable.
+A Claudex option that only applies to managed GPT sessions, such as `--sol`
+or `--ultracode`, cannot precede one of these first party routes. Claudex exits
+with status 2 and names the option and the route instead of dropping the
+option.
 
 ## Claude Code passthrough
 
@@ -302,7 +306,8 @@ passthrough matrix and upstream limitations.
 - Claude Code and CLIProxyAPI versions;
 - Codex authentication state;
 - loopback proxy health;
-- current model and model advertisement;
+- the launch model, the last `/model` choice saved in the managed settings,
+  and model advertisement;
 - permission, context, compaction, usage, update, and concurrency settings;
 - platform rendering and profile isolation.
 

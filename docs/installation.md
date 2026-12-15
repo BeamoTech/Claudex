@@ -176,6 +176,10 @@ the native PowerShell launcher plus a Command Prompt shim. Git Bash is not
 required. Open a new terminal after the first installation so the updated user
 `PATH` is visible.
 
+If the PowerShell execution policy would block `claudex.ps1` in a new
+terminal, the installer prints a notice. Run `claudex.cmd` in that case, or see
+[Windows script execution is blocked](troubleshooting.md#windows-script-execution-is-blocked).
+
 ## Verify the installation
 
 Run:

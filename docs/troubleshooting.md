@@ -233,13 +233,58 @@ This applies only to that process and does not change the machine wide policy.
 If organizational policy still blocks scripts, consult the machine
 administrator.
 
+Typing `claudex` in PowerShell runs `claudex.ps1`, which a `Restricted` or
+`AllSigned` execution policy blocks. The installer checks the policy a new
+terminal gets and prints a notice when it blocks the launcher. Either run
+`claudex.cmd`, which works in PowerShell and Command Prompt under any policy,
+or allow local scripts for your account:
+
+```powershell
+Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+```
+
+When Group Policy sets the policy, the per user setting has no effect, so use
+`claudex.cmd` or ask the administrator.
+
+## Arguments change when Claudex starts through claudex.cmd
+
+`claudex.cmd` passes its arguments to PowerShell through `cmd.exe`, which
+rewrites some of them before Claudex sees them:
+
+- `cmd.exe` expands `%NAME%` to the value of that environment variable, and a
+  value with spaces becomes several arguments;
+- a `^` outside double quotes is removed;
+- an `&`, `|`, `<`, or `>` outside double quotes ends the argument list and
+  starts another command;
+- an argument cannot contain a line break.
+
+PowerShell callers are not affected, because `claudex` there runs
+`claudex.ps1` directly. A program that needs exact arguments, such as a script
+that passes a multi line prompt or JSON, can start the PowerShell launcher
+itself instead of the batch file:
+
+```powershell
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.local\bin\claudex.ps1" --print "..."
+```
+
+Use `pwsh.exe` with the same arguments for PowerShell 7.
+
 ## Windows reports a missing Codex PowerShell shim
 
 The official Codex npm installation provides `codex.cmd` and `codex.ps1`
-together. Claudex does not run a batch shim by itself because Windows
-PowerShell 5.1 can change quoted Codex configuration arguments at that
-boundary. Rerun the documented Claudex installer so it repairs the official
-`@openai/codex` installation, then retry the command.
+together. The authentication and usage helpers do not run a batch shim by
+itself because Windows PowerShell 5.1 can change quoted Codex configuration
+arguments at that boundary. Rerun the documented Claudex installer so it
+repairs the official `@openai/codex` installation, then retry the command.
+
+The `claudex claude ...` and `claudex codex ...` routes, and managed sessions,
+read the target that an npm `claude.cmd` or `codex.cmd` shim names and start it
+through Node.js directly, so the harness receives the exact arguments on
+Windows PowerShell 5.1 and PowerShell 7. A Claude Code batch file that is not
+an npm shim runs through `cmd.exe`. Claudex then passes its own multi line
+instructions as a file, and stops with an error instead of passing an argument
+that contains a line break, because `cmd.exe` would drop every argument after
+it. Install Claude Code with its native installer or npm to avoid that limit.
 
 ## Still stuck
 
