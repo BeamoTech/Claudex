@@ -3,10 +3,14 @@
 Canonical backlog for incomplete Claudex work. Newest items first. Verify each
 claim against current source before acting on it.
 
-## CLX-2026-12-15-W1: Windows launcher fixes (child worktree, committed locally)
+## CLX-2026-12-15-W1: Windows launcher fixes (merged into the audit branch)
 
-- Status: committed locally, not pushed. 2026-12-15, Claude Code subagent for
-  the repository owner, part of CLX-2026-12-15-01.
+- Status: merged into `fix/1.7.1-audit` (`ab5649e`) on 2026-12-15; not pushed.
+  Claude Code subagent for the repository owner, part of CLX-2026-12-15-01.
+- Resolved at merge: the preload probe marker (`ecbf6ac`), the Unix doctor
+  lines (`ecbf6ac`), Unix `.claude.json` that is not an object parity (`82d3f50`), and
+  the long folder test now sized under the 260 character current folder limit
+  (`ab5649e`). The worktree and branch were removed after the merge.
 - Repo/branch: BeamoTech/Claudex `worktree-agent-a7dcd3d2e3ba28f37` in
   `.claude/worktrees/agent-a7dcd3d2e3ba28f37`, based on `fix/1.7.1-audit`
   at `7974d38`.
@@ -50,8 +54,7 @@ claim against current source before acting on it.
     Command Prompt callers lossless; today the documented workaround is
     `powershell.exe -File claudex.ps1`.
 - Not run: hosted CI, the Unix suites, the release matrix.
-- Next action: parent merges this branch into `fix/1.7.1-audit`, resolves the
-  dependencies above, and reruns both full suites.
+- Next action: tracked under CLX-2026-12-15-01.
 
 ## CLX-2026-12-15-01: second production audit pass (in progress)
 
@@ -68,31 +71,29 @@ claim against current source before acting on it.
   both platforms; CLX-2026-12-14-08 engineering items fixed or documented;
   website author metadata names Jallieson; both full suites pass; PR with
   recorded review; release 1.7.1 with packages and website updated.
-- Progress: `7974d38` fixes the long project folder resume footer and the
-  Windows env export parity (CLX-2026-12-14-08 items). `ecbf6ac` hardens the
-  Unix launcher (proxy starts from the config folder with token store
-  variables removed, newer Claude Code options, first party flag errors,
-  nested scrub, doctor, status line launch model, preload probe for Claude
-  Code 2.1.339 and later, untracked edit keys, GNU stat, racy lock reads)
-  and the release latest flag. `2c46261` corrects the docs and names
-  Jallieson as package author. Website branch `fix/jallieson-author`
-  (`3d80571`, `bd2799a`, local) names Jallieson; 34/34 tests in WSL. Four
-  worktree subagents (auth, installer, skills, Windows launcher) are
-  implementing the remaining audit findings; none merged yet.
-- Checks done for `ecbf6ac`: `bash -n`, `node --check preload.cjs`,
-  `check-preload.mjs` (new cases fail on the old preload), the new helper
-  audit case in WSL (fails on the old launcher), `check-docs`,
-  `git diff --check`, and the Bash half of the argv parity test. Expected
-  failure: the Windows half of the parity test until the Windows agent's
-  port lands. Unrun: full `test.ps1`; full Unix suite running in WSL.
-- Next action: review and merge each agent's worktree branch, rerun both
-  full suites, push, open the PR with a recorded independent review, then
-  release 1.7.1 with immutable releases enabled first.
+- Progress: Unix launcher, preload and docs work (`7974d38`, `ecbf6ac`,
+  `2c46261`, `845d519`) plus all four subagent branches are merged on
+  `fix/1.7.1-audit`: auth (`326750c`), skills (`1ecfd10`), installer
+  (`fc83f1d`) and Windows launcher (`ab5649e`). Follow up fixes: helper
+  process identity locale (`30d8f29`), test.zsh repairs (`6e14808`,
+  `2083fac`, `e2b756f`, `3676ccf`), doctor probe ordering (`bde5559`), Unix
+  parity for state that is not a JSON object (`82d3f50`). Immutable releases were enabled on
+  the repository on 2026-12-15. Website branch `fix/jallieson-author`
+  (`3d80571`, `bd2799a`, `308f477`, local) passes 34/34 in WSL.
+- Checks done: full `test.zsh` in WSL passed at `3676ccf`; on Windows at
+  `82d3f50`, `npm test`, both argv parity launchers (76 cases), plan label
+  parity, encoding and private environment checks, and `check-docs`.
+  Running: full `test.ps1` under PowerShell 5.1 and full `test.sh` in WSL at
+  `82d3f50`. Unrun: hosted CI.
+- Next action: when both full suites pass, push, open the PR with a recorded
+  independent review, merge after required checks, then release 1.7.1,
+  update the tap and bucket (Scoop `bin` to `bin\claudex-package.ps1`), and
+  merge and deploy the website branch.
 
 ## CLX-2026-12-15-02: auth bridge and usage helper fixes (child branch)
 
-- Status: fixed locally, not merged. 2026-12-15, Claude Code subagent for
-  CLX-2026-12-15-01.
+- Status: merged into `fix/1.7.1-audit` (`326750c`) on 2026-12-15; not pushed.
+  Claude Code subagent for CLX-2026-12-15-01. The pwsh 7 item below stays open.
 - Repo/branch: BeamoTech/Claudex `worktree-agent-ae9276d596891f9da` from
   `fix/1.7.1-audit` at `7974d38`; worktree
   `.claude/worktrees/agent-ae9276d596891f9da`. Local commits only, not pushed.
