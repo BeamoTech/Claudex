@@ -202,6 +202,15 @@ for (const path of collectMarkdown(root)) {
       failures.push(`${relativePath}:${segment.line} contains a hyphenated prose word: ${compound[0]}`);
     }
   }
+  // The Windows compatibility service runs as cliproxyapi-<version>.exe, so an
+  // exact `Get-Process cliproxyapi` stops nothing. A bare `pkill -x` or
+  // `taskkill /im` would also stop a CLIProxyAPI the user runs elsewhere.
+  for (const [pattern, reason] of [
+    [/Get-Process\s+(?:-Name\s+)?['"]?cliproxyapi['"]?(?![\w*-])/, 'matches no versioned Windows service process'],
+    [/pkill\s+-x\s+cliproxyapi|taskkill\b[^\n]*cliproxyapi/i, 'stops CLIProxyAPI processes that Claudex did not start'],
+  ]) {
+    if (pattern.test(source)) failures.push(`${relativePath} has a compatibility service stop command that ${reason}`);
+  }
   const linkPattern = /!?\[[^\]]*\]\(([^)]+)\)/g;
   for (const match of source.matchAll(linkPattern)) {
     const rawTarget = match[1];

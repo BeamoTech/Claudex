@@ -271,7 +271,7 @@ rm -rf "$HOME/.config/claudex"
 Windows PowerShell:
 
 ```powershell
-Get-Process cliproxyapi -ErrorAction SilentlyContinue |
+Get-Process -Name 'cliproxyapi*' -ErrorAction SilentlyContinue |
   Where-Object { $_.Path -like "$env:USERPROFILE\.config\claudex\*" } |
   Stop-Process -Force
 Remove-Item "$env:USERPROFILE\.local\bin\claudex.cmd" -Force -ErrorAction SilentlyContinue

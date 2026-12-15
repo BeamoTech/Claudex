@@ -79,6 +79,11 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
 - Kept error output from a bounded update step on macOS, where no `timeout`
   command exists, and stopped the step when the update is interrupted.
 - Judged a symbolic link `CLAUDEX_BIN_DIR` by the directory it points to.
+- Corrected the documented Windows command that stops the compatibility
+  service before removal or after an update. It named `cliproxyapi` exactly,
+  which matches no versioned `cliproxyapi-<version>.exe` process, so removing
+  the private config directory failed on the running binary. The documented
+  Unix and Windows commands now stop only the copy Claudex installed.
 - `claudex doctor` shows the launch model and the last `/model` choice
   separately.
 - Claude Code 2.1.339 and later ignore Claudex's terminal preload. Claudex now

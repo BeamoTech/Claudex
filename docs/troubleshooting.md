@@ -161,14 +161,18 @@ An update installs the newly pinned compatibility service, but a service that an
 earlier release already started keeps serving open sessions until it stops.
 `claudex --doctor` reports the installed binary. To switch right away, close
 every Claudex session and stop the old service; the next `claudex` starts the
-pinned version.
+pinned version. These commands stop only the copy Claudex installed, so a
+CLIProxyAPI you run for something else keeps running. With a custom
+`CLAUDEX_CONFIG_DIR`, use that path instead.
 
 ```bash
-pkill -x cliproxyapi
+pkill -f "$HOME/.config/claudex/bin/cliproxyapi" || true
 ```
 
 ```powershell
-Get-Process -Name 'cliproxyapi*' -ErrorAction SilentlyContinue | Stop-Process
+Get-Process -Name 'cliproxyapi*' -ErrorAction SilentlyContinue |
+  Where-Object { $_.Path -like "$env:USERPROFILE\.config\claudex\*" } |
+  Stop-Process -Force
 ```
 
 ## `jq` is missing

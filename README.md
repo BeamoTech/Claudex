@@ -105,7 +105,8 @@ For release downloads, system requirements, updating, and removal, see the [inst
   Claude commands, and enabled plugin skills, with native `/skill` execution
   and Codex style `$skill` references inside Claudex.
 - The detected ChatGPT subscription tier in the startup banner instead of
-  Claude Code's misleading API billing label.
+  Claude Code's misleading API billing label, on Claude Code builds before
+  2.1.339 that still load the Claudex terminal preload.
 - Native agent activity labels that include model, reasoning effort, and task,
   such as `Sol (high) - Audit JSON parser bugs`.
 - Supported launchers and installers for macOS, Linux, Windows, and WSL, with
