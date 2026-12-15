@@ -3,6 +3,47 @@
 Canonical backlog for incomplete Claudex work. Newest items first. Verify each
 claim against current source before acting on it.
 
+## CLX-2026-12-15-01: 1.7.1 audit fixes A to O (child branch, local only)
+
+- Status: local commits done; not pushed, not merged, not released.
+  2026-12-15, Claude Code subagent for the repository owner.
+- Repo/ref: BeamoTech/Claudex branch `worktree-agent-a2cac9e8f05001dcf`
+  (from `fix/1.7.1-audit` at `f702ad9`), worktree
+  `.claude/worktrees/agent-a2cac9e8f05001dcf`. Commits `99559f6`, `9da5c4e`,
+  `634a7b1`, `18d6751`, `abf6854` and a docs path fix on top.
+- Fixed with regressions on both platforms where they apply: A Unix
+  `GITHUB_TOKEN` (stdin config, api.github.com only, no redirects, unsafe
+  tokens refused); B Unix command time limits (900, 600, 1200 seconds, whole
+  process group stopped); C and D one schedule and backoff on both
+  platforms; E wrapper setup skips the service start; F BeamoINT tap and
+  bucket refusal; G LF rules for `self-update`, `env.example` and a docs
+  check for every `#!` script; H `LC_ALL=C TZ=UTC0 ps` identity in
+  `claudex` and `self-update` with legacy owners accepted; I package lag is
+  pending; J custom `CLAUDEX_BIN_DIR` permissions kept, unsafe ones
+  refused; K Windows PATH rollback removes only added entries; L Windows
+  removes superseded managed proxies (Unix keeps one unversioned file, no
+  accumulation); M Windows `releases/download` asset URLs; N
+  `bin/claudex-package.ps1`; O bootstrap redirect limits, host allowlist and
+  Windows API fallback.
+- Checks passed locally: Unix (WSL Ubuntu) `self-update-hardening`,
+  `self-update`, `bootstrap`, `installer`, `installer-hardening`,
+  `background-watcher`, `helper-audit` regressions, `self-update-release-
+  upgrade.sh`, `npm test`, `build-release.sh`, `check-release-artifacts.sh`;
+  Windows PS 5.1 `self-update-hardening.test.ps1`,
+  `installer-hardening.ps1`, `bootstrap-windows.test.ps1` (also pwsh 7),
+  `self-update-release-upgrade.test.ps1`, `self-update-lock-regressions.ps1`,
+  `npm test`; `check-docs`, `bash -n`, PowerShell parser, `git diff --check`.
+  New tests were shown to fail on the previous code.
+- Not run: full `test.sh` and `test.ps1` (machine load), macOS (the `set -m`
+  fallback ran on Linux only; macOS `ps` and `stat` paths are untested),
+  hosted CI.
+- Remaining for another owner: `codex-session` line 45 and `usage-limit`
+  line 81 read `ps -o lstart=` without `LC_ALL=C TZ=UTC0` (the other
+  agent's files). The Scoop bucket manifest must point `bin` at
+  `bin\claudex-package.ps1` after release.
+- Next action: coordinator reviews and merges this branch into
+  `fix/1.7.1-audit`, then runs the full local gates before any PR.
+
 ## CLX-2026-12-14-09: automated review and labeler availability (open)
 
 - Status: open. 2026-12-14, Claude Code session for the repository owner.
