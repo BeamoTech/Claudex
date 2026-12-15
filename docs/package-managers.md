@@ -86,9 +86,11 @@ On Windows the package ships two equivalent entry points:
 `bin` entry should point at `bin\claudex-package.ps1`. Scoop runs a `.cmd`
 target through `cmd.exe`, which expands `%NAME%` and treats `&`, `|`, `<` and
 `>` inside arguments as commands, so a prompt such as `claudex "100% done & ok"`
-would change on the way to Claudex. The PowerShell entry passes every argument
-to Node exactly and returns its exit code. The `.cmd` entry remains for
-existing manifests.
+would change on the way to Claudex. The PowerShell entry passes the arguments
+it receives to Node exactly and returns its exit code. PowerShell itself
+consumes a bare `--` and splits an option written as `-name:value` before any
+script sees them, so put prompt text that starts with a dash in quotes. The
+`.cmd` entry remains for existing manifests.
 
 The public `claudex` command remains owned by Homebrew or Scoop. Claudex keeps
 its internal managed launcher under `~/.config/claudex/package-bin`, preventing

@@ -10,9 +10,9 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
 ### Security
 
 - Started the compatibility service from the private Claudex configuration
-  folder with external token store variables removed, so a
-  `.env` file in the project folder can no longer redirect where it stores
-  credentials. A missing or unreadable service configuration now fails with a
+  folder with its token store, cloud deploy, and writable path variables
+  removed in either letter case, so a `.env` file or shell setting in the
+  project folder can no longer redirect where it stores credentials. A missing or unreadable service configuration now fails with a
   repair hint instead of starting with defaults.
 - Enabled GitHub immutable releases, so the tag and assets of a published
   release can no longer be replaced.
@@ -71,8 +71,14 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
   cannot follow (such as `Ctrl-W`, `Ctrl-K`, Alt word keys and modified
   arrows), so a changed prompt is never replaced with a stray `opusplan`
   message.
-- Lock and status line timestamps use GNU `stat` first, and lock files that
-  disappear mid read no longer print shell errors.
+- Lock and status line timestamps use GNU `stat` first in every helper, and
+  lock files that disappear mid read no longer print shell errors.
+- Started Codex for a token refresh or usage fallback without a byte order
+  mark on Windows PowerShell 5.1 with a UTF-8 console, which Codex could not
+  read.
+- Kept error output from a bounded update step on macOS, where no `timeout`
+  command exists, and stopped the step when the update is interrupted.
+- Judged a symbolic link `CLAUDEX_BIN_DIR` by the directory it points to.
 - `claudex doctor` shows the launch model and the last `/model` choice
   separately.
 - Claude Code 2.1.339 and later ignore Claudex's terminal preload. Claudex now

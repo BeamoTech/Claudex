@@ -1,7 +1,9 @@
 # Package manager entry point for PowerShell. It does what claudex-package.cmd
 # does, without cmd.exe: a Scoop shim for a .cmd target runs every argument
 # through cmd, which expands %NAME% and treats & | < > as commands. Here each
-# argument reaches Node exactly as typed and the exit code is returned.
+# argument PowerShell hands this script reaches Node exactly, and the exit code
+# is returned. PowerShell's own parameter binding still consumes a bare -- and
+# splits -name:value before this script runs.
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
 

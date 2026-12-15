@@ -964,6 +964,25 @@ namespace Claudex {
 '@
 }
 
+# On .NET Framework (Windows PowerShell 5.1) Process.Start writes the console
+# input encoding's byte order mark to a redirected stdin. With a UTF-8 console
+# (chcp 65001 or the system UTF-8 option) that mark precedes the first JSON-RPC
+# line and codex app-server never answers. Start with a mark free encoding.
+function Start-ProcessWithoutInputPreamble([Diagnostics.Process] $Process) {
+    $savedInputEncoding = $null
+    try {
+        $currentInputEncoding = [Console]::InputEncoding
+        if ($currentInputEncoding.CodePage -eq 65001 -and $currentInputEncoding.GetPreamble().Length -gt 0) {
+            [Console]::InputEncoding = New-Object Text.UTF8Encoding($false)
+            $savedInputEncoding = $currentInputEncoding
+        }
+    } catch { $savedInputEncoding = $null }
+    try { return $Process.Start() }
+    finally {
+        if ($null -ne $savedInputEncoding) { try { [Console]::InputEncoding = $savedInputEncoding } catch { } }
+    }
+}
+
 function Stop-AppServerTree($Process) {
     try { $Process.StandardInput.Close() } catch { }
     if ($Process.HasExited) { try { $Process.WaitForExit() } catch { }; return }
@@ -1012,7 +1031,7 @@ function Get-AppServerUsageResponse {
     $stderrTask = $null
     $processStarted = $false
     try {
-        if (-not $process.Start()) { throw 'could not start Codex app-server.' }
+        if (-not (Start-ProcessWithoutInputPreamble $process)) { throw 'could not start Codex app-server.' }
         $processStarted = $true
         Initialize-CappedStreamReader
         # Drain stderr independently and retain at most 64 KiB. The drain keeps

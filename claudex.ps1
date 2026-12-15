@@ -397,6 +397,13 @@ function Get-NpmShimLaunch([string] $ShimPath) {
         if (-not $nodeCommand) { return $null }
         $nodePath = [string] $nodeCommand.Source
     }
+    # Only a real executable takes an exact argv. A node.cmd or node.bat wrapper
+    # would run through cmd.exe, and npm's .ps1 shim would pass it arguments
+    # with PowerShell's batch quoting, so run the .cmd shim through the quoted
+    # cmd.exe path instead.
+    if ([IO.Path]::GetExtension($nodePath) -notin @('.exe', '.com')) {
+        return [pscustomobject]@{ Kind = 'Cmd'; FileName = $cmdShim; Prefix = [string[]] @() }
+    }
     return [pscustomobject]@{ Kind = 'Process'; FileName = $nodePath; Prefix = [string[]] @($targetPath) }
 }
 
@@ -651,7 +658,9 @@ function Get-ClaudeArgvClassification([string[]] $Arguments) {
         $inlineName = if ($isOption -and $equalsIndex -gt 0) { $token.Substring(0, $equalsIndex) } else { '' }
         $inlineValue = if ($inlineName) { $token.Substring($equalsIndex + 1) } else { '' }
         if ($token -cin $claudexPrefixOptions) {
-            if (-not $result.FirstPartyToken -and -not $result.ManagedOnlyOption -and $token -cin $claudexManagedOnlyOptions) {
+            # A managed only option conflicts with a first party route wherever
+            # it appears, as on Unix.
+            if (-not $result.ManagedOnlyOption -and $token -cin $claudexManagedOnlyOptions) {
                 $result.ManagedOnlyOption = $token
             }
             $index++
@@ -679,7 +688,7 @@ function Get-ClaudeArgvClassification([string[]] $Arguments) {
             elseif ($optionName -ceq '--permission-mode') { $result.PermissionOption = $true }
             elseif ($optionName -ceq '--environment') {
                 $result.FirstPartyRoute = $true
-                if (-not $result.FirstPartyToken) { $result.FirstPartyToken = $token }
+                if (-not $result.FirstPartyToken) { $result.FirstPartyToken = $optionName }
             }
             elseif ($optionName -ceq '--model') {
                 $result.ModelOption = $true
@@ -724,7 +733,8 @@ function Get-ClaudeArgvClassification([string[]] $Arguments) {
         }
         if ($inlineName -cin $claudeFirstPartyOptions) {
             $result.FirstPartyRoute = $true
-            if (-not $result.FirstPartyToken) { $result.FirstPartyToken = $token }
+            # Name only the option, as Unix does, so a typed value is not echoed.
+            if (-not $result.FirstPartyToken) { $result.FirstPartyToken = $inlineName }
             $index++
             continue
         }

@@ -126,6 +126,7 @@ try {
     & (Join-Path $root 'tests/proxy-recovery-powershell.test.ps1')
     & (Join-Path $root 'tests/windows-launcher-regressions.test.ps1')
     & (Join-Path $root 'tests/helper-audit-regressions.ps1')
+    & (Join-Path $root 'tests/appserver-stdin-preamble.test.ps1')
     & node (Join-Path $root 'tests/plan-label-parity.test.cjs')
     Assert-True ($LASTEXITCODE -eq 0) 'launcher plan labels match the shared table'
     & (Join-Path $root 'tests/self-update-hardening.test.ps1')

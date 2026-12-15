@@ -957,6 +957,25 @@ function Write-TokenRefreshAttempt {
     }
 }
 
+# On .NET Framework (Windows PowerShell 5.1) Process.Start writes the console
+# input encoding's byte order mark to a redirected stdin. With a UTF-8 console
+# (chcp 65001 or the system UTF-8 option) that mark precedes the first JSON-RPC
+# line and codex app-server never answers. Start with a mark free encoding.
+function Start-ProcessWithoutInputPreamble([Diagnostics.Process] $Process) {
+    $savedInputEncoding = $null
+    try {
+        $currentInputEncoding = [Console]::InputEncoding
+        if ($currentInputEncoding.CodePage -eq 65001 -and $currentInputEncoding.GetPreamble().Length -gt 0) {
+            [Console]::InputEncoding = New-Object Text.UTF8Encoding($false)
+            $savedInputEncoding = $currentInputEncoding
+        }
+    } catch { $savedInputEncoding = $null }
+    try { return $Process.Start() }
+    finally {
+        if ($null -ne $savedInputEncoding) { try { [Console]::InputEncoding = $savedInputEncoding } catch { } }
+    }
+}
+
 function Stop-TokenRefreshServer($Process) {
     try { $Process.StandardInput.Close() } catch { }
     # Closing stdin lets the server exit by itself; end the tree only if it stays.
@@ -1005,7 +1024,7 @@ function Invoke-CodexTokenRefresh {
     $process.StartInfo = $startInfo
     $processStarted = $false
     try {
-        if (-not $process.Start()) { return $false }
+        if (-not (Start-ProcessWithoutInputPreamble $process)) { return $false }
         $processStarted = $true
         # Drain stderr so a noisy child cannot fill the pipe; it is discarded.
         [void] $process.StandardError.ReadToEndAsync()

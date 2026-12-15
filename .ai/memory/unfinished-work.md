@@ -167,6 +167,29 @@ claim against current source before acting on it.
   `bin\claudex-package.ps1` after release.
 - Next action: tracked under CLX-2026-12-15-01 (full gates, PR, release).
 
+## CLX-2026-12-15-05: low severity review notes left open on PR #41 (open)
+
+- Status: open, low priority. 2026-12-15, Claude Code session for the
+  repository owner, from the independent review of PR #41.
+- Logout without the lock: a sync that already holds the lock and has passed
+  its fingerprint check could publish the old bridge after a logout that gave
+  up waiting (about 5 seconds). Needs a sync stalled past that timeout.
+  Acceptance: logout removes the bridge again after the stalled sync, or sync
+  rechecks the Codex login immediately before publishing. Files:
+  `codex-session` (logout), `codex-session.ps1`.
+- Process identity transition on macOS and BSD only: a process still running
+  1.7.0 compares its local time `lstart` with an owner written in the new
+  fixed format, so during an overlapping upgrade in a time zone other than UTC
+  it can treat a live new owner as stale. It resolves once every session runs
+  1.7.1; Linux uses `/proc` identities. Acceptance: documented as a transition
+  limit, or new owners also record the legacy form.
+- Not reproduced: review finding that a `node.cmd` wrapper reaches cmd.exe
+  with backslash quoting. The launcher now routes that case through its
+  quoted cmd.exe path anyway, with a regression in
+  `tests/windows-launcher-regressions.test.ps1`.
+- Next action: decide on the logout recheck when the auth helpers are next
+  changed; no blocker.
+
 ## CLX-2026-12-15-04: skill bridge follow ups from the second audit (open)
 
 - Status: open, low priority. 2026-12-15, Claude Code session for the

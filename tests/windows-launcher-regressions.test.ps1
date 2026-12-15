@@ -289,6 +289,20 @@ try {
     $shell = $shells[0]
     $shellName = [IO.Path]::GetFileNameWithoutExtension($shell)
 
+    # A node.cmd wrapper ahead of node.exe on PATH would run through cmd.exe,
+    # which ignores the backslash quoting of an exact argv. The shim then
+    # stays on the batch file path, so an embedded quote never lets cmd run
+    # the rest of the argument as a command.
+    $wrapperDirectory = Join-Path $temporary 'node-wrapper'
+    [IO.Directory]::CreateDirectory($wrapperDirectory) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $wrapperDirectory 'node.cmd'), "@`"$([string] $nodeCommand.Source)`" %*`r`n", $utf8)
+    $injectionMarker = Join-Path $workDirectory 'node-wrapper-injected.txt'
+    Remove-Item -LiteralPath $injectionMarker -Force -ErrorAction SilentlyContinue
+    $wrapperEnvironment = Get-TestEnvironment
+    $wrapperEnvironment['PATH'] = $wrapperDirectory + ';' + $wrapperEnvironment['PATH']
+    $result = Invoke-Launcher $shell @('claude', "a`" & echo injected> `"$injectionMarker`" & `"b") $wrapperEnvironment
+    Assert-LauncherTest (-not (Test-Path -LiteralPath $injectionMarker)) "$shellName never hands an exact argv to a node.cmd wrapper; $(Format-Result $result)"
+
     # Managed launch through the npm shim: the JSON agents definition and the
     # multi-line leader guard arrive intact in the caller's folder.
     $result = Invoke-Launcher $shell @('managed-argv-test')
@@ -352,7 +366,8 @@ try {
     # P3: a managed-only Claudex flag before a first party route exits 2.
     foreach ($case in @(
             @{ Arguments = @('--sol', '--remote-control'); Flag = '--sol'; Route = '--remote-control' },
-            @{ Arguments = @('--ultracode', '--rc=session'); Flag = '--ultracode'; Route = '--rc=session' },
+            @{ Arguments = @('--ultracode', '--rc=session'); Flag = '--ultracode'; Route = '--rc' },
+            @{ Arguments = @('--rc', '--sol'); Flag = '--sol'; Route = '--rc' },
             @{ Arguments = @('--luna', 'remote-control'); Flag = '--luna'; Route = 'remote-control' })) {
         $result = Invoke-Launcher $shell ([string[]] $case.Arguments)
         $expected = "claudex: $($case.Flag) applies only to managed GPT sessions; remove it to use $($case.Route)."
