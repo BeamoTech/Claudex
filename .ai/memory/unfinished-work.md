@@ -3,9 +3,36 @@
 Canonical backlog for incomplete Claudex work. Newest items first. Verify each
 claim against current source before acting on it.
 
+## CLX-2026-12-14-07: Claudex 1.7.0 release closeout
+
+- Status: done, except the open items below. 2026-12-15, Claude Code
+  session for the repository owner, under the owner's full release grant.
+- Claudex: PR #39 squash merged as `d0ada93` after all required checks
+  passed on `0dad177`; main CI passed on `d0ada93`. Annotated tag `v1.7.0`
+  on `d0ada93`; the release workflow passed its full gate and published
+  `claudex-1.7.0.tar.gz` (sha256 `06b7e96c...`) and
+  `claudex-1.7.0-windows.zip` (sha256 `f077a1fe...`), both verified against
+  `SHA256SUMS` and the GitHub digests after an independent download.
+- Real upgrade: a published v1.6.4 install in a throwaway WSL home ran
+  `claudex self-update --apply` and reached 1.7.0 (Claude Code and Codex were
+  stand ins there). The 1.7.0 updater always downloads from `BeamoTech/Claudex`
+  and accepts the legacy `BeamoINT` receipt spelling only as a trust value.
+- Packages: the Homebrew tap (`67f0b1a`) and Scoop bucket (`c5cf4eb`) point at 1.7.0
+  with the exact hashes; their manual verify workflows passed (Homebrew on
+  macOS 15; Scoop on Windows including the upgrade from 1.6.4).
+- Website: PR #2 (`01e9fd4`) and PR #3 (`LF deploy guard`) merged with
+  recorded independent reviews. The first deploy came from a Windows CRLF
+  checkout and broke `curl | bash` for a few minutes; it was redeployed from
+  an LF tree (version `83ba4cf2`). Production checks: no CR bytes, one hop
+  `www` and `http` redirects, HSTS, `noindex` on installers, and the live
+  `install.sh` installs 1.7.0. `npm run deploy` now refuses CRLF assets.
+- Open: Greptile has not reviewed any BeamoTech PR since 2026-12-12 (cause
+  unknown; installation active). The optional labeler workflow has a startup
+  failure on PRs (cause not investigated; not a required check).
+
 ## CLX-2026-12-14-03: public release with owner approval
 
-- Status: in progress. 2026-12-14, Claude Code session. The owner granted
+- Status: done. Shipped in Claudex 1.7.0 (squash merge `d0ada93`, PR #39); see CLX-2026-12-14-07. Original: in progress. 2026-12-14, Claude Code session. The owner granted
   full permission to decide, push, release and deploy, and named `jallieson`
   as the account (CODEOWNERS, MAINTAINERS and LICENSE updated in `322085a`).
 - Running in parallel worktrees from `322085a`: `t3/auto-update-hardening`,
@@ -98,7 +125,7 @@ claim against current source before acting on it.
   updated. The BeamoINT name cannot be registered through the API.
 ## CLX-2026-12-14-04: automatic update hardening (child branch)
 
-- Status: source work complete and committed locally; waiting for the parent
+- Status: done. Shipped in Claudex 1.7.0 (squash merge `d0ada93`, PR #39); see CLX-2026-12-14-07. Original: source work complete and committed locally; waiting for the parent
   to review and merge. Nothing is pushed, tagged or opened as a PR.
 - Date/author: 2026-12-14, Claude Code implementation subagent for the
   repository owner
@@ -137,7 +164,7 @@ claim against current source before acting on it.
 - Next action: the parent reviews and merges `t3/auto-update-hardening`.
 ## CLX-2026-12-14-05: improvement sweep (launcher parity, test hygiene, user review)
 
-- Status: done locally; not pushed, no PR (the parent task forbids both).
+- Status: done. Shipped in Claudex 1.7.0 (squash merge `d0ada93`, PR #39); see CLX-2026-12-14-07. Original: done locally; not pushed, no PR (the parent task forbids both).
 - Date/author: 2026-12-14, Claude Code implementation subagent for the
   repository owner.
 - Repo/branch: BeamoTech/Claudex, `t3/improvement-sweep` from `322085a`
@@ -186,7 +213,7 @@ claim against current source before acting on it.
   normal gated flow.
 ## CLX-2026-12-14-06: installer hardening (child branch)
 
-- Status: complete locally; awaiting parent review and merge
+- Status: done. Shipped in Claudex 1.7.0 (squash merge `d0ada93`, PR #39); see CLX-2026-12-14-07. Original: complete locally; awaiting parent review and merge
 - Date/author: 2026-12-14, Claude Code implementation subagent for the
   repository owner
 - Repo/branch: BeamoTech/Claudex, `t3/installer-hardening` from `322085a`
@@ -258,7 +285,7 @@ claim against current source before acting on it.
 
 ## CLX-2026-12-14-01: production audit, GPT-6 model migration, bug sweep
 
-- Status: in progress
+- Status: done. Shipped in Claudex 1.7.0 (squash merge `d0ada93`, PR #39); see CLX-2026-12-14-07.
 - Date/author: 2026-12-14, Claude Code session for the repository owner
 - Repo/branch: BeamoTech/Claudex, `fix/gpt6-models-and-production-audit`
   from `main` at `ce4099c` (local only, not pushed)
