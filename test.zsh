@@ -1568,7 +1568,7 @@ unicode_resume_output=$(cd "$unicode_project" && LC_ALL=C FAKE_CLAUDE_RESUME=1 C
 # A project folder name longer than 200 characters is shortened and hashed.
 # The fake also writes a foreign session into another folder with the same
 # 200 character prefix, which must not count as a second match.
-long_segment=${(l:120::l:)}
+long_segment=$(printf "l%.0s" {1..120})
 long_project="$tmp/$long_segment/$long_segment"
 mkdir -p "$long_project"
 long_resume_output=$(cd "$long_project" && FAKE_CLAUDE_RESUME=1 FAKE_PREFIX_SIBLING_RESUME=1 \
