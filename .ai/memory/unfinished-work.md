@@ -63,11 +63,14 @@ claim against current source before acting on it.
   changelog wording corrected. Its migration finding was first fixed in
   `9ec9331` for every managed key; round 10 (`48da286...9ec9331`) showed that
   misread valid commented lines and hid path typos, so the final fix parses
-  every line first and migrates only an unreadable plain
-  `CLAUDEX_PROXY_TOKEN=` line (the only managed value an old installer could
-  write with a leading quote in a working install; URLs and absolute Windows
-  paths cannot start with one). The token is rewritten into the env file and
-  proxy config together, so a changed reading of `'abc' #x` is harmless.
+  every other line first and keeps the old literal reading only for a plain
+  uppercase `CLAUDEX_PROXY_TOKEN=` line that starts with a quote but does not
+  end with it (the only managed value an old installer could write with a
+  leading quote in a working install, and a shape 1.7.0 never writes; URLs
+  and absolute Windows paths cannot start with a quote). Round 11
+  (`9ec9331...a51cb31`) showed the literal reading must stay, because a
+  custom proxy config is not rewritten. Accepted: a hand typed
+  `CLAUDEX_PROXY_TOKEN="abc" # note` keeps its literal text.
   Local Windows runs under heavy machine load (other projects' test runs)
   timed out the publication ABA creator wait (20 s) twice; with 60 s it
   passed and logged 13 s and 8 s after release, so it was startup and retry

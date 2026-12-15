@@ -32,12 +32,12 @@ function Write-TestStage([string] $Message) {
 
 # Child PowerShell processes can take many seconds to start on a busy machine,
 # so waits for them are generous; each still asserts the same outcome.
-function Wait-ForTestPath([string] $Path, [string] $Message, [int] $TimeoutMilliseconds = 60000) {
+function Wait-ForTestPath([string] $Path, [string] $Message, [int] $TimeoutMilliseconds = 60000, [string] $PathType = 'Any') {
     $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMilliseconds)
-    while (-not (Test-Path -LiteralPath $Path) -and [DateTime]::UtcNow -lt $deadline) {
+    while (-not (Test-Path -LiteralPath $Path -PathType $PathType) -and [DateTime]::UtcNow -lt $deadline) {
         Start-Sleep -Milliseconds 20
     }
-    Assert-True (Test-Path -LiteralPath $Path) $Message
+    Assert-True (Test-Path -LiteralPath $Path -PathType $PathType) $Message
 }
 
 function Start-TrackedTestProcess([string] $FilePath, [object[]] $ArgumentList, [string] $Label) {
@@ -3153,7 +3153,7 @@ process.stdout.write(JSON.stringify({
         $emptyCreator = $null
         try {
             $emptyCreator = Start-Process -FilePath $shellPath -ArgumentList @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $quotedUsageHelper, '-RefreshCache') -PassThru
-            Wait-ForTestPath $emptyReady 'new usage creator pauses before the empty replacement test'
+            Wait-ForTestPath $emptyReady 'new usage creator pauses before the empty replacement test' -PathType Leaf
             Remove-Item -LiteralPath $usageRefreshLock -Recurse -Force
             [IO.Directory]::CreateDirectory($usageRefreshLock) | Out-Null
             [IO.File]::WriteAllText($emptyContinue, "continue`n", $utf8)
@@ -3179,7 +3179,7 @@ process.stdout.write(JSON.stringify({
         $oldCreator = $null
         try {
             $oldCreator = Start-Process -FilePath $shellPath -ArgumentList @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $quotedUsageHelper, '-RefreshCache') -PassThru
-            Wait-ForTestPath $oldReady 'new usage creator pauses after mkdir for mixed-version replacement test'
+            Wait-ForTestPath $oldReady 'new usage creator pauses after mkdir for mixed-version replacement test' -PathType Leaf
             Remove-Item -LiteralPath $usageRefreshLock -Recurse -Force
             [IO.Directory]::CreateDirectory($usageRefreshLock) | Out-Null
             [IO.File]::WriteAllText((Join-Path $usageRefreshLock 'owner-pid'), "$legacyLiveRecord`n", $utf8)
@@ -3639,15 +3639,14 @@ exit `$LASTEXITCODE
     Assert-True (@([IO.File]::ReadAllLines($explicitLoginLog)).Count -eq 1) 'explicit -Login runs even for an already-valid Codex session'
 
     # Installers before 1.7.0 could write a proxy token that starts with a
-    # quote unquoted, and read it literally. A reinstall keeps that literal
-    # token and writes it quoted, so the launcher reads the same value. A
-    # token line that reads cleanly, such as a quoted value with a comment,
-    # is read the way the launcher reads it.
+    # quote but does not end with it unquoted, and read it literally. A
+    # reinstall keeps that literal token (a custom proxy config still holds
+    # it) and writes it quoted, so the launcher reads the same value.
     $legacyQuoteEnvPath = Join-Path $env:CLAUDEX_CONFIG_DIR 'env'
     $legacyQuoteEnvBefore = [IO.File]::ReadAllText($legacyQuoteEnvPath)
     foreach ($legacyCase in @(
         @{ Line = 'CLAUDEX_PROXY_TOKEN="legacy token'; Expected = 'CLAUDEX_PROXY_TOKEN=""legacy token"' },
-        @{ Line = "CLAUDEX_PROXY_TOKEN='commented' # token"; Expected = 'CLAUDEX_PROXY_TOKEN=commented' }
+        @{ Line = "CLAUDEX_PROXY_TOKEN='legacy' #token"; Expected = "CLAUDEX_PROXY_TOKEN=`"'legacy' #token`"" }
     )) {
         $legacyQuoteLines = @([IO.File]::ReadAllLines($legacyQuoteEnvPath) | ForEach-Object { if ($_.StartsWith('CLAUDEX_PROXY_TOKEN=')) { $legacyCase.Line } else { $_ } })
         [IO.File]::WriteAllText($legacyQuoteEnvPath, (($legacyQuoteLines -join "`n") + "`n"), $utf8)
@@ -3673,6 +3672,7 @@ exit `$LASTEXITCODE
         @{ Line = 'export CLAUDEX_EFFORT="high'; Name = 'CLAUDEX_EFFORT' },
         @{ Line = 'CLAUDEX_PROXY_URL="http://127.0.0.1:8318'; Name = 'CLAUDEX_PROXY_URL' },
         @{ Line = 'export CLAUDEX_PROXY_TOKEN="typed token'; Name = 'CLAUDEX_PROXY_TOKEN' },
+        @{ Line = 'claudex_proxy_token="typed token'; Name = 'claudex_proxy_token' },
         @{ Line = "CLAUDEX_MODEL='gpt-6.3-astra"; Name = 'CLAUDEX_MODEL' }
     )) {
         $brokenEnvLines = @([IO.File]::ReadAllLines($brokenEnvPath) | Where-Object { $_ -notmatch ('^\s*(?:export\s+)?' + $brokenCase.Name + '=') }) + $brokenCase.Line
