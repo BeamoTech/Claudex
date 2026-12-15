@@ -73,7 +73,10 @@ claim against current source before acting on it.
   with warnings or custom config inspection; each variant broke some custom
   config or hid the change in background self updates, so the literal rule
   stands. URLs and absolute Windows paths cannot start with a quote, so a
-  broken quote there stops the install.
+  broken quote there stops the install. Accepted limitation, documented in
+  `docs/configuration.md`: a token line typed by hand on 1.7.0 in that shape
+  (`CLAUDEX_PROXY_TOKEN="abc" # note`) is kept literally at the next Windows
+  reinstall, while the Unix installer reads `abc`.
   Local Windows runs under heavy machine load (other projects' test runs)
   timed out the publication ABA creator wait (20 s) twice; with 60 s it
   passed and logged 13 s and 8 s after release, so it was startup and retry
@@ -82,10 +85,15 @@ claim against current source before acting on it.
   Disputed: a missing account keeps the exit 14 message because a fresh
   `claudex --login` is the repair; PowerShell 7 date conversion of a claim is
   moot because account IDs are UUIDs.
-- Hosted CI passed all required checks on `cbaab6b`, `7f3f71f`, `cb9ed5e`,
-  `ca86ba6`, `17ca590` and `97c2430`. `48da286` and `9ec9331` are pushed. Next:
-  full suites on the round 9 fixes, push, record the review on PR #39, merge
-  after checks pass, then release.
+- State on 2026-12-14: all review fixes through round 15 are pushed; head
+  `7822cfb` on `fix/gpt6-models-and-production-audit`. Hosted CI passed all
+  required checks on `cbaab6b`, `7f3f71f`, `cb9ed5e`, `ca86ba6`, `17ca590`,
+  `97c2430` and `9ec9331`; later heads are pending. Local evidence: the full
+  Windows suite passed on every pushed round (`48da286`, `9ec9331`, `a51cb31`,
+  `b052f3c`, `2de02bd`, `2facb70`, `7822cfb`); the full Unix suite in WSL
+  passed on `48da286` and `9ec9331` (later rounds changed only Windows files
+  and Markdown). Next: record the review on PR #39, merge after required
+  checks pass on the final head, then release 1.7.0.
 - WinGet: declined by policy for scripted apps (`microsoft/winget-pkgs` PR 403006); docs
   updated. The BeamoINT name cannot be registered through the API.
 ## CLX-2026-12-14-04: automatic update hardening (child branch)

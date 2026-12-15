@@ -26,6 +26,13 @@ backslashes, and a broken quote stops the launch with the line number. Shell
 expansion such as `$HOME` works only on macOS and Linux. Values are case
 sensitive on every platform, so `CLAUDEX_USAGE_DISPLAY=ON` is rejected.
 
+One Windows exception keeps older installs working: Windows releases before
+1.7.0 read a `CLAUDEX_PROXY_TOKEN` line literally when its value started with
+a quote but did not end with the same quote, such as
+`CLAUDEX_PROXY_TOKEN="abc" # note`. The Windows installer keeps that literal
+key and rewrites the line quoted, so the proxy key never changes on upgrade.
+Write a comment for the token on its own line.
+
 ## Core runtime
 
 | Variable | Default | Accepted values or purpose |

@@ -3665,7 +3665,7 @@ exit `$LASTEXITCODE
             [IO.File]::WriteAllText($legacyQuoteEnvPath, $legacyQuoteEnvBefore, $utf8)
         }
         Assert-True ($legacyQuoteExit -eq 0 -and $legacyQuoteTokenLines.Count -eq 1 -and $legacyQuoteTokenLines[0] -ceq $legacyCase.Expected) "Windows reinstall reads the legacy value $($legacyCase.Line); exit=$legacyQuoteExit lines=$($legacyQuoteTokenLines -join ' | ') output=$legacyQuoteOutput"
-        Assert-True (-not $legacyQuoteOutput.Contains('legacy')) "Windows reinstall does not print the proxy token; output=$legacyQuoteOutput"
+        Assert-True (-not $legacyQuoteOutput.Contains('legacy')) "Windows reinstall does not print the proxy token to the console; output=$legacyQuoteOutput"
     }
 
     # An unterminated quote on any other line, including a managed URL or an
