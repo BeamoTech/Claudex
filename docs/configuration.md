@@ -20,6 +20,12 @@ launcher reads the same format without running it:
 - An unquoted value that starts with `~/` names the home directory, and `\ `
   stands for a space.
 
+Claudex reads its `CLAUDEX_` settings from any line. Another name reaches
+Claude Code only when its line starts with `export` or when the name is
+already set in the environment, as Bash sourcing works. Windows reports a
+plain line for a new name and skips it, so write `export NAME=value` for a
+variable Claude Code needs.
+
 Put a comment on its own line or after a quoted value. On Windows an unquoted
 value runs to the end of the line so that Windows paths keep their
 backslashes, and a broken quote stops the launch with the line number. Shell

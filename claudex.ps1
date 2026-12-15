@@ -1249,9 +1249,18 @@ if (Test-Path -LiteralPath $configFile -PathType Leaf) {
     $configLineNumber = 0
     foreach ($line in [IO.File]::ReadAllLines($configFile)) {
         $configLineNumber++
-        if ($line -match '^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$') {
-            $name = $Matches[1]
-            $value = ConvertFrom-ClaudexEnvAssignment $Matches[2] "line $configLineNumber of $configFile"
+        if ($line -match '^\s*(export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$') {
+            $exported = [bool] $Matches[1]
+            $name = $Matches[2]
+            $value = ConvertFrom-ClaudexEnvAssignment $Matches[3] "line $configLineNumber of $configFile"
+            # Bash keeps a plain assignment to a new variable inside the
+            # launcher, so Claude Code never sees it on macOS and Linux. Match
+            # that for names Claudex does not read, and say how to pass one on.
+            if (-not $exported -and -not $name.StartsWith('CLAUDEX_', [StringComparison]::Ordinal) -and
+                $null -eq [Environment]::GetEnvironmentVariable($name, 'Process') -and -not $previousConfigEnvironment.ContainsKey($name)) {
+                [Console]::Error.WriteLine("claudex: line $configLineNumber of $configFile sets $name without export, so Claude Code does not receive it (as on macOS and Linux). Write ``export $name=...`` to pass it on.")
+                continue
+            }
             if (-not $previousConfigEnvironment.ContainsKey($name)) {
                 $previousConfigEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
             }
@@ -3345,14 +3354,33 @@ function Update-ResumeFooter([string] $Marker) {
     if (-not $Marker -or -not (Test-Path -LiteralPath $Marker -PathType Leaf)) { return }
     $sessionConfigDir = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $env:USERPROFILE '.claude' }
     $projectKey = [regex]::Replace((Get-Location).Path, '[^A-Za-z0-9]', '-')
-    $projectDirectory = Join-Path (Join-Path $sessionConfigDir 'projects') $projectKey
-    if (-not (Test-Path -LiteralPath $projectDirectory -PathType Container)) { return }
+    $projectsRoot = Join-Path $sessionConfigDir 'projects'
+    # Claude Code keeps the first 200 characters of a longer folder name and
+    # appends a hash of the full path. Scan every folder with that prefix
+    # instead of copying the hash; the cwd check below rejects other projects.
+    $projectDirectories = @()
+    if ($projectKey.Length -gt 200) {
+        if (Test-Path -LiteralPath $projectsRoot -PathType Container) {
+            $projectPrefix = $projectKey.Substring(0, 200) + '-'
+            $projectDirectories = @(Get-ChildItem -LiteralPath $projectsRoot -Directory -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name.StartsWith($projectPrefix, [StringComparison]::Ordinal) } |
+                ForEach-Object { $_.FullName })
+        }
+    } else {
+        $projectDirectory = Join-Path $projectsRoot $projectKey
+        if (Test-Path -LiteralPath $projectDirectory -PathType Container) { $projectDirectories = @($projectDirectory) }
+    }
+    if ($projectDirectories.Count -eq 0) { return }
     $markerTime = (Get-Item -LiteralPath $Marker).LastWriteTimeUtc
     if ($requestedResumeSessionId) {
-        $explicitCandidate = Join-Path $projectDirectory ($requestedResumeSessionId + '.jsonl')
-        $candidates = if (Test-Path -LiteralPath $explicitCandidate -PathType Leaf) { @((Get-Item -LiteralPath $explicitCandidate)) } else { @() }
+        $candidates = @(foreach ($directory in $projectDirectories) {
+            $explicitCandidate = Join-Path $directory ($requestedResumeSessionId + '.jsonl')
+            if (Test-Path -LiteralPath $explicitCandidate -PathType Leaf) { Get-Item -LiteralPath $explicitCandidate }
+        })
     } else {
-        $allCandidates = @(Get-ChildItem -LiteralPath $projectDirectory -File -Filter '*.jsonl')
+        $allCandidates = @(foreach ($directory in $projectDirectories) {
+            Get-ChildItem -LiteralPath $directory -File -Filter '*.jsonl'
+        })
         # A new root session creates its transcript near launch. Prefer the
         # earliest newly-created matching transcript so a later same-cwd tab
         # cannot steal this launch's footer merely by exiting first.

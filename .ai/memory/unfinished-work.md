@@ -3,6 +3,23 @@
 Canonical backlog for incomplete Claudex work. Newest items first. Verify each
 claim against current source before acting on it.
 
+## CLX-2026-12-15-01: second production audit pass (in progress)
+
+- Status: in progress. 2026-12-15, Claude Code session for the repository
+  owner, under the owner's full release grant.
+- Repo/branch: BeamoTech/Claudex `fix/1.7.1-audit` from `main` at
+  `f702ad9` (local only so far); website `BeamoTech/claudex-website`.
+- Request: another very thorough audit and fix pass; use the Jallieson name.
+- Owner decision (2026-12-15): use the Jallieson name; do not register the
+  old BeamoINT name. This closes that decision in CLX-2026-12-14-08.
+- Upstream on 2026-12-15: Claude Code 2.1.347 (latest), CLIProxyAPI 8.1.27
+  (latest, pinned), Codex CLI 0.177.4 upstream.
+- Acceptance criteria: verified audit findings fixed with regressions on
+  both platforms; CLX-2026-12-14-08 engineering items fixed or documented;
+  website author metadata names Jallieson; both full suites pass; PR with
+  recorded review; release 1.7.1 with packages and website updated.
+- Next action: run parallel read only audits, then fix on this branch.
+
 ## CLX-2026-12-14-09: automated review and labeler availability (open)
 
 - Status: open. 2026-12-14, Claude Code session for the repository owner.

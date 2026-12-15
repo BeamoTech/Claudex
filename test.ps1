@@ -257,9 +257,22 @@ public static class ClaudexTestCurl
             }
             if ($env:FAKE_CLAUDE_RESUME -eq '1') {
                 $projectKey = [regex]::Replace((Get-Location).Path, '[^A-Za-z0-9]', '-')
+                # Longer names keep 200 characters plus a hash of the whole
+                # path, as Claude Code does; this hash differs on purpose.
+                if ($projectKey.Length -gt 200) {
+                    $pathHash = [uint32] 7
+                    foreach ($character in (Get-Location).Path.ToCharArray()) { $pathHash = [uint32] (([uint64] $pathHash * 31 + [uint32] $character) % 4294967296) }
+                    $projectKey = $projectKey.Substring(0, 200) + '-' + $pathHash.ToString('x')
+                }
                 $sessionConfig = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $env:USERPROFILE '.claude' }
                 $projectDirectory = Join-Path (Join-Path $sessionConfig 'projects') $projectKey
                 [IO.Directory]::CreateDirectory($projectDirectory) | Out-Null
+                if ($env:FAKE_PREFIX_SIBLING_RESUME -eq '1') {
+                    $siblingDirectory = Join-Path (Join-Path $sessionConfig 'projects') ($projectKey.Substring(0, 200) + '-siblinghash')
+                    [IO.Directory]::CreateDirectory($siblingDirectory) | Out-Null
+                    $siblingRecord = @{ sessionId = '423e4567-e89b-12d3-a456-426614174003'; cwd = 'C:\foreign\long'; isSidechain = $false } | ConvertTo-Json -Compress
+                    [IO.File]::WriteAllText((Join-Path $siblingDirectory '423e4567-e89b-12d3-a456-426614174003.jsonl'), "$siblingRecord`n", $utf8)
+                }
                 $rootRecord = @{ sessionId = '123e4567-e89b-12d3-a456-426614174000'; cwd = (Get-Location).Path; isSidechain = $false } | ConvertTo-Json -Compress
                 [IO.File]::WriteAllText((Join-Path $projectDirectory '123e4567-e89b-12d3-a456-426614174000.jsonl'), "$rootRecord`n", $utf8)
                 if ($env:FAKE_FOREIGN_RESUME -eq '1') {
@@ -285,6 +298,8 @@ public static class ClaudexTestCurl
             Write-Output "COMPACT=$env:CLAUDE_CODE_AUTO_COMPACT_WINDOW"
             Write-Output "NO_FLICKER=$env:CLAUDE_CODE_NO_FLICKER"
             Write-Output "ACCESSIBILITY=$env:CLAUDE_CODE_ACCESSIBILITY"
+            Write-Output "FOREIGN_PLAIN=$env:FOREIGN_PLAIN_SETTING"
+            Write-Output "FOREIGN_EXPORTED=$env:FOREIGN_EXPORTED_SETTING"
             Write-Output "DISABLE_1M=$env:CLAUDE_CODE_DISABLE_1M_CONTEXT"
             Write-Output "FABLE=$env:ANTHROPIC_DEFAULT_FABLE_MODEL"
             Write-Output "FABLE_NAME=$env:ANTHROPIC_DEFAULT_FABLE_MODEL_NAME"
@@ -1527,11 +1542,20 @@ process.stdout.write(JSON.stringify({ addDirs: [], pluginDirs: [], instructions:
         Assert-True ($envSyntaxOutput.Contains('--model gpt-6.2-sol')) "an export prefixed env line is applied; output=$envSyntaxOutput"
         Assert-True ($envSyntaxOutput.Contains('Claudex capacity rule') -and -not $envSyntaxOutput.Contains('Claudex plan mode rule')) 'a quoted env value may be followed by a comment'
         Assert-True ($envSyntaxOutput.Contains("PROXY_CONFIG=$testHome\tilde #1.yaml")) "a leading ~ names the home directory and an unquoted value keeps every character to the end of the line; output=$envSyntaxOutput"
+        # A plain assignment to another name stays inside the launcher, as on
+        # macOS and Linux, with a warning; an exported one reaches Claude Code.
+        [IO.File]::WriteAllText($envSyntaxFile, $envSyntaxBackup + "FOREIGN_PLAIN_SETTING=plain`r`nexport FOREIGN_EXPORTED_SETTING=exported`r`n", $utf8)
+        $foreignEnv = Invoke-LauncherCapturingError @('foreign-env-test')
+        Assert-True ($foreignEnv.Output -match '(?m)^FOREIGN_PLAIN=\r?$' -and $foreignEnv.Output.Contains('FOREIGN_EXPORTED=exported')) "only exported foreign env lines reach Claude Code; output=$($foreignEnv.Output)"
+        Assert-True ($foreignEnv.Output.Contains('sets FOREIGN_PLAIN_SETTING without export')) "a skipped plain env line is reported; output=$($foreignEnv.Output)"
         [IO.File]::WriteAllText($envSyntaxFile, $envSyntaxBackup + "CLAUDEX_MODEL=`"`n", $utf8)
         $brokenQuote = Invoke-LauncherCapturingError @('broken-quote-test')
         $brokenQuoteOutput = $brokenQuote.Output
         Assert-True ($brokenQuote.ExitCode -eq 2 -and $brokenQuoteOutput.Contains('has an unterminated quote')) "a lone quote in the env file fails clearly; output=$brokenQuoteOutput"
-    } finally { [IO.File]::WriteAllText($envSyntaxFile, $envSyntaxBackup, $utf8) }
+    } finally {
+        [IO.File]::WriteAllText($envSyntaxFile, $envSyntaxBackup, $utf8)
+        Remove-Item Env:FOREIGN_PLAIN_SETTING, Env:FOREIGN_EXPORTED_SETTING -ErrorAction SilentlyContinue
+    }
 
     # PowerShell's binder removes `--` and splits `-p:x` for an in-process
     # call. The launcher recovers the typed argv from the invocation.
@@ -2114,6 +2138,27 @@ process.stdout.write(JSON.stringify({
         Remove-Item Env:CLAUDEX_TEST_RESUME_CAPTURE_FILE
         Assert-True (-not $resumeFooter.Contains("$([char]27)[2A")) 'resume correction never moves or erases terminal rows'
         Assert-True ($resumeFooter.Contains('Claudex resume: claudex --resume 123e4567-e89b-12d3-a456-426614174000')) 'Claudex resume command appended'
+
+        # A project folder name longer than 200 characters is shortened and
+        # hashed; a foreign session in another folder with the same prefix
+        # must not count as a second match.
+        $longSegment = 'l' * 110
+        $longProject = Join-Path (Join-Path $temporary $longSegment) $longSegment
+        [IO.Directory]::CreateDirectory($longProject) | Out-Null
+        Remove-Item -LiteralPath $resumeCapture -Force -ErrorAction SilentlyContinue
+        $env:FAKE_CLAUDE_RESUME = '1'
+        $env:FAKE_PREFIX_SIBLING_RESUME = '1'
+        $env:CLAUDEX_TEST_TTY_OUTPUT = '1'
+        $env:CLAUDEX_TEST_RESUME_CAPTURE_FILE = $resumeCapture
+        Push-Location -LiteralPath $longProject
+        try { & (Join-Path $root 'claudex.ps1') | Out-Null }
+        finally {
+            Pop-Location
+            Remove-Item Env:FAKE_CLAUDE_RESUME, Env:FAKE_PREFIX_SIBLING_RESUME, Env:CLAUDEX_TEST_TTY_OUTPUT, Env:CLAUDEX_TEST_RESUME_CAPTURE_FILE -ErrorAction SilentlyContinue
+        }
+        Assert-True ($longProject.Length -gt 200) 'long project path exceeds the Claude Code folder name limit'
+        $longResumeFooter = if (Test-Path -LiteralPath $resumeCapture -PathType Leaf) { [IO.File]::ReadAllText($resumeCapture) } else { '' }
+        Assert-True ($longResumeFooter.Contains('Claudex resume: claudex --resume 123e4567-e89b-12d3-a456-426614174000')) 'resume footer finds a hashed long project folder'
     }
     $windowsLauncher = [IO.File]::ReadAllText((Join-Path $root 'claudex.ps1'))
     Assert-True ($windowsLauncher.Contains('if ($rewriteResumeFooter) { Update-ResumeFooter $resumeMarker }')) 'resume footer is rewritten independently of exit status'

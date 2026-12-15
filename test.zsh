@@ -151,13 +151,22 @@ if [[ -n "${FAKE_CLAUDE_SIGNAL_READY_FILE:-}" ]]; then
 fi
 if [[ "${FAKE_CLAUDE_RESUME:-0}" == 1 ]]; then
   # Mirror Claude Code, which replaces UTF-16 code units in JavaScript.
-  project_key=$(node -e 'process.stdout.write(process.argv[1].replace(/[^a-zA-Z0-9]/g, "-"))' "$PWD")
+  # Longer names keep 200 characters plus a hash of the whole path, as Claude
+  # Code does; the hash here differs from Claude Code's on purpose.
+  project_key=$(node -e 'const p = process.argv[1]; let k = p.replace(/[^a-zA-Z0-9]/g, "-");
+    if (k.length > 200) { let h = 7; for (const c of p) h = (h * 31 + c.codePointAt(0)) >>> 0; k = `${k.slice(0, 200)}-${h.toString(36)}`; }
+    process.stdout.write(k)' "$PWD")
   project_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$project_key"
   mkdir -p "$project_dir"
   printf '{"sessionId":"123e4567-e89b-12d3-a456-426614174000","cwd":"%s","isSidechain":false}\n' "$PWD" > "$project_dir/123e4567-e89b-12d3-a456-426614174000.jsonl"
   if [[ "${FAKE_FOREIGN_RESUME:-0}" == 1 ]]; then
     sleep 0.1
     printf '%s\n' '{"sessionId":"223e4567-e89b-12d3-a456-426614174000","cwd":"/foreign/project","isSidechain":false}' > "$project_dir/223e4567-e89b-12d3-a456-426614174000.jsonl"
+  fi
+  if [[ "${FAKE_PREFIX_SIBLING_RESUME:-0}" == 1 ]]; then
+    sibling_dir="${project_dir%-*}-siblinghash"
+    mkdir -p "$sibling_dir"
+    printf '%s\n' '{"sessionId":"423e4567-e89b-12d3-a456-426614174000","cwd":"/foreign/long/project","isSidechain":false}' > "$sibling_dir/423e4567-e89b-12d3-a456-426614174000.jsonl"
   fi
   if [[ "${FAKE_SAME_CWD_RESUME:-0}" == 1 ]]; then
     sleep 0.1
@@ -221,6 +230,7 @@ printf '%s\n' "CONTEXT=${CLAUDE_CODE_MAX_CONTEXT_TOKENS}"
 printf '%s\n' "COMPACT=${CLAUDE_CODE_AUTO_COMPACT_WINDOW}"
 printf '%s\n' "NO_FLICKER=${CLAUDE_CODE_NO_FLICKER}"
 printf '%s\n' "ACCESSIBILITY=${CLAUDE_CODE_ACCESSIBILITY}"
+printf '%s\n' "FOREIGN_PLAIN=${FOREIGN_PLAIN_SETTING:-}" "FOREIGN_EXPORTED=${FOREIGN_EXPORTED_SETTING:-}"
 printf '%s\n' "DISABLE_1M=${CLAUDE_CODE_DISABLE_1M_CONTEXT:-}"
 printf '%s\n' "OPUS=${ANTHROPIC_DEFAULT_OPUS_MODEL}"
 printf '%s\n' "OPUS_NAME=${ANTHROPIC_DEFAULT_OPUS_MODEL_NAME}"
@@ -1372,11 +1382,14 @@ if CLAUDEX_USAGE_DISPLAY=ON run_wrapper cased-config-test >/dev/null 2>&1; then
 fi
 # The private env file accepts an export prefix and a comment after a quoted value.
 env_syntax_backup=$(<"$tmp/home/.config/claudex/env")
+# A plain assignment to another name stays inside the launcher; an exported
+# one reaches Claude Code. Windows matches this.
 printf '%s\n' 'export CLAUDEX_MODEL=gpt-6.2-sol' 'CLAUDEX_PLAN_MODE_POLICY="normal" # a comment after a quoted value' \
-  >> "$tmp/home/.config/claudex/env"
+  'FOREIGN_PLAIN_SETTING=plain' 'export FOREIGN_EXPORTED_SETTING=exported' >> "$tmp/home/.config/claudex/env"
 env_syntax_output=$(run_wrapper env-syntax-test)
 printf '%s\n' "$env_syntax_backup" > "$tmp/home/.config/claudex/env"
 [[ "$env_syntax_output" == *'--model gpt-6.2-sol'* ]]
+[[ "$env_syntax_output" == *$'\nFOREIGN_PLAIN=\n'* && "$env_syntax_output" == *'FOREIGN_EXPORTED=exported'* ]]
 [[ "$env_syntax_output" == *'Claudex capacity rule'* && "$env_syntax_output" != *'Claudex plan mode rule'* ]]
 
 no_persistence_launch=$(run_wrapper --no-session-persistence --print test-prompt)
@@ -1513,6 +1526,18 @@ unicode_project="$tmp/resume café 😀"
 mkdir -p "$unicode_project"
 unicode_resume_output=$(cd "$unicode_project" && LC_ALL=C FAKE_CLAUDE_RESUME=1 CLAUDEX_TEST_TTY_OUTPUT=1 run_wrapper)
 [[ "$unicode_resume_output" == *$'Resume this session with Claudex:\nclaudex --resume 123e4567-e89b-12d3-a456-426614174000'* ]]
+# A project folder name longer than 200 characters is shortened and hashed.
+# The fake also writes a foreign session into another folder with the same
+# 200 character prefix, which must not count as a second match.
+long_segment=${(l:120::l:)}
+long_project="$tmp/$long_segment/$long_segment"
+mkdir -p "$long_project"
+long_resume_output=$(cd "$long_project" && FAKE_CLAUDE_RESUME=1 FAKE_PREFIX_SIBLING_RESUME=1 \
+  CLAUDEX_TEST_TTY_OUTPUT=1 run_wrapper)
+[[ "$long_resume_output" == *$'Resume this session with Claudex:\nclaudex --resume 123e4567-e89b-12d3-a456-426614174000'* ]]
+long_project_dirs=(${(f)"$(find "$tmp/home" -type d -name '*llllllllll*' 2>/dev/null)"})
+(( ${#long_project_dirs} == 2 ))
+for long_project_dir in "${long_project_dirs[@]}"; do (( ${#${long_project_dir:t}} > 201 )); done
 background_footer_output=$(FAKE_CLAUDE_RESUME=1 CLAUDEX_TEST_TTY_OUTPUT=1 \
   CLAUDEX_SKIP_AUTH_WATCHER=1 CLAUDEX_SKIP_PROXY_WATCHER=1 run_wrapper --bg)
 [[ "$background_footer_output" != *'Resume this session with Claudex:'* ]]

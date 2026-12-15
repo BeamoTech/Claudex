@@ -2860,10 +2860,21 @@ if (( rewrite_resume_footer )); then
   project_key=$(jq -nr --arg cwd "$PWD" '$cwd | [explode[]
     | if (. >= 48 and . <= 57) or (. >= 65 and . <= 90) or (. >= 97 and . <= 122) then [.] | implode
       elif . > 65535 then "--" else "-" end] | join("")')
-  project_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$project_key"
+  projects_root="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects"
+  # Claude Code keeps the first 200 characters of a longer folder name and
+  # appends a hash of the full path. Scan every folder with that prefix
+  # instead of copying the hash; the cwd check below rejects other projects.
+  project_dirs=()
+  if (( ${#project_key} > 200 )); then
+    for candidate_dir in "$projects_root/${project_key:0:200}-"*; do
+      [[ -d "$candidate_dir" ]] && project_dirs+=("$candidate_dir")
+    done
+  elif [[ -d "$projects_root/$project_key" ]]; then
+    project_dirs=("$projects_root/$project_key")
+  fi
   latest_session_file=""
   matching_session_count=0
-  if [[ -d "$project_dir" ]]; then
+  if (( ${#project_dirs[@]} > 0 )); then
     while IFS= read -r candidate; do
       candidate_session_id="${candidate##*/}"
       candidate_session_id="${candidate_session_id%.jsonl}"
@@ -2880,7 +2891,7 @@ if (( rewrite_resume_footer )); then
         ' >/dev/null 2>&1 || continue
       matching_session_count=$(( matching_session_count + 1 ))
       if [[ -z "$latest_session_file" || "$candidate" -nt "$latest_session_file" ]]; then latest_session_file="$candidate"; fi
-    done < <(find "$project_dir" -maxdepth 1 -type f -name '*.jsonl' -newer "$resume_marker" -print 2>/dev/null)
+    done < <(find "${project_dirs[@]}" -maxdepth 1 -type f -name '*.jsonl' -newer "$resume_marker" -print 2>/dev/null)
   fi
   if (( matching_session_count == 1 )) && [[ -n "$latest_session_file" ]]; then
     session_id="${latest_session_file##*/}"
