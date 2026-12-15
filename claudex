@@ -2045,7 +2045,8 @@ load_claude_capabilities() {
   # managed preload (ahead of time builds from 2.1.339 ignore BUN_OPTIONS).
   claude_preload_supported=0
   local preload_probe_file=""
-  if [[ "${BUN_OPTIONS:-}" == "$managed_preload_option"* ]]; then
+  # Doctor and maintenance paths load capabilities before the preload is set.
+  if [[ -n "${managed_preload_option:-}" && "${BUN_OPTIONS:-}" == "$managed_preload_option"* ]]; then
     preload_probe_file=$(mktemp "$claudex_config_dir/.preload-probe.XXXXXX" 2>/dev/null) || preload_probe_file=""
   fi
   if [[ -n "$preload_probe_file" ]]; then
