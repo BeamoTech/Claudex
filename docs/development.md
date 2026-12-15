@@ -13,10 +13,14 @@ fake provider commands so it never touches a developer's real sessions.
 | `codex-session*` | Authentication bridge |
 | `usage-limit*` | Detailed and cached quota reporting |
 | `statusline*` | Stable compact footer |
-| `preload.cjs` | Byte preserving Astraplan input alias and one shot interactive ChatGPT plan label |
+| `preload.cjs` | Byte preserving Astraplan input alias and one shot interactive ChatGPT plan label (ignored by Claude Code 2.1.339 and later; the launcher probes for it) |
+| `self-update`, `self-update.ps1` | Release check and lock guarded Claudex refresh |
+| `bootstrap.sh`, `bootstrap.ps1` | One command installers that fetch and verify the latest release |
+| `skill-bridge.cjs`, `skills/` | Existing skill compatibility, isolated plugin adapters, and bundled skills |
 | `settings.json`, `env.example` | Reproducible configuration templates |
-| `test.zsh`, `test.ps1`, `test.sh` | Isolated cross platform regressions |
-| `scripts/check-docs.mjs` | Community file and local documentation link validation |
+| `bin/`, `claudex-package.cmd` | Homebrew and Scoop entrypoint plus the package setup lock helper |
+| `test.zsh`, `test.ps1`, `test.sh`, `tests/` | Isolated cross platform suites plus targeted helper, lock, installer, and Node tests |
+| `scripts/` | Release builds, archive checks, preload checks, and documentation and workflow lint |
 | `.github` | CI and contribution templates |
 | `docs` | User and maintainer documentation |
 
@@ -34,7 +38,8 @@ fake provider commands so it never touches a developer's real sessions.
 
 ## Tests
 
-`./test.sh` executes `test.zsh` on macOS and Linux. The suite creates a
+`./test.sh` first runs the targeted regression scripts and Node tests under
+`tests/`, then executes `test.zsh` on macOS and Linux. That suite creates a
 temporary home, installs test doubles for Codex, Claude Code, curl, and
 CLIProxyAPI, and verifies launch arguments, state, auth, usage, rendering,
 updates, and installation.

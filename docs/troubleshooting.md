@@ -43,10 +43,14 @@ directory. Noninteractive installations never start a browser login; run
 ## Model is not advertised
 
 A launch that stops with `does not advertise any requested model route` names
-the model IDs it asked for. Run `claudex --doctor`. The signed in account must advertise Astra, Sol, Terra,
-and Luna. ChatGPT Free accounts do not include GPT-6.3 Astra or GPT-6.2 Sol;
-start them with `claudex --luna` or set `CLAUDEX_MODEL=gpt-6-luna`. Sign into the intended Codex account, update Codex and Claudex, and try
-again. Claudex will not silently map an unavailable model to a different one.
+the model IDs it asked for. Run `claudex --doctor`. The signed in account must
+advertise Astra, Sol, Terra, and Luna. ChatGPT Free accounts do not include
+GPT-6.3 Astra or GPT-6.2 Sol; start them with `claudex --luna`, or add both
+`export CLAUDEX_MODEL=gpt-6-luna` and `export CLAUDEX_AUTO_MODE_MODEL=gpt-6-luna`
+to `~/.config/claudex/env` so the default session and auto mode both use Luna.
+Astraplan, Fableplan, and the `Sol (high)` agent still need Sol. Sign into the
+intended Codex account, update Codex and Claudex, and try again. Claudex will
+not silently map an unavailable model to a different one.
 
 Temporary provider outages and cooldowns are upstream conditions. Claudex
 bounds retries and agent concurrency to avoid turning them into retry storms.

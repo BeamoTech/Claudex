@@ -36,6 +36,14 @@ stdout writer is restored before the next fullscreen frame; stderr, print
 output, and machine output are never intercepted. Direct Claude in Chrome
 sessions do not receive that preload or the GPT proxy environment.
 
+Claude Code 2.1.339 and later are compiled ahead of time and ignore preloads
+passed through `BUN_OPTIONS`. During capability discovery Claudex asks the
+preload to write a private marker while `claude --help` runs. When no marker
+appears, Claudex drops its preload, restores any `BUN_OPTIONS` the caller set,
+and tells interactive users once per Claude Code build that the typed alias
+and the banner plan label are unavailable. Astraplan itself still works
+through the `/model` menu row and `--astraplan`.
+
 Native model shortcuts (`--fable`, `--opus`, `--sonnet`, and `--haiku`) and
 `--claude-model` enter the native route before the managed environment is
 loaded. They are argument conveniences, not model remaps. The explicit

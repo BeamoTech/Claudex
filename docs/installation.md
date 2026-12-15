@@ -11,6 +11,7 @@ model endpoints.
 | --- | --- |
 | Codex CLI | Supplies the user's ChatGPT/Codex sign in; installed automatically when missing |
 | Claude Code | Supplies the terminal UI and tool protocol; installed automatically when missing |
+| Node.js 18 or newer | Runs the skill bridge and helper scripts; installed automatically when missing or older |
 | Internet connection during installation | Downloads or updates dependencies and verifies the model endpoint |
 | Supported Codex account access | The signed in Codex account must advertise the configured managed GPT models |
 | Supported Anthropic account access | Required only for native Claude selectors, Fableplan, and other first party Claude routes; available models remain account controlled |
@@ -250,10 +251,13 @@ machines. Re authentication is safer and keeps each installation independent.
 ## Remove Claudex
 
 Claudex does not modify the normal Claude Code profile. To remove it, first
-close active Claudex sessions. Back up any intentional custom settings, then
-remove the Claudex launcher and its private config directory:
+close active Claudex sessions. The local compatibility service keeps running
+in the background after the last session ends, so stop the copy Claudex
+installed before deleting its files. Back up any intentional custom settings,
+then remove the Claudex launcher and its private config directory:
 
 ```bash
+pkill -f "$HOME/.config/claudex/bin/cliproxyapi" || true
 rm "$HOME/.local/bin/claudex"
 rm -rf "$HOME/.config/claudex"
 ```
@@ -261,10 +265,19 @@ rm -rf "$HOME/.config/claudex"
 Windows PowerShell:
 
 ```powershell
+Get-Process cliproxyapi -ErrorAction SilentlyContinue |
+  Where-Object { $_.Path -like "$env:USERPROFILE\.config\claudex\*" } |
+  Stop-Process -Force
 Remove-Item "$env:USERPROFILE\.local\bin\claudex.cmd" -Force -ErrorAction SilentlyContinue
 Remove-Item "$env:USERPROFILE\.local\bin\claudex.ps1" -Force -ErrorAction SilentlyContinue
 Remove-Item "$env:USERPROFILE\.config\claudex" -Recurse -Force
 ```
+
+If you installed with a custom `CLAUDEX_BIN_DIR` or `CLAUDEX_CONFIG_DIR`, use
+those paths instead. For a Homebrew or Scoop installation, stop the service
+the same way, run `brew uninstall claudex` or `scoop uninstall claudex`, and
+then remove `~/.config/claudex`; see
+the [package manager guide](package-managers.md#uninstall).
 
 Removing Claudex does not uninstall Codex or Claude Code and does not delete
 their normal profiles.

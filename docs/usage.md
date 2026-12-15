@@ -107,6 +107,12 @@ shows the honest fallback `ChatGPT` and never claims API usage billing.
 
 Enter `/model astraplan` (or the earlier `/model solplan`) as a shortcut for the
 built in plan/execution selector.
+
+Both the plan label and the typed alias depend on Claudex's terminal preload,
+which Claude Code 2.1.339 and later no longer load. On those builds Claude
+Code's own welcome text appears unchanged, and you select Astraplan from the
+`GPT-6.3 Astraplan` row in the `/model` menu or with `claudex --astraplan`.
+Claudex prints a one time notice when it detects such a build.
 Claudex does not activate plan mode merely because a task is large; plan mode
 is reserved for explicit planning or a decision that must precede execution.
 
@@ -257,8 +263,8 @@ Claude Code's global options with the same grammar:
   prompt before them or after `--`.
 - An option Claudex does not recognize ends its inspection; the remaining
   arguments still pass through unchanged.
- Management commands
-such as `mcp`, `plugin`, `auth`, `update`, and `doctor` bypass the GPT proxy and
+
+Management commands such as `mcp`, `plugin`, `auth`, `update`, and `doctor` bypass the GPT proxy and
 Claudex session injection. `--bare` and `--safe-mode` suppress the custom
 leader prompt, agents, and default permission override.
 An explicit `--tools` selection suppresses the task lifecycle prompt when its

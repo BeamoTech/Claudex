@@ -1,8 +1,7 @@
 # Package manager installation
 
 Claudex is currently distributed through the BeamoTech Homebrew tap and Scoop
-bucket. It is not currently available from WinGet: the initial community
-submission has not passed validation or been merged. The
+bucket. It is not available from WinGet; see [WinGet](#winget) for why. The
 checksum verified source installer remains available on every supported
 platform; npm distribution is deliberately disabled.
 
@@ -77,10 +76,9 @@ Package metadata contains no credentials or generated user state. The setup
 command creates those files locally with the same restrictive permissions as
 the source installer.
 
-The public `claudex` command remains owned by Homebrew or Scoop, and will remain
-owned by WinGet if that channel is accepted. Claudex keeps
+The public `claudex` command remains owned by Homebrew or Scoop. Claudex keeps
 its internal managed launcher under `~/.config/claudex/package-bin`, preventing
-it from shadowing npm, Homebrew, Scoop, or WinGet after a later upgrade. The
+it from shadowing npm, Homebrew, or Scoop after a later upgrade. The
 installer records the manager in a private install receipt, and
 `claudex self-update --apply` delegates to that manager without invoking
 `sudo`. If manager policy or permissions reject the update, the current release

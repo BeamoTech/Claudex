@@ -11,7 +11,15 @@ key.
 ## Env file format
 
 On macOS and Linux the launcher sources the env file with Bash. On Windows the
-launcher reads the same format without running it:
+launcher reads the same format without running it.
+
+Two settings are read before the env file loads. `CLAUDEX_CONFIG_DIR` locates
+the env file itself, and native Claude routes (`claudex claude`, `--fable`,
+`--opus`, `--sonnet`, `--haiku`, `--claude-model`, and Claude hosted commands
+such as `--remote-control`) start without the managed env file, so `CLAUDEX_CLAUDE_CONFIG_DIR` reaches them only
+from your shell environment. Set those two in your shell profile instead.
+
+The format:
 
 - One `NAME=value` assignment per line, optionally prefixed with `export`.
 - Blank lines and lines that start with `#` are ignored.
@@ -84,9 +92,10 @@ prints a notice and uses the successor with the same role (`gpt-5.6-sol` to
 `gpt-6.3-astra`, `gpt-5.6-terra` to `gpt-6.2-sol`, and `gpt-5.6-luna` to
 `gpt-6-luna`). Update the env file to keep a deliberate choice. An explicit
 `--model gpt-5.6-*` is rejected with its successor named. The default context
-window matches GPT-6.3 Astra's 272k token window; raise
-`CLAUDEX_CONTEXT_WINDOW` and `CLAUDEX_AUTO_COMPACT_WINDOW` only for a larger
-window model such as GPT-6.2 Sol or GPT-6.1 Terra.
+window matches GPT-6.3 Astra's 272k token window. Raise
+`CLAUDEX_CONTEXT_WINDOW` and `CLAUDEX_AUTO_COMPACT_WINDOW` only when the model
+you route to is documented with a larger window; otherwise long sessions fail
+upstream instead of compacting in time.
 
 Native Claude selection is intentionally command scoped:
 
