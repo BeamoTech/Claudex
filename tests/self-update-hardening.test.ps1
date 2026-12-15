@@ -307,6 +307,10 @@ Remove-Item Env:CLAUDEX_CONFIG_DIR -ErrorAction SilentlyContinue
     $shownNotices = @([IO.File]::ReadAllLines($shownNoticesPath) | Where-Object { $_ })
     Assert-True ($shownNotices -contains 'failed:1.3.2') 'an announced failure was dropped from the shown notices'
     Assert-True (@($shownNotices | Where-Object { -not $_.StartsWith('failed:') }).Count -le 20) 'shown notices grew without a bound'
+    foreach ($index in 1..25) { [IO.File]::AppendAllText($shownNoticesPath, "failed:0.0.$index`n", $utf8) }
+    Write-Json $launcherStatePath ([ordered]@{ schemaVersion = 1; currentVersion = '1.3.1'; latestVersion = '1.3.2'; lastCheckAt = 1767355200; nextCheckAt = 1767441600; consecutiveFailures = 0 })
+    Assert-True ((Invoke-Launcher 'notify').Contains('is available')) 'notify mode did not announce the release after failures were recorded'
+    Assert-True (@([IO.File]::ReadAllLines($shownNoticesPath) | Where-Object { $_.StartsWith('failed:') }).Count -le 20) 'shown failures grew without a bound'
     # Only a release newer than the installed one is announced, as on Unix.
     Write-Json $launcherStatePath ([ordered]@{ schemaVersion = 1; currentVersion = '1.3.1'; latestVersion = '1.3.0'; lastCheckAt = 1767398400; nextCheckAt = 1767484800; consecutiveFailures = 0 })
     Assert-True (-not (Invoke-Launcher 'notify').Contains('is available')) 'an older available release was announced'

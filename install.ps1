@@ -965,18 +965,17 @@ if (-not $skipDependencies -and $env:CLAUDEX_SKIP_CLAUDE_UPDATE -ne '1') {
 $existingVariables = [ordered]@{}
 $existingLines = @()
 if (Test-Path -LiteralPath $envFile -PathType Leaf) {
-    $envLineNumber = 0
     foreach ($line in [IO.File]::ReadAllLines($envFile)) {
-        $envLineNumber++
         if ($line -match '^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$') {
             $name = $Matches[1]
             $rawValue = $Matches[2].Trim()
             $parsedValue = ConvertFrom-ClaudexEnvValue $Matches[2]
-            # The launcher refuses this line too; never replace it with a default.
-            if ($null -eq $parsedValue) {
-                Fail "line $envLineNumber of $envFile has an unterminated quote or text after a closing quote; fix it and rerun the installer."
-            }
-            $value = [string] $parsedValue
+            # Installers before 1.7.0 wrote a value that starts with a quote
+            # unquoted and read it literally. Keep that literal value instead of
+            # a default; managed lines are then rewritten quoted, so the
+            # launcher reads the same value. Other such lines stay untouched
+            # and the launcher names them.
+            $value = if ($null -eq $parsedValue) { $rawValue -replace '\\ ', ' ' } else { [string] $parsedValue }
             if (-not ($rawValue.StartsWith("'") -or $rawValue.StartsWith('"'))) { $value = Expand-ClaudexEnvHome $value }
             $existingVariables[$name] = $value
         }

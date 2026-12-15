@@ -3621,26 +3621,21 @@ exit `$LASTEXITCODE
     Remove-Item Env:FAKE_CODEX_LOGIN_LOG
     Assert-True (@([IO.File]::ReadAllLines($explicitLoginLog)).Count -eq 1) 'explicit -Login runs even for an already-valid Codex session'
 
-    # A managed line with a broken quote stops the installer with its line
-    # number instead of being replaced by a default.
-    $brokenQuoteEnvPath = Join-Path $env:CLAUDEX_CONFIG_DIR 'env'
-    $brokenQuoteEnvBefore = [IO.File]::ReadAllText($brokenQuoteEnvPath)
-    [IO.File]::WriteAllText($brokenQuoteEnvPath, $brokenQuoteEnvBefore + "CLAUDEX_CODEX_AUTH_DIR=`"D:\codex-auth`n", $utf8)
-    $brokenQuoteShell = (Get-Process -Id $PID).Path
-    $savedBrokenQuotePreference = $ErrorActionPreference
-    try {
-        $ErrorActionPreference = 'Continue'
-        $brokenQuoteOutput = (& $brokenQuoteShell -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'install.ps1') 2>&1 | Out-String -Width 4096)
-        $brokenQuoteExit = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $savedBrokenQuotePreference
-        $brokenQuoteEnvAfter = [IO.File]::ReadAllText($brokenQuoteEnvPath)
-        [IO.File]::WriteAllText($brokenQuoteEnvPath, $brokenQuoteEnvBefore, $utf8)
+    # Installers before 1.7.0 wrote a managed value that starts with a quote
+    # unquoted. A reinstall keeps that literal value and writes it quoted, so
+    # the launcher reads the same value instead of rejecting the line.
+    $legacyQuoteEnvPath = Join-Path $env:CLAUDEX_CONFIG_DIR 'env'
+    $legacyQuoteEnvBefore = [IO.File]::ReadAllText($legacyQuoteEnvPath)
+    $legacyQuoteLines = @([IO.File]::ReadAllLines($legacyQuoteEnvPath) | ForEach-Object { if ($_.StartsWith('CLAUDEX_PROXY_TOKEN=')) { 'CLAUDEX_PROXY_TOKEN="legacy token' } else { $_ } })
+    [IO.File]::WriteAllText($legacyQuoteEnvPath, (($legacyQuoteLines -join "`n") + "`n"), $utf8)
+    Remove-Item Env:CLAUDEX_PROXY_TOKEN
+    try { & (Join-Path $root 'install.ps1') | Out-Null }
+    finally {
+        $env:CLAUDEX_PROXY_TOKEN = $specialInstallerToken
+        $legacyQuoteTokenLines = @([IO.File]::ReadAllLines($legacyQuoteEnvPath) | Where-Object { $_ -match '^\s*(?:export\s+)?CLAUDEX_PROXY_TOKEN\s*=' })
+        [IO.File]::WriteAllText($legacyQuoteEnvPath, $legacyQuoteEnvBefore, $utf8)
     }
-    # Error records wrap long messages, so compare with whitespace collapsed.
-    $brokenQuoteText = $brokenQuoteOutput -replace '\s+', ' '
-    Assert-True ($brokenQuoteExit -eq 1 -and $brokenQuoteText.Contains('has an unterminated quote')) "Windows installer stops on a broken quote in the env file; output=$brokenQuoteOutput"
-    Assert-True ($brokenQuoteEnvAfter.Contains("CLAUDEX_CODEX_AUTH_DIR=`"D:\codex-auth")) 'Windows installer keeps a broken managed line for the user to fix'
+    Assert-True ($legacyQuoteTokenLines.Count -eq 1 -and $legacyQuoteTokenLines[0] -ceq 'CLAUDEX_PROXY_TOKEN=""legacy token"') "Windows reinstall migrates a legacy value that starts with a quote; lines=$($legacyQuoteTokenLines -join ' | ')"
 
     $rollbackEnvBefore = Get-Content -LiteralPath (Join-Path $env:CLAUDEX_CONFIG_DIR 'env') -Raw
     $rollbackProxyBefore = Get-Content -LiteralPath (Join-Path $env:CLAUDEX_CONFIG_DIR 'cliproxyapi.yaml') -Raw

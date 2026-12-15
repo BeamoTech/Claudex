@@ -2719,8 +2719,8 @@ function Show-ClaudexUpdateNotice([string] $UpdateDirectory) {
     if (-not $key) { return }
     [Console]::Error.WriteLine("claudex: $message")
     # Keep the 19 most recent other notices plus the 20 most recent announced
-    # failures (at most 40 lines with the new key), so a failure is never
-    # announced again after newer available notices push it out of the window.
+    # failures (at most 40 lines with the new key), so none of those failures
+    # is announced again after newer available notices fill the window.
     $kept = @($shown | Where-Object { $_.StartsWith('failed:') } | Select-Object -Last 20) +
         @($shown | Where-Object { -not $_.StartsWith('failed:') } | Select-Object -Last 19) + $key
     $temporary = "$shownPath.$PID.tmp"
