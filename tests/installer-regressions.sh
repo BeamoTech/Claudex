@@ -242,16 +242,21 @@ chmod 0755 "$shared_direct_bin"
 env "${installer_env[@]}" CLAUDEX_BIN_DIR="$shared_direct_bin" CLAUDEX_INSTALL_METHOD=archive \
   "$root/install.sh" >/dev/null
 [[ "$(directory_mode "$shared_direct_bin")" == 755 && -x "$shared_direct_bin/claudex" ]]
-writable_direct_bin="$temporary/writable-direct-bin"
-mkdir -p "$writable_direct_bin"
-chmod 0777 "$writable_direct_bin"
-if env "${installer_env[@]}" CLAUDEX_BIN_DIR="$writable_direct_bin" CLAUDEX_INSTALL_METHOD=archive \
-    "$root/install.sh" >/dev/null 2>"$temporary/writable-bin.err"; then
-  printf '%s\n' 'an existing launcher directory writable by other accounts was accepted' >&2
-  exit 1
-fi
-grep -F 'is writable by other accounts' "$temporary/writable-bin.err" >/dev/null
-[[ "$(directory_mode "$writable_direct_bin")" == 777 && ! -e "$writable_direct_bin/claudex" ]]
+# The sticky bit stops deletion but not new files on PATH, so it is refused too.
+for writable_mode in 777 775 1777; do
+  writable_direct_bin="$temporary/writable-direct-bin-$writable_mode"
+  mkdir -p "$writable_direct_bin"
+  chmod "$writable_mode" "$writable_direct_bin"
+  if env "${installer_env[@]}" CLAUDEX_BIN_DIR="$writable_direct_bin" CLAUDEX_INSTALL_METHOD=archive \
+      "$root/install.sh" >/dev/null 2>"$temporary/writable-bin.err"; then
+    printf 'an existing launcher directory with mode %s was accepted\n' "$writable_mode" >&2
+    exit 1
+  fi
+  grep -F 'is writable by other accounts' "$temporary/writable-bin.err" >/dev/null
+  # macOS stat reports permission bits without the sticky bit.
+  writable_after=$(directory_mode "$writable_direct_bin")
+  [[ "${writable_after: -3}" == "${writable_mode: -3}" && ! -e "$writable_direct_bin/claudex" ]]
+done
 
 # Package-manager bin directories are owned by the package manager and must
 # retain their existing policy instead of being made private by Claudex.

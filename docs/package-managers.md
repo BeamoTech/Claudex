@@ -44,7 +44,10 @@ with `scoop update claudex`.
 Earlier instructions added the tap and bucket from the former BeamoINT owner.
 GitHub only redirects that name while nobody else claims it, so point an
 existing tap or bucket at BeamoTech directly. The local names stay the same,
-so installed packages keep upgrading normally:
+so installed packages keep upgrading normally. Until you do,
+`claudex self-update` refuses to run Homebrew or Scoop through a tap or bucket
+whose Git origin still names BeamoINT, records the reason, and prints the
+matching command below:
 
 ```bash
 brew tap --custom-remote beamoint/tap https://github.com/BeamoTech/homebrew-tap
@@ -75,7 +78,18 @@ claudex --package-setup --login
 
 Package metadata contains no credentials or generated user state. The setup
 command creates those files locally with the same restrictive permissions as
-the source installer.
+the source installer. Package setup installs files only: it skips the live
+compatibility check that `claudex --doctor` runs, so setup after an upgrade
+never starts the service.
+
+On Windows the package ships two equivalent entry points:
+`bin\claudex-package.ps1` and `bin\claudex-package.cmd`. The Scoop manifest
+`bin` entry should point at `bin\claudex-package.ps1`. Scoop runs a `.cmd`
+target through `cmd.exe`, which expands `%NAME%` and treats `&`, `|`, `<` and
+`>` inside arguments as commands, so a prompt such as `claudex "100% done & ok"`
+would change on the way to Claudex. The PowerShell entry passes every argument
+to Node exactly and returns its exit code. The `.cmd` entry remains for
+existing manifests.
 
 The public `claudex` command remains owned by Homebrew or Scoop, and will remain
 owned by WinGet if that channel is accepted. Claudex keeps

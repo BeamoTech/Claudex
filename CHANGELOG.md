@@ -5,6 +5,62 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
 
 ## [Unreleased]
 
+### Added
+
+- Added a PowerShell package entry point, `bin\claudex-package.ps1`, that
+  passes every argument to Node exactly and returns its exit code. Scoop runs
+  a `.cmd` target through `cmd.exe`, which expands `%NAME%` and runs text
+  after `&` as a command; the Scoop manifest should point at the new entry.
+
+### Changed
+
+- Aligned the update schedule on both platforms: a check is due one interval
+  after the last successful check, so a shorter interval takes effect at the
+  next launch; failures retry after one hour, doubling up to one day, plus up
+  to five minutes of random delay; and with automatic updates on, a newer
+  release found earlier (in `notify` mode or by an interrupted update) is
+  applied at the next launch.
+- Counted a package manager that does not offer the new release yet as
+  pending rather than failed, so the update is retried at the normal interval
+  and `--status` shows the release as waiting. Package manager errors are
+  still failures.
+- Sent `GITHUB_TOKEN` on macOS and Linux as on Windows: only to
+  `api.github.com`, through curl's standard input instead of its command line,
+  and never along a redirect. A token containing a quote, backslash, or line
+  break is ignored with a warning on both platforms.
+- Downloaded Windows update assets through their `releases/download` URLs,
+  keeping the asset name allowlist and the `SHA256SUMS` check.
+- Removed earlier managed compatibility service copies on Windows after a
+  successful install, leaving any copy a running service still uses.
+- Kept the permissions of an existing custom `CLAUDEX_BIN_DIR`. The installers
+  now restrict only the default launcher directory or one they create, and
+  refuse an existing directory that another account owns or can write.
+
+### Fixed
+
+- Stopped a hung Homebrew or Scoop upgrade (900 seconds), package setup
+  (600 seconds), or archive install (1200 seconds) from blocking Unix updates
+  forever. The step and its child processes are stopped and the update is
+  retried with backoff, as on Windows.
+- Refused to update through a Homebrew tap or Scoop bucket whose Git origin
+  still names the former BeamoINT owner, with the command that repairs it,
+  instead of fetching from a name anyone could claim.
+- Skipped the live service check during package setup after an update, so a
+  package upgrade no longer starts the compatibility service.
+- Removed only the user PATH entries a failed Windows install added, instead
+  of restoring the whole earlier PATH and losing changes another program made
+  meanwhile.
+- Read process start times with a fixed locale and time zone on Unix, so a
+  lock or watcher owner is still recognized when the caller's locale or time
+  zone differs. Owners recorded in the earlier format are still accepted.
+- Checked out `self-update` and `env.example` with LF line endings on every
+  platform, and made the documentation check require that for every script
+  with a `#!` line.
+- Limited bootstrap redirects to five HTTPS hops and refused a download whose
+  final URL is not on GitHub or its release asset hosts. On Windows, a rate
+  limited GitHub API now falls back to the public latest release redirect
+  instead of stopping the bootstrap.
+
 ## [1.7.0] - 2026-12-14
 
 ### Changed

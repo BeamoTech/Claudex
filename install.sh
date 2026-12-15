@@ -138,9 +138,10 @@ protect_private_launcher_directory() {
 }
 
 # An existing custom launcher directory keeps its permissions, but a launcher
-# that another account can replace would run as this user. Refuse a directory
-# that is not owned by this user or root, or that group or others can write
-# without the sticky bit.
+# that another account can replace, or a PATH directory where it can add other
+# programs, would run as this user. Refuse a directory that is not owned by
+# this user or root, or that group or others can write. The sticky bit does
+# not help: it stops deletion, not new files.
 assert_custom_launcher_directory_safe() {
   local directory="$1" owner="" mode=""
   owner=$(stat -c '%u' "$directory" 2>/dev/null || stat -f '%u' "$directory" 2>/dev/null || true)
@@ -151,7 +152,7 @@ assert_custom_launcher_directory_safe() {
   if [[ "$owner" != "$(id -u)" && "$owner" != 0 ]]; then
     fail "CLAUDEX_BIN_DIR $directory belongs to another account, which could replace the launcher; choose a directory you own"
   fi
-  if (( (8#$mode & 8#022) != 0 && (8#$mode & 8#1000) == 0 )); then
+  if (( (8#$mode & 8#022) != 0 )); then
     fail "CLAUDEX_BIN_DIR $directory is writable by other accounts, which could replace the launcher; remove group and other write access or choose another directory"
   fi
 }

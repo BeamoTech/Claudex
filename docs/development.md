@@ -102,7 +102,9 @@ offset, so:
   at the old offset, so any change to these shims would run fragments of the
   new file in every session open during the update. Put launcher changes in
   `claudex.ps1` or `bin/claudex-package.mjs` instead.
-  `tests/self-update-hardening.test.ps1` pins both shims.
+  `tests/self-update-hardening.test.ps1` pins both shims. The PowerShell
+  package entry `bin/claudex-package.ps1` is read whole before it runs, so it
+  can change; the same test checks that it passes arguments exactly.
 - Receipts keep a `BeamoINT/Claudex` repository spelling written before the move
   to BeamoTech, because the Windows updater in releases up to 1.6.4 rejects a
   receipt naming any other repository after it runs the new installer.
