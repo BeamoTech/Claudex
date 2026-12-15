@@ -146,7 +146,9 @@ try {
   for (const expected of ['claude-alpha', 'codex-alpha', 'old-command', 'root-skill', 'nested-skill', 'legacy-codex', 'system-codex', 'claude-plugin:plugin-skill', 'codex-plugin:plugin-task']) {
     assert(aliases.has(expected), `missing bridged alias ${expected}`);
   }
-  assert(aliases.has('alpha'), 'a personal Claude skill must retain its documented precedence over a project skill');
+  // Claude Code loads the project skill natively and gives a same-named skill
+  // from an --add-dir view only a prefixed name, so no import may claim it.
+  assert(!aliases.has('alpha'), 'an imported skill must not shadow or duplicate a native project skill name');
   assert(aliases.has('claude-alpha'), 'a personal/project collision must keep a deterministic imported alias');
   for (const expected of ['deploy', 'claude-command-deploy', 'claude-command-deploy-2']) {
     assert(aliases.has(expected), `same-basename nested commands lost deterministic alias ${expected}`);
@@ -211,31 +213,32 @@ try {
     'global-only cache identity must not depend on the original or new worktree path');
   assert.notStrictEqual(dirtyGlobalResult.overlay, dirtyProjectResult.overlay,
     'project-aware and global-only snapshots must use separate cache identities');
-  if (process.platform !== 'win32') {
+  {
+    // The launch path never runs the Codex CLI (it can take minutes cold);
+    // the plugin inventory comes from Codex config and its plugin cache.
     const fakeCodexBin = path.join(temporary, 'fake-codex-bin');
-    const fakeCodex = path.join(fakeCodexBin, 'codex');
-    const codexCwdLog = path.join(temporary, 'codex-plugin-cwd.log');
-    write(fakeCodex, '#!/bin/sh\npwd -P > "$CLAUDEX_TEST_CODEX_PLUGIN_CWD_LOG"\nprintf \'%s\\n\' \'{"installed":[]}\'\n');
-    fs.chmodSync(fakeCodex, 0o755);
-    const neutralEnvironment = {
+    const codexRunLog = path.join(temporary, 'codex-plugin-run.log');
+    write(path.join(fakeCodexBin, 'codex'), '#!/bin/sh\npwd -P > "$CLAUDEX_TEST_CODEX_RUN_LOG"\nprintf \'%s\\n\' \'{"installed":[]}\'\n');
+    write(path.join(fakeCodexBin, 'codex.cmd'), '@echo off\r\necho ran> "%CLAUDEX_TEST_CODEX_RUN_LOG%"\r\necho {"installed":[]}\r\n');
+    fs.chmodSync(path.join(fakeCodexBin, 'codex'), 0o755);
+    const configuredPlugin = path.join(codexHome, 'plugins', 'cache', 'market', 'codex-plugin', '2.0.0');
+    const configEnvironment = {
       ...environment,
       CLAUDEX_CONFIG_DIR: path.join(temporary, 'neutral-config'),
       CLAUDEX_TEST_CODEX_PLUGIN_LIST_FILE: '',
-      CLAUDEX_TEST_CODEX_PLUGIN_CWD_LOG: codexCwdLog,
+      CLAUDEX_TEST_CODEX_RUN_LOG: codexRunLog,
       PATH: `${fakeCodexBin}${path.delimiter}${process.env.PATH || ''}`,
     };
-    invoke('sync', neutralEnvironment, dirtyOriginal, ['--global-only']);
-    const inventoryCwd = fs.readFileSync(codexCwdLog, 'utf8').trim();
-    assert(!isWithinForTest(inventoryCwd, dirtyOriginal) && !isWithinForTest(inventoryCwd, cleanWorktree),
-      'global-only Codex plugin inventory ran from an original or generated worktree');
-    let inventoryCursor = path.resolve(inventoryCwd);
-    while (true) {
-      assert(!fs.existsSync(path.join(inventoryCursor, '.git')),
-        'global-only Codex plugin inventory cwd is inside a Git repository');
-      const parent = path.dirname(inventoryCursor);
-      if (parent === inventoryCursor) break;
-      inventoryCursor = parent;
+    const configuredCodexHome = path.join(temporary, 'configured-codex-home');
+    fs.cpSync(path.join(codexHome, 'plugins'), path.join(configuredCodexHome, 'plugins'), { recursive: true });
+    write(path.join(configuredCodexHome, 'config.toml'), '[plugins."codex-plugin@market"]\nenabled = true\n');
+    for (const extra of [['--global-only'], []]) {
+      const configured = invoke('sync', { ...configEnvironment, CODEX_HOME: configuredCodexHome }, dirtyOriginal, extra);
+      assert(configured.skills.some((entry) => entry.alias === 'codex-plugin:plugin-task'),
+        'an enabled Codex plugin from config.toml and the plugin cache was not bridged');
     }
+    assert(!fs.existsSync(codexRunLog), 'the skill bridge ran the Codex CLI on the launch path');
+    assert(fs.existsSync(configuredPlugin));
   }
 
   const overlaySkills = path.join(first.overlay, '.claude', 'skills');
@@ -360,9 +363,35 @@ try {
   fs.mkdirSync(path.join(fallbackRepo, '.git'), { recursive: true });
   write(path.join(fallbackRepo, '.codex', 'config.toml'), 'project_doc_fallback_filenames = ["TEAM_GUIDE.md"]\n');
   write(path.join(fallbackRepo, 'TEAM_GUIDE.md'), 'FALLBACK_INSTRUCTION_MARKER\n');
+  // Codex loads a project's .codex/config.toml only after the project is
+  // explicitly trusted; a repository with no trust entry is not trusted.
+  const untrustedFallback = invoke('sync', environment, fallbackRepo);
+  assert(!fs.existsSync(path.join(untrustedFallback.overlay, 'CLAUDE.md'))
+      || !fs.readFileSync(path.join(untrustedFallback.overlay, 'CLAUDE.md'), 'utf8').includes('FALLBACK_INSTRUCTION_MARKER'),
+  'a project without a Codex trust entry must not apply its .codex/config.toml');
+  const codexConfigFile = path.join(codexHome, 'config.toml');
+  const originalCodexConfig = fs.readFileSync(codexConfigFile, 'utf8');
+  write(codexConfigFile, `${originalCodexConfig}\n[projects.${JSON.stringify(fs.realpathSync.native(fallbackRepo))}]\ntrust_level = "trusted"\n`);
   const fallbackInstructions = invoke('sync', environment, fallbackRepo);
   assert(fs.readFileSync(path.join(fallbackInstructions.overlay, 'CLAUDE.md'), 'utf8').includes('FALLBACK_INSTRUCTION_MARKER'),
-    'configured Codex project instruction fallback was not bridged');
+    'configured Codex project instruction fallback was not bridged for a trusted project');
+  // A fallback file name that is a credential store never reaches CLAUDE.md.
+  write(path.join(fallbackRepo, '.codex', 'config.toml'), 'project_doc_fallback_filenames = [".env"]\n');
+  write(path.join(fallbackRepo, '.env'), 'SECRET_TOKEN=do-not-bridge\n');
+  const sensitiveFallback = invoke('sync', environment, fallbackRepo);
+  const sensitiveText = fs.existsSync(path.join(sensitiveFallback.overlay, 'CLAUDE.md'))
+    ? fs.readFileSync(path.join(sensitiveFallback.overlay, 'CLAUDE.md'), 'utf8') : '';
+  assert(!sensitiveText.includes('do-not-bridge'), 'a sensitive fallback instruction file was copied into CLAUDE.md');
+  assert(sensitiveFallback.warnings.some((warning) => warning.includes('may contain credentials')),
+    'a skipped sensitive instruction file must be diagnosed');
+  assert(!JSON.stringify(sensitiveFallback).includes('do-not-bridge'));
+  // An explicitly untrusted project keeps only global Codex instructions.
+  write(path.join(fallbackRepo, 'AGENTS.md'), 'UNTRUSTED_PROJECT_AGENTS\n');
+  write(codexConfigFile, `${originalCodexConfig}\n[projects.${JSON.stringify(fs.realpathSync.native(fallbackRepo))}]\ntrust_level = "untrusted"\n`);
+  const explicitlyUntrusted = invoke('sync', environment, fallbackRepo);
+  assert(!explicitlyUntrusted.instructions.some((entry) => entry.scope === 'project'),
+    'Codex skips project AGENTS.md for an explicitly untrusted project');
+  write(codexConfigFile, originalCodexConfig);
 
   fs.unlinkSync(boundedFile);
   const repairedInstructions = invoke('sync', environment, boundedRepo);

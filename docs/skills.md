@@ -18,12 +18,39 @@ Claude Code with its native skill discovery interface.
 | Codex legacy/custom home | `$CODEX_HOME/skills/*/SKILL.md` |
 | Codex bundled/system | `$CODEX_HOME/skills/.system/*/SKILL.md` |
 | Codex project | `.agents/skills` and legacy `.codex/skills` from the launch directory through the Git repository root |
-| Codex admin | `/etc/codex/skills` on Unix or `%ProgramData%\Codex\skills` on Windows |
+| Codex admin | `/etc/codex/skills` on Unix or `%ProgramData%\OpenAI\Codex\skills` on Windows, beside the Codex system `config.toml` |
 | Codex plugins | Skills from installed and enabled Codex plugins, including Claude format plugins installed through Codex |
 
 Set `CLAUDEX_CLAUDE_CONFIG_DIR` when the normal Claude profile is not
 `~/.claude`. Set `CLAUDEX_SKILL_EXTRA_DIRS` to an OS path list of additional
 Agent Skills directories.
+
+Claude locations hold one skill per folder directly below the root. Codex
+locations are searched like Codex searches them: a skill may sit in nested
+category folders up to six levels below the root, and hidden folders whose
+names start with `.` are skipped. A `SKILL.md` placed directly in a discovery
+root is ignored with a diagnostic, so it cannot hide the skills beside it. Only
+an entry of `CLAUDEX_SKILL_EXTRA_DIRS` or a plugin skill path may name a single
+skill folder that holds `SKILL.md` itself.
+
+Claude Code downloads skills enabled for a claude.ai account into
+`~/.claude/skills/synced/` and loads them only when you sign in with that
+account. Claudex sessions are not signed in to claude.ai, so that folder is
+never bridged, and like Claude Code the bridge never treats a folder named
+`synced` as a skill.
+
+Codex plugins are read without running the Codex CLI, which can take minutes
+on a cold start. A plugin counts as installed when the Codex system, user, or
+trusted project config has a `[plugins."<name>@<marketplace>"]` entry and its
+content exists below `$CODEX_HOME/plugins/cache/<marketplace>/<name>/`. It is
+enabled unless the entry sets `enabled = false`; an entry without `enabled`
+follows `[plugins._default]`, and `[features] plugins = false` turns every
+Codex plugin off. When several version folders exist, Claudex uses the one
+Codex loads: `local` when present, otherwise the highest version. Plugins
+installed through a ChatGPT account, such as the `openai-curated-remote`
+marketplace, are not bridged: Codex fetches that installed list and its
+enabled state from the account at runtime and never stores it locally, so
+Claudex cannot tell which cached copies the account still enables.
 
 ## Codex instructions
 
@@ -39,8 +66,16 @@ The combined snapshot uses Codex's effective `project_doc_max_bytes` setting
 Claudex accumulates guidance in Codex order, from global through repository root
 to the launch directory, and stops adding instruction files when the configured
 combined limit is reached. Effective `project_doc_fallback_filenames` are used
-after `AGENTS.override.md` and `AGENTS.md`; project `.codex/config.toml` values
-are considered only when Codex marks the project trusted. Selected instruction
+after `AGENTS.override.md` and `AGENTS.md`. A project `.codex/config.toml` is
+applied only when Codex has explicitly trusted the project with
+`[projects."<path>"] trust_level = "trusted"` in its system or user config; a
+repository with no entry is treated as untrusted, as Codex does. The entry may
+name the folder holding `.codex`, the repository root, or, for a linked Git
+worktree, the main repository root where Codex saves it. Keys are compared as
+written, ignoring letter case only on Windows. When Codex marks the project
+`untrusted`, its `AGENTS.md` files are not bridged either. An instruction file
+whose name or target looks like a credential store, such as `.env`, is never
+copied into the snapshot. Selected instruction
 paths and full source digests
 participate in the content addressed generation, so edits create a new
 immutable view without rewriting the source. Project instruction symlinks must
@@ -107,17 +142,30 @@ the skill bridge does not fabricate external services.
 
 ## Collisions and updates
 
-For Claude skills, the source directory is the default identity. For Codex
-skills, the required frontmatter `name` is the identity. When imported sources
-collide, the highest priority imported source keeps the short alias and every
-source also receives a deterministic qualified alias such as `/claude-name`,
-`/codex-name`, or `/codex-legacy-name`. Claude Code classifies compatibility
-views supplied through `--add-dir` as additional directory skills rather than
-personal profile skills. A native project or Claudex managed isolated profile
-skill therefore keeps its short alias; an imported personal conflict receives
-only a qualified alias instead of claiming personal scope precedence it does
-not have at runtime. Plugin namespaces remain separate. `claudex skills` shows
-the resolved mapping rather than silently dropping either skill.
+For Claude skills, the frontmatter `name` is the identity and the folder name
+is the default, as in Claude Code. For Codex skills, the required frontmatter
+`name` is the identity. When imported sources collide, the highest priority
+imported source keeps the short alias and every source also receives a
+deterministic qualified alias such as `/claude-name`, `/codex-name`, or
+`/codex-legacy-name`.
+
+An imported skill never shadows or duplicates a skill Claude Code loads
+natively. Claude Code classifies compatibility views supplied through
+`--add-dir` as additional directory skills, and documents that such a skill
+sharing a name with another skill only runs under a prefixed name while the
+enterprise, personal, or project skill keeps the plain name. Claudex therefore
+reserves every native name: skills and commands in the Claudex managed
+isolated profile, managed skills and commands in `.claude` below the Claude
+Code administrator folder (`C:\Program Files\ClaudeCode` on Windows,
+`/Library/Application Support/ClaudeCode` on macOS, `/etc/claude-code` on
+Linux), and project `.claude/skills` and `.claude/commands` from the launch
+directory up to the repository root. A native skill reserves both its folder
+name and its frontmatter `name`. An imported skill with a reserved name,
+including your own personal Claude skill when the project has one with the
+same name, receives only its qualified alias, so `/name` always runs the native
+skill exactly as it would in Claude Code. Plugin namespaces remain separate.
+`claudex skills` shows the resolved mapping rather than silently dropping
+either skill.
 
 Native plugin namespace reservations follow the same scope rules as plugin
 loading. User and managed plugins apply everywhere. Project and local plugins
@@ -138,8 +186,16 @@ metadata all participate in the fingerprint, so an active session cannot
 change underneath the user. Source trees are never linked into the runtime
 view. Escaping symlinks, special files, private keys, credential files (also
 when reached through a symlink), and
-unreasonably large trees are rejected without blocking other skills. Codex
-user and project `[[skills.config]]` entries with `enabled = false`, Claude
+unreasonably large trees are rejected without blocking other skills. One
+snapshot holds every bridged skill, so it has its own larger bounds of 32,768
+files and 512 MiB. When all bridged skills together would exceed them, skills
+are admitted in precedence order and any skill that does not fit is left out
+with a warning naming it; the launch itself never fails because of the total
+size. Each launch fully verifies the snapshot it uses and the last known good
+snapshot of the project; cleanup checks only the manifest of other snapshots,
+which are verified in full before any later use. Codex user
+`[[skills.config]]` entries with `enabled = false` (Codex reads these rules
+only from the user config, never from system or project config files), Claude
 `skillOverrides` states (`on`, `name-only`, `user-invocable-only`, and `off`),
 `defaultEnabled`, disabled plugins, and project plugin scope are respected.
 Published generations are structurally validated before cache or reuse of the
@@ -150,7 +206,12 @@ validated skill content into generated plugins and strips plugin manifests,
 hooks, MCP configuration, agents, settings, and nested component roots from a
 plugin root skill. Legacy Claude plugin commands, including direct Markdown
 component paths, are adapted into inert namespaced skills; their source plugin
-runtime is never activated.
+runtime is never activated. Plugin manifests follow Claude Code's documented
+rules: a `skills` value adds to the default `skills/` folder and may be `.` for
+the plugin root, while a `commands` value replaces the default `commands/`
+folder (list `./commands/` explicitly to keep it). A `commands` object map is
+bridged under each configured command name when the entry names a `source`
+file; an inline `content` command is reported and not bridged.
 
 `claudex skills` reports MCP, app, hook, agent, language server, and settings
 components that exist beside an imported skill as source runtime that was not

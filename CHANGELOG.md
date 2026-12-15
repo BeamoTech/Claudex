@@ -68,6 +68,44 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
   synchronization lock cannot be taken.
 - Restored error messages from the Unix usage helper after it releases its
   refresh lock; closing that descriptor had silenced every later message.
+- Kept Claudex launching when all bridged skills together exceed one skill's
+  limits. A snapshot now has its own bounds of 32,768 files and 512 MiB, and
+  any skill beyond them is left out in precedence order with a warning instead
+  of stopping the launch with "skill discovery failed".
+- Treated a repository with no Codex trust entry as untrusted, as Codex does,
+  so a cloned repository's `.codex/config.toml` no longer changes bridged
+  instructions. Trust is matched on the folder, the repository root, or the
+  main repository of a linked worktree. An explicitly untrusted project no
+  longer contributes `AGENTS.md`, and an instruction file that looks like a
+  credential store, such as a `.env` fallback name, is never copied.
+- Applied Codex `[[skills.config]]` rules only from the Codex user config, as
+  Codex does; system and project config files no longer enable or disable
+  bridged skills.
+- Bridged Codex plugin skills on every platform without running the Codex
+  CLI. Claudex reads enabled plugins from Codex config and the plugin cache,
+  picking the version folder Codex loads, so launches no longer wait about
+  five seconds and Windows npm installs no longer lose every plugin skill.
+- Reserved Claude Code administrator skill names on Windows. The managed
+  folder is `C:\Program Files\ClaudeCode`, and managed skills and commands are
+  read from its `.claude` folder on every platform.
+- Stopped an imported skill from claiming the name of a native project skill
+  or command. Claude Code keeps the project skill on its short name, so the
+  imported skill now receives only its qualified alias, which matches what
+  `claudex skills` reports.
+- Named Claude skills by their frontmatter `name`, as Claude Code does.
+- Found Codex skills in nested category folders up to six levels deep and
+  skipped hidden folders, matching Codex.
+- Kept the frontmatter valid when a `name-only` override removes a
+  description that continues over several lines.
+- Ignored a stray `SKILL.md` placed directly in a skill discovery root with a
+  warning instead of hiding every skill beside it, and never bridged the
+  Claude `skills/synced` account folder.
+- Accepted a plugin `commands` object map and a `skills` path of `.` instead
+  of rejecting the whole plugin.
+- Read the Codex system config and admin skills on Windows from
+  `%ProgramData%\OpenAI\Codex`, where Codex keeps them.
+- Stopped cleanup from reading and hashing every snapshot of every project on
+  each launch; only the snapshots a launch can use are verified in full.
 
 ### Changed
 

@@ -47,6 +47,8 @@ function setup(name) {
       CLAUDEX_SKILL_PLUGINS: 'on',
       CLAUDEX_SKILL_DOLLAR_REFERENCES: 'off',
       CLAUDEX_SKILL_EXTRA_DIRS: '',
+      CLAUDEX_CODEX_SYSTEM_CONFIG_FILE: path.join(root, 'missing-system-config.toml'),
+      CLAUDEX_CODEX_PROJECT_TRUST: '',
     },
   };
 }
@@ -301,38 +303,66 @@ function testStrictPluginOnlySkillPolicy() {
   assert(warningIncludes(commandsOnly, 'require commands to come from plugins'));
 }
 
-function testCodexConfigTrustAndReenablePrecedence() {
+function trustEntry(directory, level) {
+  return `[projects.${JSON.stringify(fs.realpathSync.native(directory))}]\ntrust_level = "${level}"\n`;
+}
+
+function testCodexConfigTrustAndSkillRules() {
   const fixture = setup('codex-config-trust');
   const skillRoot = path.join(fixture.repo, '.agents', 'skills', 'reenabled');
   createSkill(skillRoot, 'reenabled');
-  write(path.join(fixture.codexHome, 'config.toml'), [
+  const userDisable = [
     '[["skills"."config"]]',
     `"path" = ${JSON.stringify(skillRoot)}`,
     '"enabled" = false',
     '',
-  ].join('\n'));
+  ].join('\n');
+  write(path.join(fixture.codexHome, 'config.toml'), userDisable);
   write(path.join(fixture.repo, '.codex', 'config.toml'), [
     '[[skills.config]]',
     `path = ${JSON.stringify(skillRoot)}`,
     'enabled = true',
     '',
   ].join('\n'));
-  assert(aliases(invoke(fixture.environment, fixture.project)).has('reenabled'),
-    'the closest enabled=true entry must re-enable a lower-precedence disabled skill');
+  // Codex applies [[skills.config]] only from the user config layer.
+  assert(!aliases(invoke(fixture.environment, fixture.project)).has('reenabled'),
+    'a project config must not re-enable a skill the user disabled, even without a trust entry');
+  write(path.join(fixture.codexHome, 'config.toml'), `${userDisable}${trustEntry(fixture.repo, 'trusted')}`);
+  assert(!aliases(invoke(fixture.environment, fixture.project)).has('reenabled'),
+    'a trusted project config must not re-enable a skill the user disabled');
 
-  write(path.join(fixture.codexHome, 'config.toml'), [
-    `[projects.${JSON.stringify(fixture.repo)}]`,
-    'trust_level = "untrusted"',
-    '',
-  ].join('\n'));
-  write(path.join(fixture.repo, '.codex', 'config.toml'), [
-    '[[skills.config]]',
-    `path = ${JSON.stringify(skillRoot)}`,
-    'enabled = false',
-    '',
-  ].join('\n'));
-  assert(aliases(invoke(fixture.environment, fixture.project)).has('reenabled'),
-    'untrusted project .codex/config.toml must not affect bridge policy');
+  // Project config only applies after an explicit trusted entry: none, an
+  // entry without a level, and an untrusted entry all leave it inactive.
+  write(path.join(fixture.repo, 'TEAM.md'), 'TRUST_GATED_FALLBACK\n');
+  write(path.join(fixture.repo, '.codex', 'config.toml'), 'project_doc_fallback_filenames = ["TEAM.md"]\n');
+  const fallbackApplied = (result) => result.instructions.some((entry) => entry.name === 'TEAM.md');
+  for (const [config, expected, label] of [
+    ['', false, 'no trust entry'],
+    [`[projects.${JSON.stringify(fs.realpathSync.native(fixture.repo))}]\n`, false, 'an entry without trust_level'],
+    [trustEntry(fixture.repo, 'untrusted'), false, 'an untrusted entry'],
+    [trustEntry(fixture.repo, 'trusted'), true, 'a trusted repository root'],
+    [trustEntry(fixture.project, 'trusted'), false, 'a trusted subfolder that holds no .codex folder'],
+  ]) {
+    write(path.join(fixture.codexHome, 'config.toml'), config);
+    assert.strictEqual(fallbackApplied(invoke(fixture.environment, fixture.project)), expected,
+      `project .codex/config.toml trust handling is wrong for ${label}`);
+  }
+}
+
+function testCodexTrustForLinkedWorktree() {
+  const fixture = setup('codex-worktree-trust');
+  // A linked worktree: .git is a file pointing into the main repository.
+  const linked = path.join(fixture.root, 'linked');
+  const gitDir = path.join(fixture.repo, '.git', 'worktrees', 'linked');
+  fs.mkdirSync(gitDir, { recursive: true });
+  write(path.join(gitDir, 'commondir'), '../..\n');
+  write(path.join(linked, '.git'), `gitdir: ${gitDir}\n`);
+  write(path.join(linked, 'TEAM.md'), 'WORKTREE_FALLBACK\n');
+  write(path.join(linked, '.codex', 'config.toml'), 'project_doc_fallback_filenames = ["TEAM.md"]\n');
+  write(path.join(fixture.codexHome, 'config.toml'), trustEntry(fixture.repo, 'trusted'));
+  const result = invoke(fixture.environment, linked);
+  assert(result.instructions.some((entry) => entry.name === 'TEAM.md'),
+    'Codex saves worktree trust under the main repository root; it must apply to the worktree');
 }
 
 function testPolicyAwareCacheAndFallback() {
@@ -620,20 +650,67 @@ function testNativeConfigCollisionReservation() {
   assert(record && record.collisionAlias === true);
 }
 
-function testManagedPersonalProjectPrecedence() {
+function testNativeManagedAndProjectNamesAreReserved() {
   const fixture = setup('managed-personal-project-precedence');
-  createSkill(path.join(fixture.claudeHome, 'skills', 'personal-wins'), 'personal-wins');
-  createSkill(path.join(fixture.repo, '.claude', 'skills', 'personal-wins'), 'personal-wins');
-  const personal = invoke(fixture.environment, fixture.project);
-  assert(aliases(personal).has('personal-wins'), 'personal Claude skills must retain the short alias over project skills');
+  // Inside Claudex the imported personal skill reaches Claude Code through an
+  // --add-dir view, which Claude Code ranks below a native project skill.
+  createSkill(path.join(fixture.claudeHome, 'skills', 'project-wins'), 'project-wins');
+  createSkill(path.join(fixture.repo, '.claude', 'skills', 'project-wins'), 'project-wins');
+  createSkill(path.join(fixture.claudeHome, 'skills', 'declared-name'), 'declared-name');
+  createSkill(path.join(fixture.repo, '.claude', 'skills', 'some-folder'), 'declared-name');
+  createSkill(path.join(fixture.home, '.agents', 'skills', 'nested-command'), 'nested-command');
+  write(path.join(fixture.project, '.claude', 'commands', 'team', 'nested-command.md'), '---\ndescription: native\n---\n\nNative.\n');
+  const project = invoke(fixture.environment, fixture.project);
+  for (const name of ['project-wins', 'declared-name', 'nested-command']) {
+    assert(!aliases(project).has(name), `an imported skill must not shadow the native project name ${name}`);
+  }
+  assert(aliases(project).has('claude-project-wins') && aliases(project).has('claude-declared-name'),
+    'a project collision must keep a qualified imported alias');
+  assert(aliases(project).has('codex-nested-command'), 'a project command collision must keep a qualified imported alias');
 
-  const managedSkills = path.join(fixture.root, 'managed', 'skills');
-  createSkill(path.join(managedSkills, 'managed-wins'), 'managed-wins');
+  // Managed skills and commands live in .claude below the managed root.
+  const managedRoot = path.join(fixture.root, 'managed', '.claude');
+  createSkill(path.join(managedRoot, 'skills', 'managed-wins'), 'managed-wins');
   createSkill(path.join(fixture.claudeHome, 'skills', 'managed-wins'), 'managed-wins');
-  createSkill(path.join(fixture.repo, '.claude', 'skills', 'managed-wins'), 'managed-wins');
-  const managed = invoke({ ...fixture.environment, CLAUDEX_CLAUDE_MANAGED_SKILLS_DIR: managedSkills }, fixture.project);
+  write(path.join(managedRoot, 'commands', 'managed-command.md'), '---\ndescription: managed\n---\n\nManaged.\n');
+  createSkill(path.join(fixture.home, '.agents', 'skills', 'managed-command'), 'managed-command');
+  const managed = invoke({ ...fixture.environment, CLAUDEX_CLAUDE_MANAGED_SKILLS_DIR: path.join(managedRoot, 'skills') }, fixture.project);
   assert(!aliases(managed).has('managed-wins'), 'personal skill must not claim a managed skill short alias');
   assert(aliases(managed).has('claude-managed-wins'), 'managed collision must retain an explicit personal fallback alias');
+  assert(!aliases(managed).has('managed-command') && aliases(managed).has('codex-managed-command'),
+    'a managed command name must be reserved');
+}
+
+function testClaudeManagedRootMatchesClaudeCode() {
+  const probe = `
+    const api = require(${JSON.stringify(helper)});
+    process.stdout.write(JSON.stringify({
+      root: api.claudeManagedRoot('win32'), skills: api.claudeManagedSkillsRoot('win32'),
+      settings: api.claudeManagedSettingsFile('win32'),
+      mac: api.claudeManagedSkillsRoot('darwin'), linux: api.claudeManagedSkillsRoot('linux'),
+      codexWindows: api.codexSystemDirectory('win32', 'D:\\\\Data'), codexUnix: api.codexSystemDirectory('linux'),
+      codexAdmin: api.codexAdminSkillsRoot(),
+    }));
+  `;
+  const environment = { ...process.env, ProgramFiles: 'D:\\Programs', ProgramData: 'D:\\Data', SystemDrive: 'D:' };
+  delete environment.CLAUDEX_CLAUDE_MANAGED_SKILLS_DIR;
+  delete environment.CLAUDEX_CLAUDE_MANAGED_SETTINGS_FILE;
+  delete environment.CLAUDEX_CODEX_SYSTEM_CONFIG_FILE;
+  delete environment.CLAUDEX_CODEX_ADMIN_SKILLS_DIR;
+  const result = childProcess.spawnSync(process.execPath, ['-e', probe], { encoding: 'utf8', env: environment });
+  assert.strictEqual(result.status, 0, result.stderr);
+  const paths = JSON.parse(result.stdout);
+  // Claude Code 2.1 contains only this literal Windows managed root.
+  assert.strictEqual(paths.root, 'C:\\Program Files\\ClaudeCode');
+  assert.strictEqual(paths.skills, 'C:\\Program Files\\ClaudeCode\\.claude\\skills');
+  assert.strictEqual(paths.settings, 'C:\\Program Files\\ClaudeCode\\managed-settings.json');
+  assert.strictEqual(paths.mac, '/Library/Application Support/ClaudeCode/.claude/skills');
+  assert.strictEqual(paths.linux, '/etc/claude-code/.claude/skills');
+  // Codex keeps its system config and admin skills in <ProgramData>\OpenAI\Codex.
+  assert.strictEqual(paths.codexWindows, 'D:\\Data\\OpenAI\\Codex');
+  assert.strictEqual(paths.codexUnix, '/etc/codex');
+  assert.strictEqual(paths.codexAdmin, process.platform === 'win32'
+    ? path.win32.join('D:\\Data', 'OpenAI', 'Codex', 'skills') : '/etc/codex/skills');
 }
 
 function testNativePluginNamespaceReservation() {
@@ -738,6 +815,203 @@ function testScopedPluginReservationAndSameNameShortcuts() {
     'an existing standalone skill must keep precedence over a plugin convenience shortcut');
 }
 
+function testLargeTotalSkillSetStillLaunches() {
+  const fixture = setup('generation-total-cap');
+  // Each skill is within the per-skill limit, but together they hold more
+  // than 4096 files, the per-skill file limit.
+  for (const name of ['many-files-one', 'many-files-two']) {
+    const source = path.join(fixture.home, '.agents', 'skills', name);
+    createSkill(source, name);
+    for (let index = 0; index < 2100; index++) write(path.join(source, 'assets', `file-${index}.txt`), `${index}\n`);
+  }
+  const result = invoke(fixture.environment, fixture.project, 120000);
+  assert(aliases(result).has('many-files-one') && aliases(result).has('many-files-two'),
+    'valid skills that together exceed one skill\'s limits must still be published');
+  const reused = invoke(fixture.environment, fixture.project, 120000);
+  assert.strictEqual(reused.overlay, result.overlay, 'a large generation must validate and be reused');
+
+  // Beyond the generation limit, the lowest precedence skills are left out
+  // with a warning, and the launch still succeeds.
+  const limited = invoke({
+    ...fixture.environment, NODE_ENV: 'test', CLAUDEX_TEST_GENERATION_MAX_FILES: '2300',
+  }, fixture.project, 120000);
+  createSkill(path.join(fixture.claudeHome, 'skills', 'higher-precedence'), 'higher-precedence');
+  const ordered = invoke({
+    ...fixture.environment, NODE_ENV: 'test', CLAUDEX_TEST_GENERATION_MAX_FILES: '2300',
+  }, fixture.project, 120000);
+  assert.strictEqual(limited.skills.length, 1, 'exactly one large skill fits the lowered generation limit');
+  assert(aliases(limited).has('many-files-one'), 'the omission order must be deterministic');
+  assert(aliases(ordered).has('higher-precedence'), 'a higher precedence Claude personal skill must be kept first');
+  assert(warningIncludes(limited, 'Left out skill many-files-two'), 'an omitted skill must be named in a warning');
+}
+
+function testCodexPluginInventoryFromConfig() {
+  const fixture = setup('codex-plugin-config');
+  const environment = { ...fixture.environment, CLAUDEX_TEST_CODEX_PLUGIN_LIST_FILE: '' };
+  const cache = path.join(fixture.codexHome, 'plugins', 'cache');
+  const plugin = (market, name, version, skillName) => {
+    const root = path.join(cache, market, name, version);
+    write(path.join(root, '.codex-plugin', 'plugin.json'), JSON.stringify({ name, version }));
+    createSkill(path.join(root, 'skills', skillName), skillName);
+  };
+  plugin('market', 'versions', '1.9.0', 'old-version');
+  plugin('market', 'versions', '1.10.0', 'new-version');
+  plugin('market', 'versions', '1.10.0-beta.1', 'prerelease-version');
+  plugin('market', 'local-wins', '9.0.0', 'released');
+  plugin('market', 'local-wins', 'local', 'local-copy');
+  plugin('market', 'turned-off', '1.0.0', 'off-skill');
+  plugin('market', 'not-configured', '1.0.0', 'stray-cache');
+  plugin('other', 'defaulted', '1.0.0', 'default-skill');
+  write(path.join(fixture.codexHome, 'config.toml'), [
+    '[plugins."versions@market"]', 'enabled = true',
+    '[plugins."local-wins@market"]',
+    '[plugins."turned-off@market"]', 'enabled = false',
+    '[plugins."defaulted@other"]',
+    '[plugins."missing@market"]', 'enabled = true',
+    '',
+  ].join('\n'));
+  const names = aliases(invoke(environment, fixture.project));
+  assert(names.has('versions:new-version') && !names.has('versions:old-version') && !names.has('versions:prerelease-version'),
+    'Codex loads the highest semver version directory');
+  assert(names.has('local-wins:local-copy') && !names.has('local-wins:released'), 'a local version directory wins');
+  assert(!names.has('turned-off:off-skill'), 'a disabled Codex plugin must not be bridged');
+  assert(!names.has('not-configured:stray-cache'), 'a cached plugin without a config entry is not installed');
+  assert(names.has('defaulted:default-skill'), 'a configured plugin without enabled is enabled');
+
+  write(path.join(fixture.codexHome, 'config.toml'), '[plugins._default]\nenabled = false\n[plugins."defaulted@other"]\n');
+  assert(!aliases(invoke(environment, fixture.project)).has('defaulted:default-skill'),
+    '[plugins._default] enabled = false applies to entries without enabled');
+  write(path.join(fixture.codexHome, 'config.toml'), '[features]\nplugins = false\n[plugins."defaulted@other"]\nenabled = true\n');
+  assert(!aliases(invoke(environment, fixture.project)).has('defaulted:default-skill'),
+    '[features] plugins = false disables every Codex plugin');
+}
+
+function testFrontmatterReplacementKeepsValidYaml() {
+  const api = require(helper);
+  const multiline = api.replaceFrontmatterField(
+    '---\nname: multi\ndescription: first line of a long\n  description that continues\nallowed-tools: Read\n---\n\nBody\n',
+    'description', '""');
+  assert.strictEqual(multiline, '---\nname: multi\ndescription: ""\nallowed-tools: Read\n---\n\nBody\n',
+    'a plain multiline scalar must be replaced entirely');
+  const quoted = api.replaceFrontmatterField('---\ndescription: "line one\n  line two"\nname: q\n---\n', 'description', '""');
+  assert.strictEqual(quoted, '---\ndescription: ""\nname: q\n---\n');
+  const sequence = api.replaceFrontmatterField('---\nname: s\nallowed-tools:\n- Read\n- Grep\nmodel: x\n---\n', 'allowed-tools', 'Read');
+  assert.strictEqual(sequence, '---\nname: s\nallowed-tools: Read\nmodel: x\n---\n');
+
+  const fixture = setup('name-only-multiline');
+  write(path.join(fixture.claudeHome, 'skills', 'multi', 'SKILL.md'),
+    '---\nname: multi\ndescription: first line of a long\n  PRIVATE_CONTINUATION\nallowed-tools: Read\n---\n\nBody\n');
+  write(path.join(fixture.claudeHome, 'settings.json'), JSON.stringify({ skillOverrides: { multi: 'name-only' } }));
+  const result = invoke(fixture.environment, fixture.project);
+  const published = fs.readFileSync(path.join(result.overlay, '.claude', 'skills', 'multi', 'SKILL.md'), 'utf8');
+  assert(!published.includes('PRIVATE_CONTINUATION'), 'name-only must not leave an orphan continuation line');
+  assert(/^allowed-tools: Read$/m.test(published));
+}
+
+function testStraySkillFileInDiscoveryRoot() {
+  const fixture = setup('stray-root-skill');
+  createSkill(path.join(fixture.claudeHome, 'skills', 'one'), 'one');
+  createSkill(path.join(fixture.claudeHome, 'skills', 'two'), 'two');
+  createSkill(path.join(fixture.claudeHome, 'skills'), 'stray');
+  createSkill(path.join(fixture.home, '.agents', 'skills', 'three'), 'three');
+  createSkill(path.join(fixture.home, '.agents', 'skills'), 'codex-stray');
+  const extra = path.join(fixture.root, 'extra-single');
+  createSkill(extra, 'extra-single');
+  const result = invoke({ ...fixture.environment, CLAUDEX_SKILL_EXTRA_DIRS: extra }, fixture.project);
+  const names = aliases(result);
+  for (const name of ['one', 'two', 'three', 'extra-single']) assert(names.has(name), `a stray root SKILL.md hid ${name}`);
+  assert(!names.has('stray') && !names.has('skills') && !names.has('codex-stray'), 'a stray root SKILL.md must not be published');
+  assert(warningIncludes(result, 'Ignored SKILL.md placed directly in the skill directory'));
+}
+
+function testCodexNestedHiddenAndClaudeIdentities() {
+  const fixture = setup('codex-nested-hidden');
+  const userRoot = path.join(fixture.home, '.agents', 'skills');
+  createSkill(path.join(userRoot, 'team', 'nested'), 'nested');
+  createSkill(path.join(userRoot, 'd1', 'd2', 'd3', 'd4', 'd5', 'deep-six'), 'deep-six');
+  createSkill(path.join(userRoot, 'e1', 'e2', 'e3', 'e4', 'e5', 'e6', 'too-deep'), 'too-deep');
+  createSkill(path.join(userRoot, '.hidden-draft'), 'hidden-draft');
+  createSkill(path.join(userRoot, 'team', '.hidden-nested'), 'hidden-nested');
+  createSkill(path.join(fixture.claudeHome, 'skills', 'dir-name'), 'front-name');
+  createSkill(path.join(fixture.claudeHome, 'skills', 'synced'), 'synced-folder');
+  createSkill(path.join(fixture.claudeHome, 'skills', 'synced', 'org_account', 'account-skill'), 'account-skill');
+  const names = aliases(invoke(fixture.environment, fixture.project));
+  assert(names.has('nested') && names.has('deep-six'), 'Codex finds skills in nested category folders up to six levels');
+  assert(!names.has('too-deep'), 'Codex stops scanning below six levels');
+  assert(!names.has('hidden-draft') && !names.has('hidden-nested'), 'Codex skips hidden skill folders');
+  assert(names.has('front-name') && !names.has('dir-name'), 'Claude Code names a skill by its frontmatter name');
+  assert(!names.has('synced-folder') && !names.has('account-skill'),
+    'Claude Code reserves skills/synced for account skills and never loads it as a skill');
+}
+
+function testPluginCommandMapAndRootSkillPath() {
+  const fixture = setup('plugin-command-map');
+  const plugin = path.join(fixture.claudeHome, 'plugins', 'cache', 'market', 'mapped', '1.0.0');
+  write(path.join(plugin, '.claude-plugin', 'plugin.json'), JSON.stringify({
+    name: 'mapped', skills: '.',
+    commands: {
+      status: { source: './commands/status-file.md', description: 'Status' },
+      about: { content: 'Inline command.' },
+    },
+  }));
+  createSkill(plugin, 'root-skill');
+  write(path.join(plugin, 'commands', 'status-file.md'), '---\ndescription: status\n---\n\nStatus.\n');
+  write(path.join(plugin, 'commands', 'unlisted.md'), '---\ndescription: unlisted\n---\n\nUnlisted.\n');
+  const replacing = path.join(fixture.claudeHome, 'plugins', 'cache', 'market', 'replacing', '1.0.0');
+  write(path.join(replacing, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'replacing', commands: ['./extra'] }));
+  write(path.join(replacing, 'commands', 'default-command.md'), '---\ndescription: d\n---\n\nX\n');
+  write(path.join(replacing, 'extra', 'extra-command.md'), '---\ndescription: e\n---\n\nY\n');
+  write(path.join(fixture.claudeHome, 'plugins', 'installed_plugins.json'), JSON.stringify({ plugins: {
+    'mapped@market': [{ scope: 'user', installPath: plugin }],
+    'replacing@market': [{ scope: 'user', installPath: replacing }],
+  } }));
+  const result = invoke(fixture.environment, fixture.project);
+  const names = aliases(result);
+  assert(names.has('mapped:status'), 'an object map command must be bridged under its configured name');
+  assert(names.has('mapped:root-skill'), 'a skills path of "." must load a SKILL.md at the plugin root');
+  assert(!names.has('mapped:unlisted') && !names.has('mapped:about'));
+  assert(warningIncludes(result, 'Ignored inline plugin command mapped:about'));
+  // Claude Code documents that a manifest commands value replaces ./commands.
+  assert(names.has('replacing:extra-command') && !names.has('replacing:default-command'));
+}
+
+function testCleanupDoesNotHashUnusedGenerations() {
+  const fixture = setup('cleanup-reads');
+  const source = path.join(fixture.home, '.agents', 'skills', 'cleanup-skill');
+  createSkill(source, 'cleanup-skill', 'revision one');
+  write(path.join(source, 'assets', 'payload.txt'), 'UNUSED_GENERATION_PAYLOAD\n');
+  const old = invoke(fixture.environment, fixture.project);
+  const otherProject = path.join(fixture.root, 'other-repo');
+  fs.mkdirSync(path.join(otherProject, '.git'), { recursive: true });
+  const other = invoke(fixture.environment, otherProject);
+  createSkill(source, 'cleanup-skill', 'revision two');
+  const current = invoke(fixture.environment, fixture.project);
+  assert.notStrictEqual(current.overlay, old.overlay);
+
+  const log = path.join(fixture.root, 'reads.log');
+  const shim = path.join(fixture.root, 'count-reads.cjs');
+  write(shim, [
+    "'use strict';",
+    "const fs = require('fs');",
+    'const original = fs.readFileSync;',
+    'const reads = [];',
+    'fs.readFileSync = function (file, ...rest) { reads.push(String(file)); return original.call(this, file, ...rest); };',
+    "process.on('exit', () => fs.writeFileSync(process.env.CLAUDEX_TEST_READ_LOG, reads.join('\\n')));",
+    '',
+  ].join('\n'));
+  const result = childProcess.spawnSync(process.execPath, ['-r', shim, helper, 'sync', '--project', fixture.project], {
+    encoding: 'utf8', env: { ...fixture.environment, CLAUDEX_TEST_READ_LOG: log }, maxBuffer: 16 * 1024 * 1024,
+  });
+  assert.strictEqual(result.status, 0, result.stderr);
+  assert.strictEqual(JSON.parse(result.stdout).overlay, current.overlay);
+  const reads = fs.readFileSync(log, 'utf8').split('\n').filter(Boolean);
+  for (const unused of [old.overlay, other.overlay]) {
+    const contentReads = reads.filter((file) => file.startsWith(unused) && path.basename(file) !== 'manifest.json');
+    assert.deepStrictEqual(contentReads, [], `cleanup hashed an unused generation: ${unused}`);
+  }
+  assert(fs.existsSync(old.overlay) && fs.existsSync(other.overlay), 'cleanup must still retain recent generations');
+}
+
 function testLastKnownGoodFallback() {
   const fixture = setup('last-known-good');
   const source = path.join(fixture.home, '.agents', 'skills', 'fallback-tree');
@@ -782,7 +1056,8 @@ try {
   testCorruptGenerationSelfHealing();
   testPluginInternalSymlinkAndManagedSideloadPolicy();
   testStrictPluginOnlySkillPolicy();
-  testCodexConfigTrustAndReenablePrecedence();
+  testCodexConfigTrustAndSkillRules();
+  testCodexTrustForLinkedWorktree();
   testPolicyAwareCacheAndFallback();
   testInstructionPolicyAwareFallback();
   testFreshWarningsOnCacheHits();
@@ -791,10 +1066,18 @@ try {
   testInUseGenerationsSurviveNewerSnapshots();
   testSensitiveSymlinkTargetsAndKeyFormats();
   testNativeConfigCollisionReservation();
-  testManagedPersonalProjectPrecedence();
+  testNativeManagedAndProjectNamesAreReserved();
+  testClaudeManagedRootMatchesClaudeCode();
   testNativePluginNamespaceReservation();
   testScopedPluginReservationAndSameNameShortcuts();
   testLastKnownGoodFallback();
+  testLargeTotalSkillSetStillLaunches();
+  testCodexPluginInventoryFromConfig();
+  testFrontmatterReplacementKeepsValidYaml();
+  testStraySkillFileInDiscoveryRoot();
+  testCodexNestedHiddenAndClaudeIdentities();
+  testPluginCommandMapAndRootSkillPath();
+  testCleanupDoesNotHashUnusedGenerations();
   process.stdout.write(`skill security tests passed${skipped.length ? ` (${skipped.join('; ')})` : ''}\n`);
 } finally {
   fs.rmSync(temporary, { recursive: true, force: true });
