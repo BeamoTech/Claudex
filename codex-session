@@ -524,7 +524,8 @@ readonly jwt_claims_jq='
 
 # Codex itself requires only the token pair for a ChatGPT session: current
 # auth files may omit auth_mode (an API key then selects API key mode) and
-# tokens.account_id (the ID token carries it). Anything else is malformed.
+# tokens.account_id (the ID token carries it). The account must come from one
+# of them, because proxied requests name it. Anything else is malformed.
 source_session_is_valid() {
   printf '%s' "$1" | jq -e "$jwt_claims_jq"'
     def nonempty_string: type == "string" and length > 0;
@@ -537,6 +538,8 @@ source_session_is_valid() {
     and (.tokens.refresh_token | nonempty_string)
     and ((.tokens.id_token // "") | type == "string")
     and ((.tokens.account_id // "") | type == "string")
+    and (((.tokens.account_id // "") | length > 0)
+         or (((.tokens.id_token // "") | auth_claims).chatgpt_account_id // "" | tostring | length > 0))
   ' >/dev/null 2>&1
 }
 

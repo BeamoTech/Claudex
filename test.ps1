@@ -3637,6 +3637,34 @@ exit `$LASTEXITCODE
     }
     Assert-True ($legacyQuoteTokenLines.Count -eq 1 -and $legacyQuoteTokenLines[0] -ceq 'CLAUDEX_PROXY_TOKEN=""legacy token"') "Windows reinstall migrates a legacy value that starts with a quote; lines=$($legacyQuoteTokenLines -join ' | ')"
 
+    # Any other unterminated quote, managed or not, is a typing mistake the
+    # launcher would refuse. The installer stops before changing anything and
+    # names the line, so a self update keeps the working release.
+    $brokenEnvPath = Join-Path $env:CLAUDEX_CONFIG_DIR 'env'
+    $brokenLauncherPath = Join-Path $env:CLAUDEX_BIN_DIR 'claudex.ps1'
+    [IO.File]::WriteAllText($brokenLauncherPath, 'broken-env-launcher-sentinel', $utf8)
+    $brokenEnvOriginal = [IO.File]::ReadAllText($brokenEnvPath)
+    foreach ($brokenCase in @(
+        @{ Line = 'CLAUDEX_PROXY_URL="http://127.0.0.1:8318'; Name = 'CLAUDEX_PROXY_URL' },
+        @{ Line = "CLAUDEX_MODEL='gpt-6.3-astra"; Name = 'CLAUDEX_MODEL' }
+    )) {
+        $brokenEnvLines = @([IO.File]::ReadAllLines($brokenEnvPath) | Where-Object { $_ -notmatch ('^\s*(?:export\s+)?' + $brokenCase.Name + '=') }) + $brokenCase.Line
+        $brokenEnvText = ($brokenEnvLines -join "`n") + "`n"
+        [IO.File]::WriteAllText($brokenEnvPath, $brokenEnvText, $utf8)
+        $savedErrorPreference = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $brokenEnvOutput = (& (Get-Process -Id $PID).Path -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'install.ps1') 2>&1 | Out-String -Width 4096) -replace '\s+', ' '
+            $brokenEnvExit = $LASTEXITCODE
+        } finally { $ErrorActionPreference = $savedErrorPreference }
+        $brokenEnvAfter = [IO.File]::ReadAllText($brokenEnvPath)
+        [IO.File]::WriteAllText($brokenEnvPath, $brokenEnvOriginal, $utf8)
+        Assert-True ($brokenEnvExit -eq 1 -and $brokenEnvOutput.Contains("line $($brokenEnvLines.Count) ($($brokenCase.Name)) has an unterminated quote")) "Windows install stops on a broken $($brokenCase.Name) quote and names the line; exit=$brokenEnvExit output=$brokenEnvOutput"
+        Assert-True ($brokenEnvAfter -ceq $brokenEnvText) "Windows install leaves the env file unchanged on a broken $($brokenCase.Name) quote"
+        Assert-True ([IO.File]::ReadAllText($brokenLauncherPath) -ceq 'broken-env-launcher-sentinel') "Windows install replaces no launcher on a broken $($brokenCase.Name) quote"
+    }
+    & (Join-Path $root 'install.ps1') | Out-Null
+
     $rollbackEnvBefore = Get-Content -LiteralPath (Join-Path $env:CLAUDEX_CONFIG_DIR 'env') -Raw
     $rollbackProxyBefore = Get-Content -LiteralPath (Join-Path $env:CLAUDEX_CONFIG_DIR 'cliproxyapi.yaml') -Raw
     [IO.File]::WriteAllText((Join-Path $env:CLAUDEX_CONFIG_DIR 'statusline.ps1'), 'rollback-statusline-sentinel', $utf8)

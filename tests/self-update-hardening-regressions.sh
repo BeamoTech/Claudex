@@ -310,9 +310,13 @@ grep -Fx 'failed:1.3.2' "$launcher_update/notices-shown" >/dev/null ||
   fail_test 'an announced failure was dropped from the shown notices'
 (( $(grep -vc '^failed:' "$launcher_update/notices-shown") <= 20 )) || fail_test 'shown notices grew without a bound'
 for index in $(seq 1 25); do printf 'failed:0.0.%s\n' "$index" >> "$launcher_update/notices-shown"; done
-jq '.lastCheckedAt = 1767355200' "$launcher_update/state.json" > "$launcher_update/state.next" &&
+# The failed release was installed or superseded since, as the Windows twin
+# models, so only the available notice is left to show.
+jq '.lastCheckedAt = 1767355200 | .failedVersion = "" | .failedError = ""' "$launcher_update/state.json" > "$launcher_update/state.next" &&
   mv "$launcher_update/state.next" "$launcher_update/state.json"
-[[ "$(run_launcher notify)" == *'is available'* ]] || fail_test 'notify mode did not announce the release after failures were recorded'
+notice=$(run_launcher notify)
+[[ "$notice" == *'is available'* && "$notice" != *'failed'* ]] ||
+  fail_test "notify mode did not announce only the release after failures were recorded: $notice"
 (( $(grep -c '^failed:' "$launcher_update/notices-shown") <= 20 )) || fail_test 'shown failures grew without a bound'
 # Only a release newer than the installed one is announced, as on Windows.
 jq '.availableVersion = "1.3.0" | .lastCheckedAt = 1767398400' "$launcher_update/state.json" > "$launcher_update/state.next" &&

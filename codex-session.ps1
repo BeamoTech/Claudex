@@ -802,7 +802,8 @@ function Get-CodexSourceSnapshot {
     }
     # Codex itself requires only the token pair for a ChatGPT session: current
     # auth files may omit auth_mode (an API key then selects API key mode)
-    # and tokens.account_id (the ID token carries it).
+    # and tokens.account_id (the ID token carries it). The account must come
+    # from one of them, because proxied requests name it.
     $isObject = $source -is [Management.Automation.PSCustomObject]
     $tokens = if ($isObject) { Get-JsonProperty $source 'tokens' $null } else { $null }
     $authMode = if ($isObject) { Get-JsonProperty $source 'auth_mode' $null } else { $null }
@@ -819,7 +820,9 @@ function Get-CodexSourceSnapshot {
         $accessToken -is [string] -and $accessToken.Length -gt 0 -and
         $refreshToken -is [string] -and $refreshToken.Length -gt 0 -and
         ($null -eq $accountId -or $accountId -is [string]) -and
-        ($null -eq $idToken -or $idToken -is [string])
+        ($null -eq $idToken -or $idToken -is [string]) -and
+        (($accountId -is [string] -and $accountId.Length -gt 0) -or
+         ([string] (Get-JsonProperty (Get-IdTokenAuthClaims ([string] $idToken)) 'chatgpt_account_id' '')).Length -gt 0)
     return [pscustomobject]@{ Valid = [bool] $valid; Raw = $raw; Source = $source }
 }
 

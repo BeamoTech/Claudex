@@ -42,6 +42,25 @@ claim against current source before acting on it.
   continuation check stays conservative (never rewrites possible prompt text).
   The optional labeler workflow has a startup failure on this PR (unchanged
   file that succeeded in October); cause unknown so far.
+- Independent review rounds 2 to 8 (same `/code-review` high, one per pushed
+  delta through `97c2430` plus the working tree) found further issues, all
+  fixed with regressions on both platforms: update failure reasons kept
+  separately from check errors and kept until the release installs; already
+  shown notice keys fall through to the next notice; the shown notice list is
+  bounded without dropping the active failure; only newer releases are
+  announced; Windows env values that start with a quote are written quoted;
+  a legacy quote prefixed proxy token is migrated; any other unterminated
+  quote stops the Windows install before any dependency step (as `source`
+  stops the Unix installer), so self update keeps the working release; a
+  Codex login without any account ID now fails clearly (both helpers).
+  Disputed: Windows unquoted values keep ` #` (documented OS limitation for
+  paths earlier installers wrote); trimming the active failed key needs 20
+  newer failures, which cannot happen while it stays the failed release; the
+  Windows watcher fingerprint check matches Unix because the only successful
+  sync return sets a fingerprint on both.
+- Hosted CI passed all required checks on `cbaab6b`, `7f3f71f`, `cb9ed5e`,
+  `ca86ba6` and `17ca590`. Next: run both full suites on the round 8 fixes,
+  push, record the review on PR #39, merge after checks pass, then release.
 - WinGet: declined by policy for scripted apps (`microsoft/winget-pkgs` PR 403006); docs
   updated. The BeamoINT name cannot be registered through the API.
 ## CLX-2026-12-14-04: automatic update hardening (child branch)

@@ -122,7 +122,8 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
   watcher for the rest of the session and made later synchronizations time out.
 - Accepted current Codex `auth.json` files that omit `auth_mode` or
   `tokens.account_id`; the account now comes from the ID token, while API key
-  and malformed files are still rejected.
+  and malformed files, and files with no account in either place, are still
+  rejected.
 - Cleared cached usage and the usage account selection when a different member
   of the same ChatGPT workspace signs in, not only when the workspace changes.
 - Retried an invalid `auth.json` with exponential backoff instead of
@@ -153,8 +154,11 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
   of an unterminated quote instead of reading the rest of the line as the
   value. The Windows installer now reads values the same way, so a reinstall
   replaces managed lines written with `export` instead of leaving a stale
-  local key that overrides the new one, and quotes a managed value that
-  starts with a quote instead of writing a line the launcher rejects.
+  local key that overrides the new one, and quotes a proxy token that an
+  earlier installer wrote with a leading quote instead of writing a line the
+  launcher rejects. Any other unterminated quote stops the Windows install
+  before any dependency step or managed file change and names the line, as
+  the Unix installer does, so a self update keeps the working release.
 - Gave the leader on Windows the same capacity, task, Codex, and plan guidance
   as on Unix, so Agent Teams and ordinary delegation behave alike on both
   platforms.

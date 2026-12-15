@@ -149,6 +149,8 @@ case_relaxed_auth_validation() {
     '{"OPENAI_API_KEY":"sk-test","tokens":{"access_token":"a","refresh_token":"r","account_id":"x"}}' \
     '{"auth_mode":"chatgpt","tokens":{"access_token":"","refresh_token":"r","account_id":"x"}}' \
     '{"auth_mode":"chatgpt","tokens":{"access_token":"a","refresh_token":"r","account_id":7}}' \
+    '{"auth_mode":"chatgpt","tokens":{"access_token":"a","refresh_token":"r"}}' \
+    '{"auth_mode":"chatgpt","tokens":{"access_token":"a","refresh_token":"r","account_id":""}}' \
     '{"auth_mode":"chatgpt","tokens":"broken"}' \
     'not json'; do
     write_auth "$malformed"
@@ -190,17 +192,17 @@ case_same_workspace_member_switch() {
   pass "$name"
 }
 
-# 10b. Credentials without an account or member identity cannot be told apart,
+# 10b. Credentials of one account without a member identity cannot be told apart,
 # so switching between two of them must still clear account scoped state.
 case_unknown_identity_switch() {
   local name=unknown-identity-switch
   new_home "$name"
-  write_auth '{"auth_mode":"chatgpt","tokens":{"access_token":"access-a","refresh_token":"refresh-a"}}'
+  write_auth '{"auth_mode":"chatgpt","tokens":{"access_token":"access-a","refresh_token":"refresh-a","account_id":"workspace-1"}}'
   "$root/codex-session" sync >/dev/null 2>&1 || { failed "$name" 'initial sync failed'; return; }
   mkdir -p "$CLAUDEX_CONFIG_DIR/usage-cache"
   printf '%s\n' 'Codex 5h 10% left' > "$CLAUDEX_CONFIG_DIR/usage-cache/summary"
   printf '%s\n' codex-claudex-managed.json > "$CLAUDEX_CONFIG_DIR/codex-usage-account"
-  write_auth '{"auth_mode":"chatgpt","tokens":{"access_token":"access-b","refresh_token":"refresh-b"}}'
+  write_auth '{"auth_mode":"chatgpt","tokens":{"access_token":"access-b","refresh_token":"refresh-b","account_id":"workspace-1"}}'
   "$root/codex-session" sync >/dev/null 2>&1 || { failed "$name" 'second sync failed'; return; }
   if [[ -e "$CLAUDEX_CONFIG_DIR/usage-cache/summary" || -e "$CLAUDEX_CONFIG_DIR/codex-usage-account" ]]; then
     failed "$name" 'cached usage or account selection survived a switch between unidentified credentials'

@@ -174,6 +174,8 @@ function Test-RelaxedAuthValidation {
         '{"OPENAI_API_KEY":"sk-test","tokens":{"access_token":"a","refresh_token":"r","account_id":"x"}}',
         '{"auth_mode":"chatgpt","tokens":{"access_token":"","refresh_token":"r","account_id":"x"}}',
         '{"auth_mode":"chatgpt","tokens":{"access_token":"a","refresh_token":"r","account_id":7}}',
+        '{"auth_mode":"chatgpt","tokens":{"access_token":"a","refresh_token":"r"}}',
+        '{"auth_mode":"chatgpt","tokens":{"access_token":"a","refresh_token":"r","account_id":""}}',
         '{"auth_mode":"chatgpt","tokens":"broken"}',
         'not json')) {
         Write-SourceAuth $malformed
@@ -209,7 +211,7 @@ function Test-SameWorkspaceMemberSwitch {
     Write-Pass $name
 }
 
-# 10b. Credentials without an account or member identity cannot be told apart,
+# 10b. Credentials of one account without a member identity cannot be told apart,
 # so switching between two of them must still clear account scoped state.
 function Test-UnknownIdentitySwitch {
     $name = 'unknown-identity-switch'
@@ -217,12 +219,12 @@ function Test-UnknownIdentitySwitch {
     $usageCache = Join-Path $env:CLAUDEX_CONFIG_DIR 'usage-cache'
     $summary = Join-Path $usageCache 'summary'
     $selection = Join-Path $env:CLAUDEX_CONFIG_DIR 'codex-usage-account'
-    Write-SourceAuth '{"auth_mode":"chatgpt","tokens":{"access_token":"access-a","refresh_token":"refresh-a"}}'
+    Write-SourceAuth '{"auth_mode":"chatgpt","tokens":{"access_token":"access-a","refresh_token":"refresh-a","account_id":"workspace-1"}}'
     if ((Invoke-Helper $sessionHelper @('sync')).ExitCode -ne 0) { Write-Fail $name 'initial sync failed'; return }
     [IO.Directory]::CreateDirectory($usageCache) | Out-Null
     [IO.File]::WriteAllText($summary, "Codex 5h 10% left`n", $utf8)
     [IO.File]::WriteAllText($selection, "codex-claudex-managed.json`n", $utf8)
-    Write-SourceAuth '{"auth_mode":"chatgpt","tokens":{"access_token":"access-b","refresh_token":"refresh-b"}}'
+    Write-SourceAuth '{"auth_mode":"chatgpt","tokens":{"access_token":"access-b","refresh_token":"refresh-b","account_id":"workspace-1"}}'
     if ((Invoke-Helper $sessionHelper @('sync')).ExitCode -ne 0) { Write-Fail $name 'second sync failed'; return }
     if ((Test-Path -LiteralPath $summary) -or (Test-Path -LiteralPath $selection)) { Write-Fail $name 'cached usage or account selection survived a switch between unidentified credentials'; return }
     Write-Pass $name

@@ -317,6 +317,22 @@ function ConvertFrom-ClaudexEnvValue([string] $Value) {
     return ($parsed -replace '\\ ', ' ')
 }
 
+# The launcher refuses to start on a value with an unterminated quote, and the
+# Unix installer stops when sourcing such a line fails, so stop the same way
+# and name the line: a self update then keeps the working release. The one
+# exception is CLAUDEX_PROXY_TOKEN, which installers before 1.7.0 could write
+# unquoted with a leading quote and read literally; that value is migrated.
+function Assert-ClaudexEnvFileReadable {
+    if (-not (Test-Path -LiteralPath $envFile -PathType Leaf)) { return }
+    $lineNumber = 0
+    foreach ($line in [IO.File]::ReadAllLines($envFile)) {
+        $lineNumber++
+        if ($line -match '^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$' -and $Matches[1] -cne 'CLAUDEX_PROXY_TOKEN' -and $null -eq (ConvertFrom-ClaudexEnvValue $Matches[2])) {
+            Fail "$envFile line $lineNumber ($($Matches[1])) has an unterminated quote or text after a closing quote; write NAME=value or NAME=`"value`", put comments on their own line, then run the installer again."
+        }
+    }
+}
+
 # An existing unquoted value may start with ~ for the home directory, which the
 # launcher expands; expand it the same way before reusing the value.
 function Expand-ClaudexEnvHome([string] $Value) {
@@ -887,6 +903,8 @@ foreach ($existingPrivateManagedPath in $installManagedPaths) {
 Acquire-InstallLock
 try {
 Recover-IncompleteInstallTransactions $installManagedPaths
+# Check the env file before any dependency step or managed file changes.
+Assert-ClaudexEnvFileReadable
 Start-InstallTransaction $installManagedPaths
 
 if (-not $skipDependencies) {
@@ -970,11 +988,14 @@ if (Test-Path -LiteralPath $envFile -PathType Leaf) {
             $name = $Matches[1]
             $rawValue = $Matches[2].Trim()
             $parsedValue = ConvertFrom-ClaudexEnvValue $Matches[2]
-            # Installers before 1.7.0 wrote a value that starts with a quote
-            # unquoted and read it literally. Keep that literal value instead of
-            # a default; managed lines are then rewritten quoted, so the
-            # launcher reads the same value. Other such lines stay untouched
-            # and the launcher names them.
+            # Installers before 1.7.0 wrote CLAUDEX_PROXY_TOKEN unquoted and
+            # read it literally, so keep that literal token; the managed line
+            # is rewritten quoted and the launcher then reads the same value.
+            # Any other unreadable line stopped the install earlier; if the
+            # file changed since, stop and roll back here instead.
+            if ($null -eq $parsedValue -and $name -cne 'CLAUDEX_PROXY_TOKEN') {
+                Fail "$envFile ($name) has an unterminated quote or text after a closing quote; write NAME=value or NAME=`"value`", put comments on their own line, then run the installer again."
+            }
             $value = if ($null -eq $parsedValue) { $rawValue -replace '\\ ', ' ' } else { [string] $parsedValue }
             if (-not ($rawValue.StartsWith("'") -or $rawValue.StartsWith('"'))) { $value = Expand-ClaudexEnvHome $value }
             $existingVariables[$name] = $value
