@@ -5,6 +5,17 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
 
 ## [Unreleased]
 
+## [1.7.2] - 2026-12-15
+
+### Fixed
+
+- The PowerShell package entry point used by Scoop now returns Node output
+  to the caller in Windows PowerShell 5.1, so `$version = claudex --version`
+  and `claudex -p ... | Select-String` capture it instead of writing straight
+  to the console. An interactive session still gets the real console. The
+  arguments still reach Node exactly, and the prepared command line no longer
+  stays in the environment of the session or of Claude Code.
+
 ## [1.7.1] - 2026-12-15
 
 ### Security
@@ -899,7 +910,8 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
 - Claude in Chrome first party profile support.
 - Cross platform regression coverage in GitHub Actions.
 
-[Unreleased]: https://github.com/BeamoTech/Claudex/compare/v1.7.1...HEAD
+[Unreleased]: https://github.com/BeamoTech/Claudex/compare/v1.7.2...HEAD
+[1.7.2]: https://github.com/BeamoTech/Claudex/compare/v1.7.1...v1.7.2
 [1.7.1]: https://github.com/BeamoTech/Claudex/compare/v1.7.0...v1.7.1
 [1.7.0]: https://github.com/BeamoTech/Claudex/compare/v1.6.4...v1.7.0
 [1.6.4]: https://github.com/BeamoTech/Claudex/compare/v1.6.3...v1.6.4

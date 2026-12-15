@@ -465,12 +465,14 @@ Remove-Item Env:CLAUDEX_CONFIG_DIR -ErrorAction SilentlyContinue
 
     # 17. The PowerShell package entry point passes every argument to Node
     #     exactly, with no cmd.exe expansion or command injection, and returns
-    #     its exit code, in Windows PowerShell and in PowerShell 7.
+    #     its exit code, in Windows PowerShell and in PowerShell 7. Node's
+    #     output reaches the caller's pipeline, so `$x = claudex ...` captures
+    #     it, and the command line variable does not outlive the call.
     $packageRoot = Join-Path $temporary 'package-entry'
     [IO.Directory]::CreateDirectory((Join-Path $packageRoot 'bin')) | Out-Null
     Copy-Item -LiteralPath (Join-Path $root 'bin\claudex-package.ps1') -Destination (Join-Path $packageRoot 'bin\claudex-package.ps1')
     [IO.File]::WriteAllText((Join-Path $packageRoot 'bin\claudex-package.mjs'),
-        "import { writeFileSync } from 'node:fs';`nwriteFileSync(process.env.CLAUDEX_TEST_ARGV_FILE, JSON.stringify(process.argv.slice(2)));`nprocess.exit(7);`n", $utf8)
+        "import { writeFileSync } from 'node:fs';`nwriteFileSync(process.env.CLAUDEX_TEST_ARGV_FILE, JSON.stringify(process.argv.slice(2)));`nprocess.stdout.write('line one\nline two\n');`nprocess.exit(7);`n", $utf8)
     $nonAscii = "na$([char]0x00EF)ve $([char]0x65E5)$([char]0x672C) caf$([char]0x00E9)"
     $expectedArguments = @('100%OS%', '%PATH%', 'a & echo injected & b', '" & echo injected & "', 'say "hi" now', 'with space',
         'trailing\', 'C:\dir with space\', '', 'pipe | and <redirect>', '^caret', $nonAscii, '--flag=x y', '-Login')
@@ -480,23 +482,36 @@ Remove-Item Env:CLAUDEX_CONFIG_DIR -ErrorAction SilentlyContinue
     # Windows PowerShell reads a script without a byte order mark as ANSI.
     [IO.File]::WriteAllText($driver, (@(
         "`$testArguments = [string[]] ([IO.File]::ReadAllText('$argumentFile', [Text.Encoding]::UTF8) | ConvertFrom-Json)",
-        "& '$(Join-Path $packageRoot 'bin\claudex-package.ps1')' @testArguments",
-        'exit $LASTEXITCODE') -join "`r`n") + "`r`n", (New-Object Text.UTF8Encoding($true)))
+        "`$captured = & '$(Join-Path $packageRoot 'bin\claudex-package.ps1')' @testArguments",
+        '$code = $LASTEXITCODE',
+        '[IO.File]::WriteAllText($env:CLAUDEX_TEST_CAPTURE_FILE, ((@($captured) -join ''|'') + ''#'' + [string](Test-Path Env:CLAUDEX_PACKAGE_COMMAND_LINE)))',
+        'exit $code') -join "`r`n") + "`r`n", (New-Object Text.UTF8Encoding($true)))
     $entryShells = @((Get-Command powershell.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1),
         (Get-Command pwsh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1)) | Where-Object { $_ }
     foreach ($entryShell in $entryShells) {
         $observedFile = Join-Path $temporary "package-entry-$($entryShell.Name).json"
+        $capturedFile = Join-Path $temporary "package-entry-$($entryShell.Name).captured"
         $env:CLAUDEX_TEST_ARGV_FILE = $observedFile
+        $env:CLAUDEX_TEST_CAPTURE_FILE = $capturedFile
         try {
             $null = & $entryShell.Source -NoLogo -NoProfile -ExecutionPolicy Bypass -File $driver 2>&1
             $entryExit = $LASTEXITCODE
-        } finally { Remove-Item Env:CLAUDEX_TEST_ARGV_FILE -ErrorAction SilentlyContinue; $global:LASTEXITCODE = 0 }
+        } finally {
+            Remove-Item Env:CLAUDEX_TEST_ARGV_FILE -ErrorAction SilentlyContinue
+            Remove-Item Env:CLAUDEX_TEST_CAPTURE_FILE -ErrorAction SilentlyContinue
+            $global:LASTEXITCODE = 0
+        }
+        $captured = if (Test-Path -LiteralPath $capturedFile) { [IO.File]::ReadAllText($capturedFile) } else { 'none' }
+        Assert-True ($captured -ceq 'line one|line two#False') "$($entryShell.Name) package entry output did not reach the caller's pipeline, or its variable remained: $captured"
         Assert-True ($entryExit -eq 7) "$($entryShell.Name) package entry exit code was $entryExit"
         $observed = if (Test-Path -LiteralPath $observedFile) { [string[]] ([IO.File]::ReadAllText($observedFile, [Text.Encoding]::UTF8) | ConvertFrom-Json) } else { [string[]] @() }
         $same = $observed.Count -eq $expectedArguments.Count
         for ($index = 0; $same -and $index -lt $expectedArguments.Count; $index++) { $same = [string]$observed[$index] -ceq $expectedArguments[$index] }
         Assert-True $same "$($entryShell.Name) package entry changed arguments: $(if (Test-Path -LiteralPath $observedFile) { [IO.File]::ReadAllText($observedFile) } else { 'none' })"
     }
+
+    # Node keeps the prepared command line out of Claude Code's environment.
+    Assert-True ([IO.File]::ReadAllText((Join-Path $root 'bin\claudex-package.mjs')).Contains('delete process.env.CLAUDEX_PACKAGE_COMMAND_LINE;')) 'the package entry leaves its command line in the environment'
 
     if ($script:failures -gt 0) { throw "$($script:failures) failing case(s)" }
     [Console]::WriteLine('self-update hardening regressions passed')

@@ -10,6 +10,11 @@ import {
   releaseSetupLock as releaseGenerationLock,
 } from './package-setup-lock.mjs';
 
+// The Windows PowerShell entry point hands Node its command line through this
+// variable. The arguments are already in process.argv; keep them out of the
+// environment of Claude Code, Codex and the compatibility service.
+delete process.env.CLAUDEX_PACKAGE_COMMAND_LINE;
+
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const manifest = JSON.parse(readFileSync(join(packageRoot, 'package.json'), 'utf8'));
 const version = manifest.version;

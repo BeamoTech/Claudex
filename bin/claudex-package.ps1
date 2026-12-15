@@ -46,15 +46,21 @@ function ConvertTo-NativeArgument([string] $Value) {
     return $builder.ToString()
 }
 
-$startInfo = New-Object Diagnostics.ProcessStartInfo
-$startInfo.FileName = $node.Source
-$startInfo.Arguments = (@($entry) + @($args | ForEach-Object { [string] $_ }) | ForEach-Object { ConvertTo-NativeArgument $_ }) -join ' '
-$startInfo.UseShellExecute = $false
-# The child shares this console and its standard handles, as with the .cmd.
-$process = [Diagnostics.Process]::Start($startInfo)
+# Run Node with PowerShell's own native command call so its output behaves as
+# any native command's: the console when nothing consumes it, and the pipeline
+# when the caller captures or pipes it. Process.Start would always write to the
+# console and leave `$x = claudex ...` empty. The stop parsing token passes the
+# prepared command line verbatim; Windows expands the single %NAME% once and
+# does not rescan the value, so % in an argument stays literal.
+$commandLineVariable = 'CLAUDEX_PACKAGE_COMMAND_LINE'
+[Environment]::SetEnvironmentVariable($commandLineVariable,
+    ((@($entry) + @($args | ForEach-Object { [string] $_ }) | ForEach-Object { ConvertTo-NativeArgument $_ }) -join ' '), 'Process')
+# Node's stderr must not become a terminating error when the caller redirects it.
+$ErrorActionPreference = 'Continue'
 try {
-    $process.WaitForExit()
-    exit $process.ExitCode
+    & $node.Source --% %CLAUDEX_PACKAGE_COMMAND_LINE%
+    $exitCode = $LASTEXITCODE
 } finally {
-    $process.Dispose()
+    [Environment]::SetEnvironmentVariable($commandLineVariable, $null, 'Process')
 }
+exit $exitCode
