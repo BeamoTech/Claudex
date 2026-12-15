@@ -317,30 +317,31 @@ function ConvertFrom-ClaudexEnvValue([string] $Value) {
     return ($parsed -replace '\\ ', ' ')
 }
 
-# Installers before 1.7.0 wrote a managed value unquoted whenever their own
-# reader, which removed only a matching pair of outer quotes, returned it
-# unchanged, and read it back literally. A managed value that starts with a
-# quote but does not end with the same quote has exactly that shape; 1.7.0
-# and later always write such a value inside a matching pair of quotes.
-$managedEnvNames = @('CLAUDEX_PROXY_TOKEN', 'CLAUDEX_PROXY_URL', 'CLAUDEX_PROXY_CONFIG', 'CLAUDEX_PROXY_BIN', 'CLAUDEX_CODEX_AUTH_DIR')
-function Test-LegacyManagedEnvValue([string] $Name, [string] $Value) {
-    $trimmed = $Value.Trim()
-    if ($managedEnvNames -cnotcontains $Name -or $trimmed.Length -eq 0) { return $false }
-    $quote = $trimmed.Substring(0, 1)
-    return ($quote -ceq '"' -or $quote -ceq "'") -and ($trimmed.Length -eq 1 -or -not $trimmed.EndsWith($quote))
+# Installers before 1.7.0 wrote CLAUDEX_PROXY_TOKEN unquoted (as a plain
+# NAME=value line) whenever their reader, which removed only a matching pair
+# of outer quotes, returned it unchanged, and read it back literally. A token
+# from the caller's environment could start with a quote. Such a line is
+# unreadable now, so it is migrated with that literal value. The other managed
+# keys hold a URL or an absolute Windows path, which cannot start with a quote
+# in a working install, so a broken quote there is a typing mistake.
+function Test-LegacyProxyTokenLine([string] $Line) {
+    if ($Line -notmatch '^CLAUDEX_PROXY_TOKEN=(.*)$') { return $false }
+    return $null -eq (ConvertFrom-ClaudexEnvValue $Matches[1])
 }
 
 # The launcher refuses to start on a value with an unterminated quote, and the
 # Unix installer stops when sourcing such a line fails, so stop the same way
-# and name the line: a self update then keeps the working release. A legacy
-# managed value is migrated instead.
+# and name the line: a self update then keeps the working release.
 function Assert-ClaudexEnvFileReadable {
     if (-not (Test-Path -LiteralPath $envFile -PathType Leaf)) { return }
     $lineNumber = 0
     foreach ($line in [IO.File]::ReadAllLines($envFile)) {
         $lineNumber++
-        if ($line -match '^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$' -and -not (Test-LegacyManagedEnvValue $Matches[1] $Matches[2]) -and $null -eq (ConvertFrom-ClaudexEnvValue $Matches[2])) {
-            Fail "$envFile line $lineNumber ($($Matches[1])) has an unterminated quote or text after a closing quote; write NAME=value or NAME=`"value`", put comments on their own line, then run the installer again."
+        if ($line -notmatch '^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$') { continue }
+        $lineName = $Matches[1]
+        $lineValue = $Matches[2]
+        if ($null -eq (ConvertFrom-ClaudexEnvValue $lineValue) -and -not (Test-LegacyProxyTokenLine $line)) {
+            Fail "$envFile line $lineNumber ($lineName) has an unterminated quote or text after a closing quote; write NAME=value or NAME=`"value`", put comments on their own line, then run the installer again."
         }
     }
 }
@@ -999,12 +1000,12 @@ if (Test-Path -LiteralPath $envFile -PathType Leaf) {
         if ($line -match '^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$') {
             $name = $Matches[1]
             $rawValue = $Matches[2].Trim()
-            # Keep a legacy managed value as the earlier installer read it;
-            # the managed line is rewritten quoted, so the launcher then reads
-            # the same value. Any other unreadable line stopped the install
+            # Keep a legacy proxy token as the earlier installer read it; the
+            # managed line is rewritten quoted, so the launcher then reads the
+            # same value. Any other unreadable line stopped the install
             # earlier; if the file changed since, stop and roll back here.
-            $legacyValue = Test-LegacyManagedEnvValue $name $Matches[2]
-            $parsedValue = if ($legacyValue) { $rawValue -replace '\\ ', ' ' } else { ConvertFrom-ClaudexEnvValue $Matches[2] }
+            $parsedValue = ConvertFrom-ClaudexEnvValue $rawValue
+            if ($null -eq $parsedValue -and (Test-LegacyProxyTokenLine $line)) { $parsedValue = $rawValue -replace '\\ ', ' ' }
             if ($null -eq $parsedValue) {
                 Fail "$envFile ($name) has an unterminated quote or text after a closing quote; write NAME=value or NAME=`"value`", put comments on their own line, then run the installer again."
             }

@@ -58,18 +58,26 @@ claim against current source before acting on it.
   newer failures, which cannot happen while it stays the failed release; the
   Windows watcher fingerprint check matches Unix because the only successful
   sync return sets a fingerprint on both.
-- Round 9 (`97c2430...48da286`): installers before 1.7.0 could write any
-  managed key, not only the token, unquoted with a leading quote; every
-  managed value of that exact shape (starts with a quote, does not end with
-  it) now keeps the meaning the old installer read, which also settles the
-  earlier `'abc' #x` finding. Both helpers now accept only a non empty string
-  account claim, with tests for an empty and a non string claim. Changelog
-  wording corrected. Disputed: a hand typed managed line of the legacy shape
-  cannot be told apart from one an old installer wrote; a missing account
-  keeps the clear exit 14 message because a fresh `claudex --login` is the
-  repair.
+- Round 9 (`97c2430...48da286`): both helpers now accept only a non empty
+  string account claim, with tests for an empty and a non string claim;
+  changelog wording corrected. Its migration finding was first fixed in
+  `9ec9331` for every managed key; round 10 (`48da286...9ec9331`) showed that
+  misread valid commented lines and hid path typos, so the final fix parses
+  every line first and migrates only an unreadable plain
+  `CLAUDEX_PROXY_TOKEN=` line (the only managed value an old installer could
+  write with a leading quote in a working install; URLs and absolute Windows
+  paths cannot start with one). The token is rewritten into the env file and
+  proxy config together, so a changed reading of `'abc' #x` is harmless.
+  Local Windows runs under heavy machine load (other projects' test runs)
+  timed out the publication ABA creator wait (20 s) twice; with 60 s it
+  passed and logged 13 s and 8 s after release, so it was startup and retry
+  time, not a hang. Startup bound waits now allow 60 s and print the child
+  output on timeout; assertions unchanged.
+  Disputed: a missing account keeps the exit 14 message because a fresh
+  `claudex --login` is the repair; PowerShell 7 date conversion of a claim is
+  moot because account IDs are UUIDs.
 - Hosted CI passed all required checks on `cbaab6b`, `7f3f71f`, `cb9ed5e`,
-  `ca86ba6`, `17ca590` and `97c2430`. `48da286` (round 8) is pushed. Next:
+  `ca86ba6`, `17ca590` and `97c2430`. `48da286` and `9ec9331` are pushed. Next:
   full suites on the round 9 fixes, push, record the review on PR #39, merge
   after checks pass, then release.
 - WinGet: declined by policy for scripted apps (`microsoft/winget-pkgs` PR 403006); docs

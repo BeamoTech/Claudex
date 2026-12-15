@@ -9,6 +9,7 @@ $fakeBin = Join-Path $temporary 'bin'
 $utf8 = New-Object Text.UTF8Encoding($false)
 $isWindowsPlatform = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
 $script:trackedTestProcesses = @()
+$script:trackedTestProcessLogs = @{}
 $script:testSuiteWatchdog = $null
 $script:testStageFile = Join-Path $temporary 'test-stage.txt'
 # Windows PowerShell writes its module analysis cache under the local
@@ -29,7 +30,9 @@ function Write-TestStage([string] $Message) {
     [Console]::WriteLine("test.ps1: $Message")
 }
 
-function Wait-ForTestPath([string] $Path, [string] $Message, [int] $TimeoutMilliseconds = 20000) {
+# Child PowerShell processes can take many seconds to start on a busy machine,
+# so waits for them are generous; each still asserts the same outcome.
+function Wait-ForTestPath([string] $Path, [string] $Message, [int] $TimeoutMilliseconds = 60000) {
     $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMilliseconds)
     while (-not (Test-Path -LiteralPath $Path) -and [DateTime]::UtcNow -lt $deadline) {
         Start-Sleep -Milliseconds 20
@@ -42,14 +45,28 @@ function Start-TrackedTestProcess([string] $FilePath, [object[]] $ArgumentList, 
     $process = Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -PassThru -WindowStyle Hidden `
         -RedirectStandardOutput ($logBase + '.stdout.log') -RedirectStandardError ($logBase + '.stderr.log')
     $script:trackedTestProcesses += $process
+    $script:trackedTestProcessLogs[$process.Id] = $logBase
     return $process
 }
 
-function Wait-ForTestProcess([Diagnostics.Process] $Process, [string] $Message, [int] $TimeoutMilliseconds = 20000) {
+# A contender that waits on a live lock retries for a bounded time; on a busy
+# machine that, plus PowerShell startup, can take well over 20 seconds. Wait
+# long enough not to fail on load, and show what the process printed when it
+# really does not finish.
+function Wait-ForTestProcess([Diagnostics.Process] $Process, [string] $Message, [int] $TimeoutMilliseconds = 60000) {
     if ($Process.WaitForExit($TimeoutMilliseconds)) { return }
     try { $Process.Kill() } catch { }
     try { $null = $Process.WaitForExit(5000) } catch { }
-    throw "assertion failed: $Message"
+    $details = ''
+    $logBase = $script:trackedTestProcessLogs[$Process.Id]
+    if ($logBase) {
+        foreach ($stream in @('stdout', 'stderr')) {
+            $text = (Read-TestTextShared ($logBase + ".$stream.log")).Trim()
+            if ($text.Length -gt 2000) { $text = $text.Substring($text.Length - 2000) }
+            $details += " $stream=[$text]"
+        }
+    }
+    throw "assertion failed: $Message (no exit after $([int] ($TimeoutMilliseconds / 1000)) s;$details)"
 }
 
 function Read-TestTextShared([string] $Path) {
@@ -2219,11 +2236,13 @@ process.stdout.write(JSON.stringify({
         Wait-ForTestPath (Join-Path $temporary 'windows-aba-b-publish') 'Windows publication ABA replacement publishes before nonce capture'
         $abaBNonce = ([IO.File]::ReadAllLines((Join-Path $modelLock 'owner')) | Where-Object { $_.StartsWith('nonce=') })[0]
         [IO.File]::WriteAllText((Join-Path $temporary 'windows-aba-a-continue'), "continue`n", $utf8)
+        $abaAWait = [Diagnostics.Stopwatch]::StartNew()
         Wait-ForTestProcess $abaA 'Windows publication ABA creator exits'
+        $abaAWait.Stop()
         Assert-True (([IO.File]::ReadAllText((Join-Path $modelLock 'owner'))).Contains($abaBNonce)) 'Windows paused creator cannot overwrite B generation'
         [IO.File]::WriteAllText((Join-Path $temporary 'windows-aba-b-continue'), "continue`n", $utf8)
         Wait-ForTestProcess $abaB 'Windows publication ABA owner exits'
-        Write-TestStage 'model lock publication ABA regression passed'
+        Write-TestStage "model lock publication ABA regression passed (creator exited $([int] $abaAWait.Elapsed.TotalSeconds) s after release)"
 
         Remove-Item -LiteralPath $modelLock -Recurse -Force -ErrorAction SilentlyContinue
         [IO.Directory]::CreateDirectory($modelLock) | Out-Null
@@ -3134,12 +3153,11 @@ process.stdout.write(JSON.stringify({
         $emptyCreator = $null
         try {
             $emptyCreator = Start-Process -FilePath $shellPath -ArgumentList @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $quotedUsageHelper, '-RefreshCache') -PassThru
-            for ($attempt = 0; $attempt -lt 100 -and -not (Test-Path -LiteralPath $emptyReady -PathType Leaf); $attempt++) { Start-Sleep -Milliseconds 20 }
-            Assert-True (Test-Path -LiteralPath $emptyReady -PathType Leaf) 'new usage creator pauses before the empty replacement test'
+            Wait-ForTestPath $emptyReady 'new usage creator pauses before the empty replacement test'
             Remove-Item -LiteralPath $usageRefreshLock -Recurse -Force
             [IO.Directory]::CreateDirectory($usageRefreshLock) | Out-Null
             [IO.File]::WriteAllText($emptyContinue, "continue`n", $utf8)
-            Assert-True ($emptyCreator.WaitForExit(10000)) 'usage creator terminates after an empty replacement'
+            Assert-True ($emptyCreator.WaitForExit(60000)) 'usage creator terminates after an empty replacement'
             Assert-True ($emptyCreator.ExitCode -ne 0) 'usage creator rejects an empty replacement directory'
         } finally {
             Remove-Item Env:CLAUDEX_TEST_MODE -ErrorAction SilentlyContinue
@@ -3161,13 +3179,12 @@ process.stdout.write(JSON.stringify({
         $oldCreator = $null
         try {
             $oldCreator = Start-Process -FilePath $shellPath -ArgumentList @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $quotedUsageHelper, '-RefreshCache') -PassThru
-            for ($attempt = 0; $attempt -lt 100 -and -not (Test-Path -LiteralPath $oldReady -PathType Leaf); $attempt++) { Start-Sleep -Milliseconds 20 }
-            Assert-True (Test-Path -LiteralPath $oldReady -PathType Leaf) 'new usage creator pauses after mkdir for mixed-version replacement test'
+            Wait-ForTestPath $oldReady 'new usage creator pauses after mkdir for mixed-version replacement test'
             Remove-Item -LiteralPath $usageRefreshLock -Recurse -Force
             [IO.Directory]::CreateDirectory($usageRefreshLock) | Out-Null
             [IO.File]::WriteAllText((Join-Path $usageRefreshLock 'owner-pid'), "$legacyLiveRecord`n", $utf8)
             [IO.File]::WriteAllText($oldContinue, "continue`n", $utf8)
-            Assert-True ($oldCreator.WaitForExit(10000)) 'mixed-version usage creator terminates after replacement'
+            Assert-True ($oldCreator.WaitForExit(60000)) 'mixed-version usage creator terminates after replacement'
             Assert-True ($oldCreator.ExitCode -ne 0) 'mixed-version usage creator does not enter over legacy owner'
         } finally {
             Remove-Item Env:CLAUDEX_TEST_MODE -ErrorAction SilentlyContinue
@@ -3621,15 +3638,16 @@ exit `$LASTEXITCODE
     Remove-Item Env:FAKE_CODEX_LOGIN_LOG
     Assert-True (@([IO.File]::ReadAllLines($explicitLoginLog)).Count -eq 1) 'explicit -Login runs even for an already-valid Codex session'
 
-    # Installers before 1.7.0 wrote a managed value that starts with a quote
-    # but does not end with it unquoted, and read it literally. A reinstall
-    # keeps that literal value and writes it quoted, so the launcher reads the
-    # same value instead of rejecting the line or dropping a comment.
+    # Installers before 1.7.0 could write a proxy token that starts with a
+    # quote unquoted, and read it literally. A reinstall keeps that literal
+    # token and writes it quoted, so the launcher reads the same value. A
+    # token line that reads cleanly, such as a quoted value with a comment,
+    # is read the way the launcher reads it.
     $legacyQuoteEnvPath = Join-Path $env:CLAUDEX_CONFIG_DIR 'env'
     $legacyQuoteEnvBefore = [IO.File]::ReadAllText($legacyQuoteEnvPath)
     foreach ($legacyCase in @(
         @{ Line = 'CLAUDEX_PROXY_TOKEN="legacy token'; Expected = 'CLAUDEX_PROXY_TOKEN=""legacy token"' },
-        @{ Line = "CLAUDEX_PROXY_TOKEN='legacy' #token"; Expected = "CLAUDEX_PROXY_TOKEN=`"'legacy' #token`"" }
+        @{ Line = "CLAUDEX_PROXY_TOKEN='commented' # token"; Expected = 'CLAUDEX_PROXY_TOKEN=commented' }
     )) {
         $legacyQuoteLines = @([IO.File]::ReadAllLines($legacyQuoteEnvPath) | ForEach-Object { if ($_.StartsWith('CLAUDEX_PROXY_TOKEN=')) { $legacyCase.Line } else { $_ } })
         [IO.File]::WriteAllText($legacyQuoteEnvPath, (($legacyQuoteLines -join "`n") + "`n"), $utf8)
@@ -3643,8 +3661,9 @@ exit `$LASTEXITCODE
         Assert-True ($legacyQuoteTokenLines.Count -eq 1 -and $legacyQuoteTokenLines[0] -ceq $legacyCase.Expected) "Windows reinstall migrates the legacy value $($legacyCase.Line); lines=$($legacyQuoteTokenLines -join ' | ')"
     }
 
-    # An unterminated quote on any other line is a typing mistake the launcher
-    # would refuse. The installer stops before changing anything and
+    # An unterminated quote on any other line, including a managed URL or an
+    # export prefixed token no earlier installer wrote, is a typing mistake
+    # the launcher would refuse. The installer stops before changing anything and
     # names the line, so a self update keeps the working release.
     $brokenEnvPath = Join-Path $env:CLAUDEX_CONFIG_DIR 'env'
     $brokenLauncherPath = Join-Path $env:CLAUDEX_BIN_DIR 'claudex.ps1'
@@ -3652,6 +3671,8 @@ exit `$LASTEXITCODE
     $brokenEnvOriginal = [IO.File]::ReadAllText($brokenEnvPath)
     foreach ($brokenCase in @(
         @{ Line = 'export CLAUDEX_EFFORT="high'; Name = 'CLAUDEX_EFFORT' },
+        @{ Line = 'CLAUDEX_PROXY_URL="http://127.0.0.1:8318'; Name = 'CLAUDEX_PROXY_URL' },
+        @{ Line = 'export CLAUDEX_PROXY_TOKEN="typed token'; Name = 'CLAUDEX_PROXY_TOKEN' },
         @{ Line = "CLAUDEX_MODEL='gpt-6.3-astra"; Name = 'CLAUDEX_MODEL' }
     )) {
         $brokenEnvLines = @([IO.File]::ReadAllLines($brokenEnvPath) | Where-Object { $_ -notmatch ('^\s*(?:export\s+)?' + $brokenCase.Name + '=') }) + $brokenCase.Line
