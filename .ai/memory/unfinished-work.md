@@ -3,9 +3,39 @@
 Canonical backlog for incomplete Claudex work. Newest items first. Verify each
 claim against current source before acting on it.
 
-## CLX-2026-12-15-W1: Windows launcher fixes (merged into the audit branch)
+## CLX-2026-12-15-06: Claudex 1.7.2 package entry output fix (done)
 
-- Status: merged into `fix/1.7.1-audit` (`ab5649e`) on 2026-12-15; not pushed.
+- Status: done. 2026-12-15, Claude Code session for the repository owner,
+  under the owner's full release grant.
+- Cause: the Scoop verify workflow for 1.7.1 found that `$x = claudex ...`
+  captured nothing in Windows PowerShell 5.1, because
+  `bin/claudex-package.ps1` started Node with `Process.Start`. An
+  independent AI review of the fix also found: a variable left behind under
+  pwsh Legacy (.NET 9 keeps an empty variable), arguments swapped between
+  parallel runspaces, Node started in the process start folder, pipeline
+  input not forwarded (a regression from the 1.7.0 `.cmd` entry), exit codes
+  lost under `$PSNativeCommandUseErrorActionPreference`, and `node.cmd` on
+  PATH. All fixed; Ctrl+C while output is captured and captured text encoding
+  are documented in `docs/package-managers.md`.
+- Shipped: PR #42 (commits `c673528`, `80f1d9e`), squash merge `1aadcad`,
+  tag `v1.7.2`, immutable Latest release after the full release matrix.
+  Hashes checked locally against the GitHub digests and `SHA256SUMS`
+  (`claudex-1.7.2.tar.gz` `5a53ff50...`, Windows zip `1d97302c...`). Tap
+  `7d03975` and bucket `89e7121`; both verify workflows passed, Scoop as an
+  upgrade from 1.7.0 that reads `claudex --package-version` in process.
+- Evidence: regression case 17 in `tests/self-update-hardening.test.ps1`
+  covers Windows PowerShell 5.1, pwsh and pwsh Legacy, each with and without
+  pipeline input, and fails on the 1.7.1 entry, on `c673528` and without
+  input forwarding. Real console windows keep a TTY on all three streams.
+  Full `test.ps1` (5.1) passed on `80f1d9e`; full `./test.sh` passed on
+  `c673528`; all required hosted checks passed on `80f1d9e`.
+- Not covered: no concurrency stress test (the per call variable rules the
+  swap out by construction); no human review.
+
+## CLX-2026-12-15-W1: Windows launcher fixes (done)
+
+- Status: done. Shipped in Claudex 1.7.1 (squash merge `d15c550`, PR #41);
+  the open dependencies below were all resolved before that merge.
   Claude Code subagent for the repository owner, part of CLX-2026-12-15-01.
 - Resolved at merge: the preload probe marker (`ecbf6ac`), the Unix doctor
   lines (`ecbf6ac`), Unix `.claude.json` that is not an object parity (`82d3f50`), and
@@ -56,12 +86,14 @@ claim against current source before acting on it.
 - Not run: hosted CI, the Unix suites, the release matrix.
 - Next action: tracked under CLX-2026-12-15-01.
 
-## CLX-2026-12-15-01: second production audit pass (in progress)
+## CLX-2026-12-15-01: second production audit pass (done)
 
-- Status: in progress. 2026-12-15, Claude Code session for the repository
-  owner, under the owner's full release grant.
+- Status: done. 2026-12-15, Claude Code session for the repository owner,
+  under the owner's full release grant. Shipped as Claudex 1.7.1 and the
+  1.7.2 follow up (CLX-2026-12-15-06); the website is deployed. Open follow
+  ups are CLX-2026-12-15-02 (pwsh 7 only), 04, 05, CLX-2026-12-14-08 and 09.
 - Repo/branch: BeamoTech/Claudex `fix/1.7.1-audit` from `main` at
-  `f702ad9` (local only so far); website `BeamoTech/claudex-website`.
+  `f702ad9`, pushed as PR #41; website `BeamoTech/claudex-website`.
 - Request: another very thorough audit and fix pass; use the Jallieson name.
 - Owner decision (2026-12-15): use the Jallieson name; do not register the
   old BeamoINT name. This closes that decision in CLX-2026-12-14-08.
@@ -80,20 +112,43 @@ claim against current source before acting on it.
   parity for state that is not a JSON object (`82d3f50`). Immutable releases were enabled on
   the repository on 2026-12-15. Website branch `fix/jallieson-author`
   (`3d80571`, `bd2799a`, `308f477`, local) passes 34/34 in WSL.
-- Checks done: full `test.zsh` in WSL passed at `3676ccf`; on Windows at
-  `82d3f50`, `npm test`, both argv parity launchers (76 cases), plan label
-  parity, encoding and private environment checks, and `check-docs`.
-  Running: full `test.ps1` under PowerShell 5.1 and full `test.sh` in WSL at
-  `82d3f50`. Unrun: hosted CI.
-- Next action: when both full suites pass, push, open the PR with a recorded
-  independent review, merge after required checks, then release 1.7.1,
-  update the tap and bucket (Scoop `bin` to `bin\claudex-package.ps1`), and
-  merge and deploy the website branch.
+- Release prep `8bffb33`; independent AI review fixes `37438b9` (Unix and
+  shared), `4d3c4b7` (Windows), `c0fa83f` (documented service stop commands,
+  found by the website review). Review record posted on PR #41.
+- Checks done: full `./test.sh` in WSL and full `test.ps1` under PowerShell
+  5.1 both passed at `4d3c4b7`; `npm test` and `check-docs` passed at
+  `c0fa83f` (docs only after `4d3c4b7`). Release archives and the release
+  upgrade test passed at `8bffb33`.
+- Hosted CI: on `c0fa83f` only macOS failed. Three token refresh cases built
+  the test JWT with escaped JSON inside `"$(...)"`, which macOS bash 3.2
+  brace expands, so the token had no `exp`. Test only fix `25b06e5`,
+  reproduced and verified in the official `bash:3.2` container (old file
+  fails exactly those cases; the full `./test.sh` passes there apart from
+  container setup). All required checks then passed on `25b06e5`.
+- Released: PR #41 squash merged as `d15c550` (tree identical to
+  `25b06e5`), tag `v1.7.1`. The release workflow reran the full platform
+  matrix and published an immutable Latest release; both archive hashes were
+  checked locally against the GitHub digests and `SHA256SUMS`
+  (`claudex-1.7.1.tar.gz` `ab300c6f...`, Windows zip `b21347fa...`).
+  Tap `943ddc7` and bucket `bb27060` (Scoop `bin` now
+  `bin\claudex-package.ps1`). The Homebrew verify workflow passed (install,
+  test, strict online audit). The Scoop verify workflow upgraded 1.7.0 to
+  1.7.1 with a good hash but found the output capture bug fixed in 1.7.2.
+- Website: PR `BeamoTech/claudex-website#4` squash merged (`2a0d8f2`) after
+  a recorded AI review (fixed: Free account wording, uninstall stop command,
+  FAQ schema text, author test) and 35/35 WSL tests. Deployed 2026-12-15
+  with Wrangler 4.125.0 from an LF checkout (version
+  `7533d603-9b22-4a93-b8b8-4edf5774d50e`); production HTML is byte identical
+  to `main`, author Jallieson, no BeamoINT, `www` redirects to the apex.
+  Every Cloudflare token file was deleted after use.
+- Residual risk accepted by the owner: installs at 1.6.4 and earlier still
+  reach BeamoINT URLs through GitHub's rename redirect, and the BeamoINT
+  name stays unregistered. 1.7.0 and later refuse BeamoINT origins.
 
 ## CLX-2026-12-15-02: auth bridge and usage helper fixes (child branch)
 
-- Status: merged into `fix/1.7.1-audit` (`326750c`) on 2026-12-15; not pushed.
-  Claude Code subagent for CLX-2026-12-15-01. The pwsh 7 item below stays open.
+- Status: shipped in Claudex 1.7.1 (`d15c550`). Claude Code subagent for
+  CLX-2026-12-15-01. Only the pwsh 7 item below stays open.
 - Repo/branch: BeamoTech/Claudex `worktree-agent-ae9276d596891f9da` from
   `fix/1.7.1-audit` at `7974d38`; worktree
   `.claude/worktrees/agent-ae9276d596891f9da`. Local commits only, not pushed.
@@ -126,9 +181,11 @@ claim against current source before acting on it.
 - Judgment call for review: `prolite` and `promax` show as Pro Lite and Pro
   Max; upstream Codex names them Pro and Pro (Max).
 
-## CLX-2026-12-15-03: installer and updater fixes A to O (merged into the audit branch)
+## CLX-2026-12-15-03: installer and updater fixes A to O (done)
 
-- Status: merged into `fix/1.7.1-audit` on 2026-12-15; not pushed or released.
+- Status: done. Shipped in Claudex 1.7.1 (`d15c550`); the remaining items
+  below were fixed before that merge (`30d8f29`) and the Scoop bucket points
+  at `bin\claudex-package.ps1`.
   2026-12-15, Claude Code subagent for the repository owner.
 - Repo/ref: BeamoTech/Claudex branch `worktree-agent-a2cac9e8f05001dcf`
   (from `fix/1.7.1-audit` at `f702ad9`), worktree
@@ -245,53 +302,38 @@ claim against current source before acting on it.
 
 ## CLX-2026-12-14-08: follow ups deferred from the 1.7.0 work (open)
 
-- Status: open. 2026-12-14, Claude Code session for the repository owner.
-  Each open item was checked against `main` at `d0ada93`.
-- Repo: BeamoTech/Claudex, `main` at `d0ada93`. No branch exists yet.
-- Engineering items (each needs a regression test on both platforms):
-  - Unix `self-update` ignores `GITHUB_TOKEN`; Windows sends it to
-    `api.github.com` (`self-update.ps1:591`). The redirect fallback covers
-    the rate limit, so this is parity, not breakage.
-  - Unix manager and installer commands run with no timeout (macOS has no
-    `timeout`), so a stuck `brew` or installer holds the update lock.
-  - Switching `CLAUDEX_AUTO_UPDATE` from notify to on waits for the next
-    interval instead of applying at the next launch.
-  - The failure backoff starts at 5 minutes on Unix (`self-update:453`) and
-    1 hour on Windows (`self-update.ps1:843`). Pick one and align both.
-  - Claude Code hashes project folder names longer than 200 characters;
-    neither launcher's resume footer finds those sessions.
-  - The Windows env reader exports names other than `CLAUDEX_*` into the
-    process, while Unix only sources them.
-- Local cleanup (no regression needed): six clean T3 worktrees under
-  `~/.t3/worktrees/Claudex`, the seven local `t3/*` branches (including
-  `t3/gpt6-parity-user-audit`, which has no worktree), the local
-  `fix/gpt6-models-and-production-audit` branch (tree identical to
-  `d0ada93`), and WSL clones `~/claudex-autoupdate`, `~/claudex-final`,
-  `~/claudex-helper-audit`, `~/claudex-launcher-fix`, `~/claudex-old` with
-  their `~/claudex-*.log` files. Remove worktrees and branches through Git
-  and the WSL clones and logs directly, each only after confirming it is
-  clean and its work is in `d0ada93`. Done when each is removed or kept
-  with a recorded reason.
-- Done, not open: the proxy that an earlier release started is documented in
-  `docs/troubleshooting.md` ("Compatibility service version after an
-  update", added in `d0ada93`).
+- Status: open for one owner decision only. 2026-12-14, Claude Code session
+  for the repository owner; updated 2026-12-15 after the 1.7.1 release.
+- Engineering items: all done in Claudex 1.7.1 (`d15c550`) with regressions.
+  Unix `GITHUB_TOKEN` parity and command time limits (CLX-2026-12-15-03 A
+  and B); one update schedule, notify to on applies at the next launch, and
+  one failure backoff on both platforms (C and D); the resume footer finds
+  hashed project folders over 200 characters and the Windows env reader
+  only exports `CLAUDEX_*` names (`7974d38`).
 - Owner decisions:
-  - Register the free BeamoINT GitHub name defensively. Already published
-    updaters (1.6.4 and earlier) still reach BeamoINT URLs through GitHub's
-    rename redirect; whoever registers the name could take those URLs over.
-    It cannot be registered through the API, only by the owner in a browser.
-  - Whether to add a manual approval gate to the release workflow.
-  - Settled, not open: WinGet is declined by policy for scripted apps
+  - Settled 2026-12-15: use the Jallieson name and do not register the
+    BeamoINT GitHub name. Residual risk recorded in CLX-2026-12-15-01.
+  - Open: whether to add a manual approval gate to the release workflow.
+    Releases are already gated on the full platform matrix and immutable.
+  - Settled earlier: WinGet is declined by policy for scripted apps
     (`microsoft/winget-pkgs` PR 403006); CODEOWNERS, MAINTAINERS and LICENSE
     name `jallieson` (`322085a`); Claude Code and Codex CLI stay unpinned by
     decision (`docs/installation.md`).
-- Acceptance criteria: each engineering item fixed with a regression or
-  documented as an OS limitation; each owner decision recorded here; the
-  local cleanup done as described above.
-- Next action: owner decides on the BeamoINT name; then branch from `main`
-  for the Unix `GITHUB_TOKEN` and backoff parity items.
-- Blockers: owner decisions above; nothing else.
-
+- Local cleanup from 1.7.0, not yet done: six clean T3 worktrees under
+  `~/.t3/worktrees/Claudex`, the seven local `t3/*` branches, the local
+  `fix/gpt6-models-and-production-audit` branch (tree identical to
+  `d0ada93`), and WSL clones `~/claudex-autoupdate`, `~/claudex-final`,
+  `~/claudex-helper-audit`, `~/claudex-launcher-fix`, `~/claudex-old` with
+  their logs. Remove each through Git (worktrees, branches) or directly (WSL
+  clones) only after confirming it is clean and its work is in `main`. The
+  1.7.1 and 1.7.2 scratch (WSL `~/claudex-work2`, `~/web171`, `~/tmp171`,
+  `~/b32`, `~/cc-preload-bisect`, the `bash:3.2` image, agent worktrees)
+  was removed on 2026-12-15.
+- Acceptance criteria: the release approval decision recorded here; the
+  local cleanup done or each item kept with a reason.
+- Next action: owner decides on a release approval gate; clean up the 1.7.0
+  leftovers listed above.
+- Blockers: the owner decision; nothing else.
 ## CLX-2026-12-14-07: Claudex 1.7.0 release closeout
 
 - Status: done. Open follow ups are CLX-2026-12-14-08 and
