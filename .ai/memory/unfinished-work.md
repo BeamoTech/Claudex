@@ -116,6 +116,24 @@ claim against current source before acting on it.
   `bin\claudex-package.ps1` after release.
 - Next action: tracked under CLX-2026-12-15-01 (full gates, PR, release).
 
+## CLX-2026-12-15-04: skill bridge follow ups from the second audit (open)
+
+- Status: open, low priority. 2026-12-15, Claude Code session for the
+  repository owner. The audit fixes (`a5b36c6`, `1ecfd10`) are merged into
+  `fix/1.7.1-audit`.
+- Remaining differences from Codex, found but not fixed: a Codex plugin
+  `skills` path replaces the default folder and must start with `./`; Codex
+  also reads Agent Plugins and `.cursor-plugin` manifests and
+  `[[skills.config]] name =` selectors; Codex finds a skill nested inside
+  another skill's folder. Account synced `openai-curated-remote` plugins are
+  not on disk and are intentionally not bridged.
+- Untested: Windows trust key case folding has no test; Claude Code under WSL
+  may read `/mnt/c/Program Files/ClaudeCode` as a managed root.
+- Acceptance criteria: each difference is either implemented with a
+  regression or documented as intentional in `docs/skills.md`.
+- Next action: compare against the `codex-rs` source at the current Codex release and
+  decide per item; no blocker.
+
 ## CLX-2026-12-14-09: automated review and labeler availability (open)
 
 - Status: open. 2026-12-14, Claude Code session for the repository owner.
