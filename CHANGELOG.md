@@ -155,13 +155,12 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
   value. The Windows installer now reads values the same way, so a reinstall
   replaces managed lines written with `export` instead of leaving a stale
   local key that overrides the new one, and quotes a proxy token that an
-  earlier installer wrote with a leading quote instead of writing a line the
-  launcher rejects. Such a token that reads cleanly, such as `'abc' #x`, is
-  read as the launcher and the Unix installer read it, unless a custom proxy
-  config still holds the literal text, which then stays the key. Any other
-  unterminated quote stops the Windows install before any dependency step
-  and names the line, so a self update keeps the working release; the Unix
-  installer likewise stops when sourcing such a file fails.
+  earlier installer wrote with a leading quote, keeping the literal value
+  earlier releases read, instead of writing a line the launcher rejects or
+  reads differently. Any other unterminated quote stops the Windows install
+  before any dependency step and names the line, so a self update keeps the
+  working release; the Unix installer likewise stops when sourcing such a
+  file fails.
 - Gave the leader on Windows the same capacity, task, Codex, and plan guidance
   as on Unix, so Agent Teams and ordinary delegation behave alike on both
   platforms.

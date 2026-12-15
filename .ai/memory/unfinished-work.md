@@ -63,17 +63,17 @@ claim against current source before acting on it.
   changelog wording corrected. Its migration finding was first fixed in
   `9ec9331` for every managed key; round 10 (`48da286...9ec9331`) showed that
   misread valid commented lines and hid path typos, so the final fix parses
-  every line first, as the launcher and `source` in the Unix installer do,
-  and keeps the old literal reading only for an unreadable plain uppercase
-  `CLAUDEX_PROXY_TOKEN=` line that starts with a quote but does not end with
-  it (the only managed value an old installer could write with a leading
-  quote in a working install; URLs and absolute Windows paths cannot start
-  with a quote). Rounds 11 and 12 found that either reading of a clean but
-  legacy shaped token (`'abc' #x`) breaks a custom proxy config, which the
-  installer does not rewrite. Decision: keep Unix and launcher parity (design
-  rule 7), except that a custom proxy config that still holds the literal
-  legacy token keeps that value (decided from the config's contents, so it
-  also works in background self updates, which discard installer stderr).
+  every other line first, as the launcher and `source` in the Unix installer
+  do. A plain uppercase `CLAUDEX_PROXY_TOKEN=` line that starts with a quote
+  but does not end with it keeps its literal value: installers before 1.7.0
+  could write that shape (1.7.0 never does) and the v1.6.4 launcher read it
+  literally (`claudex.ps1:917` strips only a matching pair), so the proxy and
+  any custom proxy config already use that literal key and nothing changes
+  on upgrade. Rounds 11 to 14 tried reading a clean legacy token the new way
+  with warnings or custom config inspection; each variant broke some custom
+  config or hid the change in background self updates, so the literal rule
+  stands. URLs and absolute Windows paths cannot start with a quote, so a
+  broken quote there stops the install.
   Local Windows runs under heavy machine load (other projects' test runs)
   timed out the publication ABA creator wait (20 s) twice; with 60 s it
   passed and logged 13 s and 8 s after release, so it was startup and retry
