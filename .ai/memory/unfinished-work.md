@@ -6,26 +6,34 @@ claim against current source before acting on it.
 ## CLX-2026-12-14-09: automated review and labeler availability (open)
 
 - Status: open. 2026-12-14, Claude Code session for the repository owner.
-- Repo: BeamoTech/Claudex (also `BeamoTech/claudex-website` for Greptile).
-- Problem 1: Greptile has not reviewed any BeamoTech PR since 2026-12-12
-  (Claudex #39 and #40, website #2 and #3). The org installation is active
-  and not suspended; one `@greptileai review` request on #39 got no reply in
-  25 minutes. Cause unknown; no quota or billing evidence was found.
+- Repo/ref: BeamoTech/Claudex `main` at `d0ada93` (a `pull_request_target`
+  run uses the base branch workflow); also `BeamoTech/claudex-website` for
+  Greptile. No branch exists yet.
+- Problem 1: Greptile did not review any PR opened since 2026-12-14
+  (Claudex #39 and #40, website #2 and #3). Its last reviews were Claudex #38
+  and website #1 on 2026-10-25, and no PRs were opened in between. The org
+  installation is active and not suspended; every org app installation shows
+  an update on 2026-12-12. One `@greptileai review` request on #39 got no
+  reply in 25 minutes. Cause unknown; no quota or billing evidence was found.
 - Problem 2: the optional labeler workflow (`pull_request_target`) fails at
-  startup on every PR run since 2026-12-14T21:23Z, the first PR after the
-  repository moved to the BeamoTech org; its last success was 2026-10-25.
-  No job is created and GitHub reports only "a workflow file issue". Checked
-  and ruled out: the file is unchanged since `32319c0`; the pinned
+  startup on every run since 2026-12-14T21:23Z (PR #39, first failing run
+  49396206487; PR #40 run 49474990927). Its last success was 2026-10-25 on
+  PR #38, already under BeamoTech. No job is created and GitHub reports only
+  "a workflow file issue". The 2026-12-12 app installation updates are the
+  only known change in between; not confirmed as the cause.
+- Checks done: the workflow file is unchanged since `32319c0`; the pinned
   `actions/labeler` SHA exists; org and repository allow all actions with no
-  SHA pinning rule. Both org and repository default the token to read, which
-  the workflow's explicit permissions should override. Not a required check.
+  SHA pinning rule; both default the token to read, which the workflow's
+  explicit permissions should override. Not run: reading the startup error
+  on the run page (the API does not expose it), any Greptile dashboard check.
+  The labeler is not a required check.
 - Acceptance criteria: Greptile reviews a new BeamoTech PR again, or the
   confirmed cause is recorded; the labeler either runs on a PR or its startup
   failure has a recorded cause and fix.
-- Next action: owner checks the Greptile dashboard (repository selection,
-  review triggers, plan status) for the BeamoTech org; then open the
-  "Pull request labeling" run on PR #40 (event `pull_request_target`,
-  conclusion `startup_failure`) and read its startup error.
+- Next action: open
+  https://github.com/BeamoTech/Claudex/actions/runs/49474990927 signed in and
+  read its startup error; owner checks the Greptile dashboard (repository
+  selection, review triggers, plan status) for the BeamoTech org.
 - Blockers: the Greptile dashboard needs the owner's login. Until review
   returns, every PR needs a recorded independent review of the final diff
   (AGENTS.md, Greptile rules).
@@ -33,7 +41,7 @@ claim against current source before acting on it.
 ## CLX-2026-12-14-08: follow ups deferred from the 1.7.0 work (open)
 
 - Status: open. 2026-12-14, Claude Code session for the repository owner.
-  Each item was checked against `main` at `d0ada93` and is not done there.
+  Each open item was checked against `main` at `d0ada93`.
 - Repo: BeamoTech/Claudex, `main` at `d0ada93`. No branch exists yet.
 - Engineering items (each needs a regression test on both platforms):
   - Unix `self-update` ignores `GITHUB_TOKEN`; Windows sends it to
@@ -49,9 +57,15 @@ claim against current source before acting on it.
     neither launcher's resume footer finds those sessions.
   - The Windows env reader exports names other than `CLAUDEX_*` into the
     process, while Unix only sources them.
-  - A proxy started before an update keeps serving the old binary until it
-    stops (stopping it would break live sessions). Document this in
-    `docs/troubleshooting.md` or add a restart command.
+  - Local cleanup: six clean T3 worktrees under `~/.t3/worktrees/Claudex`
+    and their `t3/*` branches, the local `fix/gpt6-models-and-production-audit`
+    branch (squash merged as `d0ada93`), and WSL clones `~/claudex-autoupdate`,
+    `~/claudex-final`, `~/claudex-helper-audit`, `~/claudex-launcher-fix`,
+    `~/claudex-old` with their `~/claudex-*.log` files. Remove through Git
+    only after confirming each is clean and its work is in `d0ada93`.
+- Done, not open: the proxy that an earlier release started is documented in
+  `docs/troubleshooting.md` ("Compatibility service version after an
+  update", added in `d0ada93`).
 - Owner decisions:
   - Register the free BeamoINT GitHub name defensively. Already published
     updaters (1.6.4 and earlier) still reach BeamoINT URLs through GitHub's
@@ -135,8 +149,8 @@ claim against current source before acting on it.
   and announced older failed releases (both platforms); Fableplan repeated
   retired model notices (both platforms); Windows kept an unquoted inline
   `# comment` in env values (a parity gap that predates this branch).
-  Disputed: the preload
-  continuation check stays conservative (never rewrites possible prompt text).
+  Disputed: the preload continuation check stays conservative (never
+  rewrites possible prompt text).
   The optional labeler workflow has a startup failure on this PR (unchanged
   file that succeeded in October); cause unknown so far.
 - Independent review rounds 2 to 8 (same `/code-review` high, one per pushed
@@ -192,8 +206,9 @@ claim against current source before acting on it.
   and Markdown). Next: record the review on PR #39, merge after required
   checks pass on the final head, then release 1.7.0.
 - WinGet: declined by policy for scripted apps (`microsoft/winget-pkgs`
-  PR 403006); docs
-  updated. The BeamoINT name cannot be registered through the API.
+  PR 403006); docs updated. The BeamoINT name cannot be registered through
+  the API.
+
 ## CLX-2026-12-14-04: automatic update hardening (child branch)
 
 - Status: done. Shipped in Claudex 1.7.0 (squash merge `d0ada93`, PR #39);
@@ -234,13 +249,16 @@ claim against current source before acting on it.
   - The failure backoff starts at 5 minutes on Unix and 1 hour on Windows.
   - Already published updaters still reach the BeamoINT URLs through GitHub's
     rename redirect; registering the name defensively is the owner decision
-    recorded under CLX-2026-12-14-01.
+    now tracked under CLX-2026-12-14-08.
 - Next action: the parent reviews and merges `t3/auto-update-hardening`.
+
 ## CLX-2026-12-14-05: improvement sweep (parity, test hygiene, user review)
 
 - Status: done. Shipped in Claudex 1.7.0 (squash merge `d0ada93`, PR #39);
-  see CLX-2026-12-14-07. The "Next action" line is superseded; the open "Not
-  fixed" items moved to CLX-2026-12-14-08.
+  see CLX-2026-12-14-07. The "Next action" line is superseded. Of the "Not
+  fixed" items, the long folder name hash and the env export gap moved to
+  CLX-2026-12-14-08; the inline `#` limit is documented and the installer
+  quoting is settled (see below).
   Original: done locally; not pushed, no PR (the parent task forbids both).
 - Date/author: 2026-12-14, Claude Code implementation subagent for the
   repository owner.
@@ -285,9 +303,12 @@ claim against current source before acting on it.
   handles; Windows keeps an unquoted inline `#` literal (documented in
   `docs/configuration.md`); the Windows env reader exports non CLAUDEX
   names while Unix only sources them; installer quoting of values that
-  contain ` #` belongs to the installer owner.
+  contain ` #` belongs to the installer owner (settled in 1.7.0:
+  `ConvertTo-ClaudexEnvLine` in `install.ps1` quotes any value that would
+  not read back unchanged).
 - Next action: owner review of the branch, then push and PR through the
   normal gated flow.
+
 ## CLX-2026-12-14-06: installer hardening (child branch)
 
 - Status: done. Shipped in Claudex 1.7.0 (squash merge `d0ada93`, PR #39);
@@ -470,13 +491,16 @@ claim against current source before acting on it.
 - Child branches to merge:
   - `t3/fix-skill-bridge-preload-bugs` (head `b0b1898`, 10 fixes). Needs
     `node tests/skill-security.test.cjs` and `node tests/skill-bridge.test.cjs`
-    on Linux or macOS for the file symlink and case sensitive cases.
+    on Linux or macOS for the file symlink and case sensitive cases. Done:
+    the full WSL suite and hosted macOS and Ubuntu CI on `d0ada93` run both.
   - Launcher fixes child still running.
 - Still to do:
   - Add the `/model astraplan` preload alias after the merge.
   - Helper audit fixes (`codex-session`, `usage-limit`, status line).
   - Website model graphics.
   - Cleanup of `refs/claudex-wip/*`, the scratch worktree and the WSL clones.
+    The refs are gone; the remaining worktrees and clones are tracked in
+    CLX-2026-12-14-08.
 - Owner decisions to report (not changed):
   - CODEOWNERS and MAINTAINERS still name `@BeamoINT`, which no longer
     exists.
@@ -509,13 +533,17 @@ claim against current source before acting on it.
 
 ## UW-2: launcher audit branch (merged locally into the audit branch)
 
+- Status: done. Shipped in Claudex 1.7.0 (`d0ada93`); the state and next
+  action lines below are superseded.
 - Date and author: 2026-12-14, Claude implementation agent.
 - State: commits exist only locally on the launcher audit branch. No push
   and no PR were requested.
 - Next action: the parent task owner reviews, merges with the parallel model
   work, and decides on push and PR.
 
-## UW-3: audit follow ups outside the launcher fix scope (deferred)
+## UW-3: audit follow ups outside the launcher fix scope (resolved)
+
+- Status: done. Both items below are resolved and shipped in 1.7.0.
 
 - Date and author: 2026-12-14, Claude implementation agent.
 - `self-update.ps1` builds `cmd.exe` arguments with `%` doubled, which cmd
