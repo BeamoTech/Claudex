@@ -228,6 +228,36 @@ for (const path of collectMarkdown(root)) {
   }
 }
 
+// A Windows checkout converts text to CRLF unless .gitattributes pins LF, and
+// `bash\r` then fails in WSL or after copying the tree to a Unix host. Every
+// script with a shebang, and the env template that Bash sources, must match
+// an eol=lf rule.
+const lfPatterns = readFileSync(join(root, '.gitattributes'), 'utf8')
+  .split(/\r?\n/)
+  .map((line) => line.trim().split(/\s+/))
+  .filter((fields) => fields.length > 1 && fields.slice(1).includes('eol=lf'))
+  .map(([pattern]) => {
+    const anchored = pattern.includes('/');
+    const body = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]');
+    return new RegExp(anchored ? `^${body}$` : `(^|/)${body}$`);
+  });
+function collectScripts(directory) {
+  const files = [];
+  for (const entry of readdirSync(directory)) {
+    if (entry === '.git' || entry === 'node_modules' || (directory === root && entry === 'dist')) continue;
+    const path = join(directory, entry);
+    if (statSync(path).isDirectory()) { files.push(...collectScripts(path)); continue; }
+    const head = readFileSync(path).subarray(0, 2).toString('latin1');
+    if (head === '#!' || entry === 'env.example') files.push(relative(root, path).split(sep).join('/'));
+  }
+  return files;
+}
+for (const script of collectScripts(root)) {
+  if (!lfPatterns.some((pattern) => pattern.test(script))) {
+    failures.push(`.gitattributes does not pin LF line endings for ${script}`);
+  }
+}
+
 const readme = readFileSync(join(root, 'README.md'), 'utf8');
 if (/private portable backup/i.test(readme)) {
   failures.push('README still describes Claudex as a private backup');

@@ -21,6 +21,21 @@ readonly web_tag_prefix="https://github.com/$repository/releases/tag/"
 readonly curl_bin="${CLAUDEX_CURL_BIN:-curl}"
 readonly background="${CLAUDEX_UPDATE_BACKGROUND:-0}"
 readonly interval="${CLAUDEX_UPDATE_INTERVAL_SECONDS:-86400}"
+# Package manager, wrapper and installer commands are stopped after these many
+# seconds, as on Windows, so a hung command never holds the update lock. TERM
+# goes to the whole process group first; KILL follows after the grace period.
+manager_timeout=900
+wrapper_timeout=600
+installer_timeout=1200
+kill_grace=10
+if [[ "${CLAUDEX_TEST_MODE:-0}" == 1 ]]; then
+  if [[ "${CLAUDEX_TEST_UPDATE_COMMAND_TIMEOUT:-}" =~ ^[1-9][0-9]*$ ]]; then
+    manager_timeout="$CLAUDEX_TEST_UPDATE_COMMAND_TIMEOUT"
+    wrapper_timeout="$CLAUDEX_TEST_UPDATE_COMMAND_TIMEOUT"
+    installer_timeout="$CLAUDEX_TEST_UPDATE_COMMAND_TIMEOUT"
+  fi
+  [[ ! "${CLAUDEX_TEST_UPDATE_KILL_GRACE:-}" =~ ^[0-9]+$ ]] || kill_grace="$CLAUDEX_TEST_UPDATE_KILL_GRACE"
+fi
 action="status"
 
 apply_in_progress=0
@@ -89,6 +104,18 @@ case "$method" in homebrew|scoop|winget|archive|git) ;; *) fail "unsupported ins
   fail 'install receipt names an untrusted release repository'
 [[ "$bin_dir" == /* ]] || fail 'install receipt has an invalid launcher directory'
 
+# GITHUB_TOKEN raises the API quota, as on Windows. It is sent only to
+# api.github.com, through a curl config on stdin so it never appears in a
+# process argument list. Curl config quoting gives a quote or backslash a
+# meaning, and a line break would end the header, so such a token is not used.
+github_token="${GITHUB_TOKEN:-}"
+case "$github_token" in
+  *'"'*|*'\'*|*$'\r'*|*$'\n'*)
+    github_token=""
+    (( background )) || printf '%s\n' 'claudex self-update: GITHUB_TOKEN contains a quote, backslash or line break; checking without it' >&2
+    ;;
+esac
+
 mkdir -p "$update_dir"
 chmod 700 "$update_dir"
 
@@ -111,20 +138,23 @@ read_state_text() {
 # the launcher can still announce an applied or failed release after a later
 # routine check. failedError keeps the reason the failed release could not be
 # applied; lastError may later describe an unrelated check failure.
+# pendingVersion names a release the package manager did not offer yet; it is
+# retried at the normal interval instead of at every launch.
 write_state() {
   local checked="$1" available="$2" error="$3" failures="$4" next="$5"
-  local applied failed failed_error temporary="$update_dir/.state.$$.tmp"
+  local applied failed failed_error pending temporary="$update_dir/.state.$$.tmp"
   if (( $# >= 6 )); then applied="$6"; else applied=$(read_state_text appliedVersion); fi
   if (( $# >= 7 )); then failed="$7"; else failed=$(read_state_text failedVersion); fi
   if (( $# >= 8 )); then failed_error="$8"
   elif [[ -n "$failed" ]]; then failed_error=$(read_state_text failedError)
   else failed_error=""; fi
+  if (( $# >= 9 )); then pending="$9"; else pending=$(read_state_text pendingVersion); fi
   jq -n --arg current "$current" --arg available "$available" --arg error "$error" \
     --arg applied "$applied" --arg failed "$failed" --arg failed_error "$failed_error" --arg method "$method" \
-    --argjson checked "$checked" --argjson failures "$failures" --argjson next "$next" \
+    --arg pending "$pending" --argjson checked "$checked" --argjson failures "$failures" --argjson next "$next" \
     '{schema:1,currentVersion:$current,availableVersion:$available,appliedVersion:$applied,failedVersion:$failed,
-      failedError:$failed_error,installMethod:$method,lastCheckedAt:$checked,failureCount:$failures,
-      nextAttemptAt:$next,lastError:$error}' \
+      failedError:$failed_error,pendingVersion:$pending,installMethod:$method,lastCheckedAt:$checked,
+      failureCount:$failures,nextAttemptAt:$next,lastError:$error}' \
     > "$temporary"
   chmod 600 "$temporary"
   mv -f "$temporary" "$state_file"
@@ -152,9 +182,18 @@ process_identity() {
       fi
     fi
   fi
-  identity=$(ps -p "$pid" -o lstart= 2>/dev/null | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]][[:space:]]*/ /g' || true)
+  # lstart is printed in the caller's locale and time zone; a fixed C locale
+  # and UTC keep one process's identity stable across sessions and DST.
+  identity=$(LC_ALL=C TZ=UTC0 ps -p "$pid" -o lstart= 2>/dev/null | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]][[:space:]]*/ /g' || true)
   [[ -n "$identity" ]] || return 1
   printf '%s\n' "$identity"
+}
+
+# Lock owners written by releases before the fixed locale recorded lstart in
+# their own locale and time zone. Accept that form too, so a live owner from an
+# older release is never mistaken for a stale one.
+legacy_process_identity() {
+  ps -p "$1" -o lstart= 2>/dev/null | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]][[:space:]]*/ /g' || true
 }
 
 lock_age_seconds() {
@@ -187,7 +226,8 @@ lock_owner_is_current() {
   kill -0 "$pid" 2>/dev/null || return 1
   [[ -n "$identity" ]] || return 0
   current=$(process_identity "$pid" || true)
-  [[ -z "$current" || "$current" == "$identity" ]]
+  [[ -z "$current" || "$current" == "$identity" ]] && return 0
+  [[ "$current" != proc:* && "$identity" != proc:* && "$(legacy_process_identity "$pid")" == "$identity" ]]
 }
 
 legacy_lock_owner_is_current() {
@@ -429,8 +469,18 @@ acquire_lock() {
 
 curl_https() {
   local effective
-  effective=$("$curl_bin" --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
-    --connect-timeout 8 --max-time "$1" --output "$2" --write-out '%{url_effective}' "$3") || return
+  local -a options=(--fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2
+    --connect-timeout 8 --max-time "$1" --output "$2" --write-out '%{url_effective}')
+  if [[ -n "$github_token" && "$3" == https://api.github.com/* ]]; then
+    # printf is a shell builtin, so the token reaches curl only through the
+    # pipe. No redirect is followed with the credential: older curl releases
+    # forward custom headers to another host, and the public release redirect
+    # already covers an API answer that is not a plain success.
+    effective=$(printf 'header = "Authorization: Bearer %s"\n' "$github_token" |
+      "$curl_bin" --config - --max-redirs 0 "${options[@]}" "$3") || return
+  else
+    effective=$("$curl_bin" "${options[@]}" "$3") || return
+  fi
   case "$effective" in
     https://api.github.com/*|https://github.com/*|https://objects.githubusercontent.com/*|https://release-assets.githubusercontent.com/*) ;;
     *) rm -f "$2"; return 22 ;;
@@ -447,14 +497,20 @@ web_latest_tag() {
   printf '%s\n' "${effective#"$web_tag_prefix"}"
 }
 
+# The Windows schedule: one hour after the first failure, doubling up to one
+# day, plus up to five minutes of jitter so many installations do not retry
+# together. The counter stops at 16.
 record_failure() {
-  local message="$1" failed_version="${2:-}" now failures delay next available
-  now=$(date +%s); failures=$(read_state_number failureCount); failures=$(( failures + 1 ))
-  delay=300
-  local index=1
-  while (( index < failures && delay < 86400 )); do delay=$(( delay * 2 )); index=$(( index + 1 )); done
+  local message="$1" failed_version="${2:-}" now failures delay next available power
+  now=$(date +%s); failures=$(read_state_number failureCount)
+  (( ${#failures} <= 2 && 10#$failures <= 16 )) || failures=16
+  failures=$(( 10#$failures + 1 ))
+  (( failures <= 16 )) || failures=16
+  power=$(( failures - 1 ))
+  (( power <= 5 )) || power=5
+  delay=$(( 3600 << power ))
   (( delay <= 86400 )) || delay=86400
-  next=$(( now + delay ))
+  next=$(( now + delay + RANDOM % 301 ))
   available=""
   [[ -r "$state_file" ]] && available=$(jq -r '.availableVersion // ""' "$state_file" 2>/dev/null || true)
   if [[ -n "$failed_version" ]]; then
@@ -467,18 +523,32 @@ record_failure() {
 
 # Return codes: 0 checked, 1 failed and recorded, 3 deferred by the schedule,
 # 4 another updater holds the lock.
+background_run_is_due() {
+  local now="$1" failures last known pending
+  failures=$(read_state_number failureCount)
+  # After a failure the backoff deadline alone decides the retry.
+  if [[ "$failures" != 0 ]]; then
+    (( now >= $(read_state_number nextAttemptAt) ))
+    return
+  fi
+  # A newer release that a notify mode check (or an apply that was
+  # interrupted) recorded is installed at once after switching to on, unless
+  # the package manager did not offer it yet.
+  if [[ "$action" == apply ]]; then
+    known=$(read_state_text availableVersion); pending=$(read_state_text pendingVersion)
+    if [[ -n "$known" && "$known" != "$pending" ]] && version_is_newer "$known" "$current"; then return 0; fi
+  fi
+  # Otherwise the current interval counts from the last check, so a shortened
+  # CLAUDEX_UPDATE_INTERVAL_SECONDS applies without waiting out a stored time.
+  last=$(read_state_number lastCheckedAt)
+  (( ${#last} > 12 || now - last >= interval ))
+}
+
 check_release() {
-  local now next metadata tag="" candidate failures last failed
-  now=$(date +%s); next=$(read_state_number nextAttemptAt)
+  local now metadata tag="" candidate failed pending
+  now=$(date +%s)
   if (( background )); then
-    (( now >= next )) || return 3
-    # After a failure the backoff deadline alone decides the retry; otherwise
-    # also honor the configured interval in case it was shortened since.
-    failures=$(read_state_number failureCount)
-    if (( failures == 0 )); then
-      last=$(read_state_number lastCheckedAt)
-      (( now - last >= interval )) || return 3
-    fi
+    background_run_is_due "$now" || return 3
   fi
   acquire_lock || return 4
   latest_stable=""
@@ -504,19 +574,24 @@ check_release() {
       *) record_failure 'release version could not be compared safely'; return 1 ;;
     esac
   fi
+  pending=$(read_state_text pendingVersion)
+  [[ -n "$latest" && "$pending" == "$latest" ]] || pending=""
   if [[ -n "$latest" && "$action" == apply ]]; then
-    # An apply follows at once. Keep the failure count and failed version so
-    # repeated apply failures keep growing the backoff instead of resetting it.
-    write_state "$now" "$latest" "" "$(read_state_number failureCount)" $(( now + interval )) \
-      "$(read_state_text appliedVersion)" "$(read_state_text failedVersion)"
+    # An apply follows at once. Keep the failure count, failed version and
+    # retry time, so repeated apply failures keep growing the backoff and an
+    # interrupted apply is retried at the next launch, as on Windows.
+    write_state "$(read_state_number lastCheckedAt)" "$latest" "" "$(read_state_number failureCount)" \
+      "$(read_state_number nextAttemptAt)" "$(read_state_text appliedVersion)" "$(read_state_text failedVersion)" \
+      "$(read_state_text failedError)" "$pending"
   elif [[ -n "$latest" ]]; then
     # Keep a failed release that is still newer than the installed one so the
     # launcher can report it; drop one that is installed or older.
     failed=$(read_state_text failedVersion)
     version_is_newer "$failed" "$current" || failed=""
-    write_state "$now" "$latest" "" 0 $(( now + interval )) "$(read_state_text appliedVersion)" "$failed"
+    write_state "$now" "$latest" "" 0 $(( now + interval )) "$(read_state_text appliedVersion)" "$failed" \
+      "$( [[ -z "$failed" ]] || read_state_text failedError)" "$pending"
   else
-    write_state "$now" "" "" 0 $(( now + interval )) "$(read_state_text appliedVersion)" ""
+    write_state "$now" "" "" 0 $(( now + interval )) "$(read_state_text appliedVersion)" "" "" ""
   fi
   return 0
 }
@@ -535,22 +610,152 @@ state_available() {
   [[ -n "$latest" ]] && version_is_newer "$latest" "$current"
 }
 
+# Run a command with stdin closed and stop it after the given seconds. TERM
+# reaches its whole process group first, because the package bootstrap
+# forwards only TERM to the installer it starts; KILL follows after the grace
+# period. Returns 124 after a timeout, otherwise the command's status.
+timeout_command() {
+  local candidate
+  [[ "${CLAUDEX_TEST_MODE:-0}" != 1 || "${CLAUDEX_TEST_UPDATE_NO_TIMEOUT_COMMAND:-0}" != 1 ]] || return 1
+  for candidate in timeout gtimeout; do
+    command -v "$candidate" >/dev/null 2>&1 || continue
+    # Only a timeout with a KILL grace period (GNU coreutils, recent BusyBox).
+    "$candidate" -k 1 5 true >/dev/null 2>&1 || continue
+    command -v "$candidate"
+    return 0
+  done
+  return 1
+}
+
+run_bounded() {
+  local limit="$1" runner runner_pid status=0 marker
+  shift
+  if runner=$(timeout_command); then
+    "$runner" -k "$kill_grace" "$limit" "$@" </dev/null &
+    runner_pid=$!
+    wait "$runner_pid" || status=$?
+    if (( status == 124 || status == 137 )); then
+      # timeout leads the command's process group. Some implementations (the
+      # uutils one, for example) send the final KILL only to the command, so
+      # finish any descendant that ignored TERM.
+      kill -KILL -- "-$runner_pid" 2>/dev/null || true
+      return 124
+    fi
+    return "$status"
+  fi
+  # macOS has no timeout command. Job control gives the command its own
+  # process group, and a watchdog in a separate group stops that group.
+  marker="$update_dir/.timed-out.$$.$RANDOM"
+  rm -f "$marker"
+  (
+    set -m
+    "$@" </dev/null &
+    child=$!
+    (
+      sleep "$limit"
+      : > "$marker"
+      kill -TERM -- "-$child" 2>/dev/null || exit 0
+      sleep "$kill_grace"
+      kill -KILL -- "-$child" 2>/dev/null || true
+    ) </dev/null >/dev/null 2>&1 &
+    watchdog=$!
+    child_status=0
+    wait "$child" || child_status=$?
+    kill -TERM -- "-$watchdog" 2>/dev/null || true
+    wait "$watchdog" 2>/dev/null || true
+    # A descendant that ignored TERM must not outlive a timed out command.
+    [[ ! -e "$marker" ]] || kill -KILL -- "-$child" 2>/dev/null || true
+    exit "$child_status"
+  ) 2>/dev/null || status=$?
+  if [[ -e "$marker" ]]; then rm -f "$marker"; return 124; fi
+  return "$status"
+}
+
+# A tap or bucket added before the move to BeamoTech may still fetch from the
+# former BeamoINT owner, a GitHub name the project no longer controls. Refuse
+# to update through it and name the documented repair.
+git_origin_url() {
+  command -v git >/dev/null 2>&1 || return 1
+  git -C "$1" config --get remote.origin.url 2>/dev/null
+}
+
+origin_is_legacy() {
+  local url
+  url=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+  case "$url" in
+    *github.com/beamoint/*|*github.com:beamoint/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+assert_homebrew_taps_trusted() {
+  local tap tap_directory origin
+  while IFS= read -r tap; do
+    case "$tap" in beamotech/tap|beamoint/tap) ;; *) continue ;; esac
+    tap_directory=$(run_bounded 60 brew --repo "$tap" 2>/dev/null || true)
+    origin=""
+    [[ -z "$tap_directory" ]] || origin=$(git_origin_url "$tap_directory" || true)
+    if [[ -z "$origin" && "$tap" == beamoint/tap ]]; then
+      fail "could not read the remote of the Homebrew tap beamoint/tap, which may still point at the former BeamoINT owner. Run: brew tap --custom-remote beamoint/tap https://github.com/BeamoTech/homebrew-tap"
+    fi
+    if origin_is_legacy "$origin"; then
+      fail "the Homebrew tap $tap still fetches from the former BeamoINT owner, which the project no longer controls. Run: brew tap --custom-remote $tap https://github.com/BeamoTech/homebrew-tap"
+    fi
+  done < <(run_bounded 60 brew tap 2>/dev/null || true)
+}
+
+assert_scoop_buckets_trusted() {
+  local buckets="${SCOOP:-$HOME/scoop}/buckets" bucket name origin
+  [[ -d "$buckets" ]] || return 0
+  for bucket in "$buckets"/*; do
+    [[ -d "$bucket" ]] || continue
+    name=${bucket##*/}
+    origin=$(git_origin_url "$bucket" || true)
+    if [[ -z "$origin" && "$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')" == beamoint ]]; then
+      fail "could not read the remote of the Scoop bucket $name, which may still point at the former BeamoINT owner. Run: git -C \"$bucket\" remote set-url origin https://github.com/BeamoTech/scoop-bucket"
+    fi
+    if origin_is_legacy "$origin"; then
+      fail "the Scoop bucket $name still fetches from the former BeamoINT owner, which the project no longer controls. Run: git -C \"$bucket\" remote set-url origin https://github.com/BeamoTech/scoop-bucket"
+    fi
+  done
+}
+
+# Between a GitHub release and the tap or bucket update, the manager installs
+# nothing newer. That is not a failed update: record the release as pending,
+# keep the installed one, and retry at the normal interval.
+record_manager_pending() {
+  local manager="$1" now
+  now=$(date +%s)
+  write_state "$now" "$latest" "" 0 $(( now + interval )) "$(read_state_text appliedVersion)" \
+    "$(read_state_text failedVersion)" "$(read_state_text failedError)" "$latest"
+  apply_in_progress=0
+  say "$manager does not offer Claudex $latest yet; Claudex $current stays installed and the update will be retried."
+  exit 0
+}
+
 apply_manager_update() {
-  local installed_version manager_wrapper="" candidate
+  local installed_version manager_wrapper="" candidate status=0 manager_name
   case "$method" in
     homebrew)
+      manager_name=Homebrew
       command -v brew >/dev/null 2>&1 || fail 'Homebrew is not available; run: brew upgrade claudex'
+      assert_homebrew_taps_trusted
       # Taps added before the move to BeamoTech keep their local beamoint name.
       # Upgrade whichever Claudex tap formula is installed; default to the
       # canonical tap for new installs.
-      candidate=$(brew list --full-name --formula 2>/dev/null |
+      candidate=$(run_bounded 60 brew list --full-name --formula 2>/dev/null |
         grep -E '^(beamotech|beamoint)/tap/claudex$' | head -n 1 || true)
-      brew upgrade "${candidate:-beamotech/tap/claudex}" ||
-        fail 'Homebrew upgrade failed; the current installation was kept. Run: brew upgrade claudex'
+      run_bounded "$manager_timeout" brew upgrade "${candidate:-beamotech/tap/claudex}" || status=$?
+      (( status != 124 )) || fail "Homebrew upgrade timed out after $manager_timeout seconds and was stopped; the current installation was kept. Run: brew upgrade claudex"
+      (( status == 0 )) || fail 'Homebrew upgrade failed; the current installation was kept. Run: brew upgrade claudex'
       ;;
     scoop)
+      manager_name=Scoop
       command -v scoop >/dev/null 2>&1 || fail 'Scoop is not available; run: scoop update claudex'
-      scoop update claudex || fail 'Scoop update failed; the current installation was kept. Run: scoop update claudex'
+      assert_scoop_buckets_trusted
+      run_bounded "$manager_timeout" scoop update claudex || status=$?
+      (( status != 124 )) || fail "Scoop update timed out after $manager_timeout seconds and was stopped; the current installation was kept. Run: scoop update claudex"
+      (( status == 0 )) || fail 'Scoop update failed; the current installation was kept. Run: scoop update claudex'
       ;;
     winget)
       # WinGet is not a published Claudex channel. Never invoke it with a
@@ -565,10 +770,21 @@ apply_manager_update() {
     break
   done < <(type -a -p claudex 2>/dev/null | awk '!seen[$0]++')
   [[ -n "$manager_wrapper" ]] || fail 'package manager completed, but its public Claudex wrapper is not available'
-  installed_version=$("$manager_wrapper" --package-version 2>/dev/null || true)
-  [[ "$installed_version" == "$latest" ]] ||
-    fail "package manager does not offer Claudex $latest yet; current managed installation was retained and the update will be retried"
-  "$manager_wrapper" --package-setup || fail 'package setup failed; current managed installation was retained'
+  status=0
+  installed_version=$(run_bounded "$wrapper_timeout" "$manager_wrapper" --package-version 2>/dev/null) || status=$?
+  (( status != 124 )) || fail "the package wrapper did not report its version within $wrapper_timeout seconds; current managed installation was retained"
+  if [[ "$installed_version" != "$latest" ]]; then
+    # Only an older (or the installed) release means the manager lags behind
+    # GitHub. Anything else is a real failure.
+    if (( status == 0 )) && parse_semver "$installed_version" && ! version_is_newer "$installed_version" "$latest"; then
+      record_manager_pending "$manager_name"
+    fi
+    fail "package manager reported Claudex ${installed_version:-no version} instead of $latest; current managed installation was retained"
+  fi
+  status=0
+  run_bounded "$wrapper_timeout" "$manager_wrapper" --package-setup || status=$?
+  (( status != 124 )) || fail "package setup timed out after $wrapper_timeout seconds and was stopped; current managed installation was retained"
+  (( status == 0 )) || fail 'package setup failed; current managed installation was retained'
   [[ "$(jq -r '.version // empty' "$receipt_file" 2>/dev/null || true)" == "$latest" ]] || \
     fail 'package setup did not confirm the expected release; current managed installation was retained'
 }
@@ -673,8 +889,12 @@ apply_archive_update() {
   fi
   backup_managed_files "$backup" ||
     { rm -rf "$archive" "$sums" "$stage" "$backup"; fail 'could not back up the current installation; nothing was changed'; }
-  if ! CLAUDEX_INSTALL_METHOD=archive CLAUDEX_BIN_DIR="$bin_dir" CLAUDEX_SKIP_DEPENDENCY_INSTALL=1 \
-      CLAUDEX_SKIP_SERVICE_START=1 CLAUDEX_SKIP_CLAUDE_UPDATE=1 bash "$staged_root/install.sh"; then
+  local install_status=0
+  run_bounded "$installer_timeout" env CLAUDEX_INSTALL_METHOD=archive CLAUDEX_BIN_DIR="$bin_dir" CLAUDEX_SKIP_DEPENDENCY_INSTALL=1 \
+    CLAUDEX_SKIP_SERVICE_START=1 CLAUDEX_SKIP_CLAUDE_UPDATE=1 bash "$staged_root/install.sh" || install_status=$?
+  if (( install_status == 124 )); then
+    rollback_and_fail "$archive" "$sums" "$stage" "$backup" "installer timed out after $installer_timeout seconds and was stopped"
+  elif (( install_status != 0 )); then
     rollback_and_fail "$archive" "$sums" "$stage" "$backup" 'installer failed'
   fi
   if [[ "$(jq -r '.version // empty' "$receipt_file" 2>/dev/null || true)" != "$latest" ]]; then
@@ -706,11 +926,12 @@ case "$action" in
   status)
     available=$(read_state_text availableVersion); error=$(read_state_text lastError)
     applied=$(read_state_text appliedVersion); failed=$(read_state_text failedVersion)
-    failed_error=$(read_state_text failedError)
+    failed_error=$(read_state_text failedError); pending=$(read_state_text pendingVersion)
     checked=$(read_state_number lastCheckedAt); next=$(read_state_number nextAttemptAt)
     printf 'Claudex: %s\nInstall method: %s\n' "$current" "$method"
     [[ -z "$available" ]] || printf 'Available: %s\n' "$available"
     [[ -z "$applied" ]] || printf 'Last applied: %s\n' "$applied"
+    [[ -z "$pending" || "$pending" != "$available" ]] || printf 'Waiting for the package manager to offer: %s\n' "$pending"
     if (( checked > 0 )); then printf 'Last checked: %s\n' "$(format_time "$checked" || printf '%s' "$checked")"
     else printf '%s\n' 'Last checked: never'; fi
     (( next == 0 )) || printf 'Next check: %s\n' "$(format_time "$next" || printf '%s' "$next")"
@@ -739,7 +960,7 @@ case "$action" in
     esac
     apply_in_progress=0
     applied="$latest"; current="$latest"
-    now=$(date +%s); write_state "$now" "" "" 0 $(( now + interval )) "$applied" ""
+    now=$(date +%s); write_state "$now" "" "" 0 $(( now + interval )) "$applied" "" "" ""
     say "Updated Claudex to $applied. New sessions will use the updated release."
     ;;
 esac

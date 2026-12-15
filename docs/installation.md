@@ -69,9 +69,10 @@ Invoke-WebRequest -UseBasicParsing https://raw.githubusercontent.com/BeamoTech/C
 powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\claudex-bootstrap.ps1"
 ```
 
-The bootstrap resolves the latest GitHub release, verifies its SHA-256 entry,
-rejects unsafe archive paths, confirms the embedded package version, and only
-then runs the platform installer. To inspect the installable runtime or obtain
+The bootstrap resolves the latest GitHub release, downloads only over HTTPS
+from GitHub and its release asset hosts with at most five redirects, verifies
+its SHA-256 entry, rejects unsafe archive paths, confirms the embedded package
+version, and only then runs the platform installer. To inspect the installable runtime or obtain
 a complete contributor checkout, choose the appropriate method:
 
 1. Download the platform release archive from the
@@ -212,8 +213,9 @@ Package installations delegate to their recorded package manager without
 requesting `sudo`. Release archive and source installs use an exact stable
 GitHub release asset only after its version, checksum, and archive paths pass
 validation. A failed or offline update keeps the installed release intact and
-retries later with backoff. The next `claudex` launch prints one line when a
-background update was applied or failed. Sessions that are already running keep
+retries later with backoff; each update step has a time limit, described in
+the [configuration guide](configuration.md#updates). The next `claudex` launch
+prints one line when a background update was applied or failed. Sessions that are already running keep
 working while an update replaces their files; new sessions use the new release.
 See the [package manager guide](package-managers.md) and
 [update troubleshooting](troubleshooting.md#automatic-updates).

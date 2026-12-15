@@ -137,8 +137,18 @@ it applies to. Background logs are in `~/.config/claudex/update/claudex`:
   did not install, and the previous files were put back. Run
   `claudex self-update --apply` to see the installer output.
 - **Package manager does not offer the release yet.** Homebrew and Scoop
-  publish a new release shortly after GitHub does. The current installation is
-  kept and the update is retried later.
+  publish a new release shortly after GitHub does. This is not counted as a
+  failure: the current installation is kept, `--status` shows the release as
+  waiting for the package manager, and the update is retried at the normal
+  interval. An error from the package manager itself is still a failure.
+- **Tap or bucket still fetches from the former BeamoINT owner.** The update
+  stops before running Homebrew or Scoop and prints the command that points
+  the tap or bucket at BeamoTech, as described in the
+  [package manager guide](package-managers.md#taps-and-buckets-added-before-the-beamotech-move).
+  Run it, then `claudex self-update --apply`.
+- **Update command timed out.** A package manager upgrade, the package setup
+  after it, or an archive install ran past its time limit and was stopped. The
+  installed release is kept and the update is retried later with backoff.
 - **WinGet is not a supported Claudex update channel.** Reinstall Claudex with
   the bootstrap installer from the [installation guide](installation.md).
 

@@ -743,12 +743,21 @@ process_identity() {
       fi
     fi
   fi
-  identity=$(ps -p "$pid" -o lstart= 2>/dev/null | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]][[:space:]]*/ /g' || true)
+  # lstart is printed in the caller's locale and time zone; a fixed C locale
+  # and UTC keep one process's identity stable across sessions and DST.
+  identity=$(LC_ALL=C TZ=UTC0 ps -p "$pid" -o lstart= 2>/dev/null | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]][[:space:]]*/ /g' || true)
   if [[ -n "$identity" ]]; then
     printf '%s\n' "$identity"
     return 0
   fi
   return 1
+}
+
+# Lock owners written by releases before the fixed locale recorded lstart in
+# their own locale and time zone. Accept that form too, so a live owner from an
+# older release is never mistaken for a stale one.
+legacy_process_identity() {
+  ps -p "$1" -o lstart= 2>/dev/null | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]][[:space:]]*/ /g' || true
 }
 
 lock_age_seconds() {
@@ -779,7 +788,8 @@ lock_owner_is_current() {
   # case; reclaim only when a start identity is available and mismatched.
   [[ -n "$identity" ]] || return 0
   current=$(process_identity "$pid" || true)
-  [[ -z "$current" || "$current" == "$identity" ]]
+  [[ -z "$current" || "$current" == "$identity" ]] && return 0
+  [[ "$current" != proc:* && "$identity" != proc:* && "$(legacy_process_identity "$pid")" == "$identity" ]]
 }
 
 lock_barrier_exists() {
@@ -1451,6 +1461,10 @@ start_auth_watcher() {
   [[ "${CLAUDEX_SKIP_AUTH_WATCHER:-0}" != 1 ]] || return 0
   local parent_identity
   parent_identity=$(process_identity "$$" 2>/dev/null || true)
+  # Without /proc the identity is a formatted start time. Let the helper read
+  # that itself, so a formatting difference between the launcher and an older
+  # or newer helper can never make the watcher stop at once.
+  [[ "$parent_identity" == proc:* ]] || parent_identity=""
   env \
     -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_API_KEY -u CLAUDE_CODE_OAUTH_TOKEN \
     -u CLAUDEX_PROXY_TOKEN -u CLAUDEX_CODEX_AUTH_FILE \

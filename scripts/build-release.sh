@@ -19,7 +19,7 @@ files=(
   claudex claudex.cmd claudex.ps1 claudex-package.cmd
   codex-session codex-session.ps1 env.example install.ps1 install.sh install.zsh
   preload.cjs skill-bridge.cjs self-update self-update.ps1 settings.json statusline statusline.ps1 usage-limit usage-limit.ps1
-  bin/claudex-package.mjs bin/package-setup-lock.mjs
+  bin/claudex-package.mjs bin/claudex-package.ps1 bin/package-setup-lock.mjs
   docs/README.md docs/architecture.md docs/claude-code-compatibility.md docs/configuration.md
   docs/development.md docs/installation.md docs/package-managers.md docs/skills.md
   docs/troubleshooting.md docs/usage.md
@@ -79,6 +79,7 @@ required_release_files=(
   MAINTAINERS.md
   ROADMAP.md
   bin/claudex-package.mjs
+  bin/claudex-package.ps1
   bin/package-setup-lock.mjs
   skill-bridge.cjs
   skills/usage-limit/SKILL.md

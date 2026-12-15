@@ -195,11 +195,25 @@ recovered blip does not flash as a user facing API error.
 
 Claudex and Claude Code use separate non blocking update state and stale lock
 recovery guards. Update checks run in a detached process, so they never delay
-startup. Failed or offline Claudex checks stay quiet in the background and
-retry with exponential backoff capped at one day. When the
+startup. A background Claudex check is due one interval after the last
+successful check, so a shorter `CLAUDEX_UPDATE_INTERVAL_SECONDS` takes effect
+at the next launch. Failed or offline checks stay quiet in the background and
+retry after one hour, doubling with each consecutive failure up to one day,
+plus up to five minutes of random delay. With `CLAUDEX_AUTO_UPDATE=on`, a newer
+release already found by an earlier check (for example in `notify` mode, or by
+an update that was interrupted) is applied at the next launch. When the
 GitHub API rate limit is reached (HTTP 403 or 429 without a token), the check
-falls back to the public latest release redirect. Drafts, prereleases, and
-releases older than the installed one are never installed.
+falls back to the public latest release redirect. `GITHUB_TOKEN` raises that
+limit on every platform; it is sent only to `api.github.com`, never in a
+command line, and a token containing a quote, backslash, or line break is
+ignored with a warning. Drafts, prereleases, and releases older than the
+installed one are never installed.
+
+Each update step has a time limit on every platform: 900 seconds for a
+Homebrew or Scoop upgrade, 600 seconds for the package setup that follows it,
+and 1200 seconds for an archive install. A step that runs longer is stopped
+together with its child processes, the installed release is kept, and the
+failure is retried with the backoff above.
 
 Background runs cannot print into a session, so the next launch in a terminal
 prints one line about what the last run found: an applied update, a failed
@@ -222,7 +236,7 @@ These are primarily for packaging, CI, and advanced installations:
 
 | Variable | Purpose |
 | --- | --- |
-| `CLAUDEX_BIN_DIR` | Alternate launcher installation directory |
+| `CLAUDEX_BIN_DIR` | Alternate launcher installation directory (see below) |
 | `CLAUDEX_PROXY_PORT` | Alternate generated loopback port |
 | `CLAUDEX_SKIP_DEPENDENCY_INSTALL=1` | Skip dependency download and installation |
 | `CLAUDEX_SKIP_SERVICE_START=1` | Install files without starting or verifying the service |
@@ -230,6 +244,15 @@ These are primarily for packaging, CI, and advanced installations:
 `CLAUDEX_SKIP_DEPENDENCY_INSTALL` and `CLAUDEX_SKIP_SERVICE_START` are intended
 for controlled test or packaging environments. Ordinary users should not set
 them.
+
+The installers make the default launcher directory (`~/.local/bin`, or
+`%USERPROFILE%\.local\bin` on Windows) private to your account, and do the
+same for a `CLAUDEX_BIN_DIR` they create. An existing custom `CLAUDEX_BIN_DIR`
+keeps its permissions, because other programs may share it. Such a directory
+must belong to you (or to root or the system) and must not be writable by
+other accounts; otherwise the installer stops before changing anything,
+because another account could replace the launcher or place other programs on
+your `PATH`.
 
 Variables containing `CLAUDEX_TEST_`, `CLAUDEX_SESSION_MODE`,
 `CLAUDEX_MODEL_MODE`, and helper binary overrides are internal implementation

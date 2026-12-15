@@ -79,6 +79,16 @@ grep -F 'function Get-UpdateLockDirectoryIdentity' "$root/self-update.ps1" >/dev
 grep -F 'update lock directory changed during publication' "$root/self-update.ps1" >/dev/null
 grep -F 'function Get-UpdateCompatibilityOwnerToken' "$root/self-update.ps1" >/dev/null
 grep -F "Publish-UpdateLockFile \$compatibilityTemporary (Join-Path \$script:LockPath 'owner.json')" "$root/self-update.ps1" >/dev/null
+# Without /proc (macOS) the owner identity is the process start time. ps
+# prints it in the caller's locale and time zone, so a reader in another
+# locale, or the same reader after a DST change, would see a live owner as
+# stale. Both lock implementations pin the format; owners recorded by older
+# releases in their own locale still count as live.
+for identity_script in self-update claudex; do
+  grep -F 'identity=$(LC_ALL=C TZ=UTC0 ps -p "$pid" -o lstart=' "$root/$identity_script" >/dev/null
+  ! grep -E '^[[:space:]]*identity=\$\(ps -p' "$root/$identity_script" >/dev/null
+  grep -F '"$(legacy_process_identity "$pid")" == "$identity"' "$root/$identity_script" >/dev/null
+done
 
 check_output=$("$root/self-update" --check)
 [[ "$check_output" == *'Claudex 1.3.2 is available'* ]]
