@@ -2393,12 +2393,20 @@ bootstrap_digest=$(shasum -a 256 "$bootstrap_archive" | awk '{print $1}')
 printf '%s  %s\n' "$bootstrap_digest" "claudex-$bootstrap_version.tar.gz" > "$bootstrap_fixture/SHA256SUMS"
 cat > "$tmp/bootstrap-bin/curl" <<'EOF'
 #!/usr/bin/env bash
-output=""; url=""
+output=""; url=""; write_out=""
 while (( $# > 0 )); do
-  case "$1" in --output) output="$2"; shift 2 ;; --write-out) shift 2 ;; -*) shift ;; *) url="$1"; shift ;; esac
+  case "$1" in
+    --output) output="$2"; shift 2 ;;
+    --write-out) write_out="$2"; shift 2 ;;
+    --max-redirs|--proto-redir|--proto|--retry|--retry-delay|--connect-timeout|--max-time) shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
 done
 if [[ "$output" == /dev/null ]]; then printf '%s' "${FAKE_BOOTSTRAP_LATEST_REDIRECT:-https://github.com/BeamoTech/Claudex/releases/tag/v9.8.7}"; exit; fi
 case "$url" in */SHA256SUMS) cp "$FAKE_BOOTSTRAP_FIXTURE/SHA256SUMS" "$output" ;; *) cp "$FAKE_BOOTSTRAP_FIXTURE/claudex-9.8.7.tar.gz" "$output" ;; esac
+# Downloads ask for the final URL to check it against the host allowlist.
+[[ -z "$write_out" ]] || printf '%s' "$url"
 EOF
 chmod +x "$tmp/bootstrap-bin/curl"
 bootstrap_install_log="$tmp/bootstrap-install.log"
