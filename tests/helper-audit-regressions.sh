@@ -130,7 +130,7 @@ case_lock_release_race() {
 # 4. Current Codex auth files may omit auth_mode and tokens.account_id. The
 # account comes from the ID token claim; malformed or API key files still fail.
 case_relaxed_auth_validation() {
-  local name=relaxed-auth-validation token status
+  local name=relaxed-auth-validation token status empty_claim false_claim
   new_home "$name"
   token=$(id_token_for workspace-1 user-1 one@example.com)
   write_auth "{\"OPENAI_API_KEY\":null,\"last_refresh\":\"2026-12-01T00:00:00Z\",\"tokens\":{\"id_token\":\"$token\",\"access_token\":\"access\",\"refresh_token\":\"refresh\"}}"
@@ -144,7 +144,11 @@ case_relaxed_auth_validation() {
     failed "$name" 'account_id was not derived from the ID token'
     return
   fi
+  empty_claim=$(id_token_for '' user-1 one@example.com)
+  false_claim="$(b64url '{"alg":"none"}').$(b64url '{"https://api.openai.com/auth":{"chatgpt_account_id":false}}').sig"
   for malformed in \
+    "{\"auth_mode\":\"chatgpt\",\"tokens\":{\"id_token\":\"$empty_claim\",\"access_token\":\"a\",\"refresh_token\":\"r\"}}" \
+    "{\"auth_mode\":\"chatgpt\",\"tokens\":{\"id_token\":\"$false_claim\",\"access_token\":\"a\",\"refresh_token\":\"r\"}}" \
     '{"auth_mode":"apikey","OPENAI_API_KEY":"sk-test","tokens":{"access_token":"a","refresh_token":"r","account_id":"x"}}' \
     '{"OPENAI_API_KEY":"sk-test","tokens":{"access_token":"a","refresh_token":"r","account_id":"x"}}' \
     '{"auth_mode":"chatgpt","tokens":{"access_token":"","refresh_token":"r","account_id":"x"}}' \

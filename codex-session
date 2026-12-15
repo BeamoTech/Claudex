@@ -539,7 +539,7 @@ source_session_is_valid() {
     and ((.tokens.id_token // "") | type == "string")
     and ((.tokens.account_id // "") | type == "string")
     and (((.tokens.account_id // "") | length > 0)
-         or (((.tokens.id_token // "") | auth_claims).chatgpt_account_id // "" | tostring | length > 0))
+         or (((.tokens.id_token // "") | auth_claims).chatgpt_account_id | nonempty_string))
   ' >/dev/null 2>&1
 }
 

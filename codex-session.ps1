@@ -813,6 +813,7 @@ function Get-CodexSourceSnapshot {
     $refreshToken = if ($tokensAreObject) { Get-JsonProperty $tokens 'refresh_token' $null } else { $null }
     $accountId = if ($tokensAreObject) { Get-JsonProperty $tokens 'account_id' $null } else { $null }
     $idToken = if ($tokensAreObject) { Get-JsonProperty $tokens 'id_token' $null } else { $null }
+    $claimAccountId = if ($idToken -is [string]) { Get-JsonProperty (Get-IdTokenAuthClaims $idToken) 'chatgpt_account_id' $null } else { $null }
     $modeIsChatGpt = if ($null -ne $authMode) {
         $authMode -is [string] -and ($authMode -ceq 'chatgpt' -or $authMode -ceq 'chatgptAuthTokens')
     } else { $null -eq $apiKey -or ($apiKey -is [string] -and $apiKey.Length -eq 0) }
@@ -822,7 +823,7 @@ function Get-CodexSourceSnapshot {
         ($null -eq $accountId -or $accountId -is [string]) -and
         ($null -eq $idToken -or $idToken -is [string]) -and
         (($accountId -is [string] -and $accountId.Length -gt 0) -or
-         ([string] (Get-JsonProperty (Get-IdTokenAuthClaims ([string] $idToken)) 'chatgpt_account_id' '')).Length -gt 0)
+         ($claimAccountId -is [string] -and $claimAccountId.Length -gt 0))
     return [pscustomobject]@{ Valid = [bool] $valid; Raw = $raw; Source = $source }
 }
 

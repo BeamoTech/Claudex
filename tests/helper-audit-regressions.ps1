@@ -169,7 +169,11 @@ function Test-RelaxedAuthValidation {
     if ($result.ExitCode -ne 0) { Write-Fail $name "valid auth without auth_mode/account_id rejected: $($result.Output)"; return }
     $bridge = [IO.File]::ReadAllText((Join-Path $env:CLAUDEX_CODEX_AUTH_DIR 'codex-claudex-managed.json')) | ConvertFrom-Json
     if ($bridge.account_id -ne 'workspace-1' -or $bridge.email -ne 'one@example.com') { Write-Fail $name 'account_id was not derived from the ID token'; return }
+    $emptyClaim = New-IdToken '' 'user-1' 'one@example.com'
+    $falseClaim = (ConvertTo-Base64Url '{"alg":"none"}') + '.' + (ConvertTo-Base64Url '{"https://api.openai.com/auth":{"chatgpt_account_id":false}}') + '.sig'
     foreach ($malformed in @(
+        ('{"auth_mode":"chatgpt","tokens":{"id_token":"' + $emptyClaim + '","access_token":"a","refresh_token":"r"}}'),
+        ('{"auth_mode":"chatgpt","tokens":{"id_token":"' + $falseClaim + '","access_token":"a","refresh_token":"r"}}'),
         '{"auth_mode":"apikey","OPENAI_API_KEY":"sk-test","tokens":{"access_token":"a","refresh_token":"r","account_id":"x"}}',
         '{"OPENAI_API_KEY":"sk-test","tokens":{"access_token":"a","refresh_token":"r","account_id":"x"}}',
         '{"auth_mode":"chatgpt","tokens":{"access_token":"","refresh_token":"r","account_id":"x"}}',

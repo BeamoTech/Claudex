@@ -58,9 +58,20 @@ claim against current source before acting on it.
   newer failures, which cannot happen while it stays the failed release; the
   Windows watcher fingerprint check matches Unix because the only successful
   sync return sets a fingerprint on both.
+- Round 9 (`97c2430...48da286`): installers before 1.7.0 could write any
+  managed key, not only the token, unquoted with a leading quote; every
+  managed value of that exact shape (starts with a quote, does not end with
+  it) now keeps the meaning the old installer read, which also settles the
+  earlier `'abc' #x` finding. Both helpers now accept only a non empty string
+  account claim, with tests for an empty and a non string claim. Changelog
+  wording corrected. Disputed: a hand typed managed line of the legacy shape
+  cannot be told apart from one an old installer wrote; a missing account
+  keeps the clear exit 14 message because a fresh `claudex --login` is the
+  repair.
 - Hosted CI passed all required checks on `cbaab6b`, `7f3f71f`, `cb9ed5e`,
-  `ca86ba6` and `17ca590`. Next: run both full suites on the round 8 fixes,
-  push, record the review on PR #39, merge after checks pass, then release.
+  `ca86ba6`, `17ca590` and `97c2430`. `48da286` (round 8) is pushed. Next:
+  full suites on the round 9 fixes, push, record the review on PR #39, merge
+  after checks pass, then release.
 - WinGet: declined by policy for scripted apps (`microsoft/winget-pkgs` PR 403006); docs
   updated. The BeamoINT name cannot be registered through the API.
 ## CLX-2026-12-14-04: automatic update hardening (child branch)

@@ -317,17 +317,29 @@ function ConvertFrom-ClaudexEnvValue([string] $Value) {
     return ($parsed -replace '\\ ', ' ')
 }
 
+# Installers before 1.7.0 wrote a managed value unquoted whenever their own
+# reader, which removed only a matching pair of outer quotes, returned it
+# unchanged, and read it back literally. A managed value that starts with a
+# quote but does not end with the same quote has exactly that shape; 1.7.0
+# and later always write such a value inside a matching pair of quotes.
+$managedEnvNames = @('CLAUDEX_PROXY_TOKEN', 'CLAUDEX_PROXY_URL', 'CLAUDEX_PROXY_CONFIG', 'CLAUDEX_PROXY_BIN', 'CLAUDEX_CODEX_AUTH_DIR')
+function Test-LegacyManagedEnvValue([string] $Name, [string] $Value) {
+    $trimmed = $Value.Trim()
+    if ($managedEnvNames -cnotcontains $Name -or $trimmed.Length -eq 0) { return $false }
+    $quote = $trimmed.Substring(0, 1)
+    return ($quote -ceq '"' -or $quote -ceq "'") -and ($trimmed.Length -eq 1 -or -not $trimmed.EndsWith($quote))
+}
+
 # The launcher refuses to start on a value with an unterminated quote, and the
 # Unix installer stops when sourcing such a line fails, so stop the same way
-# and name the line: a self update then keeps the working release. The one
-# exception is CLAUDEX_PROXY_TOKEN, which installers before 1.7.0 could write
-# unquoted with a leading quote and read literally; that value is migrated.
+# and name the line: a self update then keeps the working release. A legacy
+# managed value is migrated instead.
 function Assert-ClaudexEnvFileReadable {
     if (-not (Test-Path -LiteralPath $envFile -PathType Leaf)) { return }
     $lineNumber = 0
     foreach ($line in [IO.File]::ReadAllLines($envFile)) {
         $lineNumber++
-        if ($line -match '^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$' -and $Matches[1] -cne 'CLAUDEX_PROXY_TOKEN' -and $null -eq (ConvertFrom-ClaudexEnvValue $Matches[2])) {
+        if ($line -match '^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$' -and -not (Test-LegacyManagedEnvValue $Matches[1] $Matches[2]) -and $null -eq (ConvertFrom-ClaudexEnvValue $Matches[2])) {
             Fail "$envFile line $lineNumber ($($Matches[1])) has an unterminated quote or text after a closing quote; write NAME=value or NAME=`"value`", put comments on their own line, then run the installer again."
         }
     }
@@ -987,16 +999,16 @@ if (Test-Path -LiteralPath $envFile -PathType Leaf) {
         if ($line -match '^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$') {
             $name = $Matches[1]
             $rawValue = $Matches[2].Trim()
-            $parsedValue = ConvertFrom-ClaudexEnvValue $Matches[2]
-            # Installers before 1.7.0 wrote CLAUDEX_PROXY_TOKEN unquoted and
-            # read it literally, so keep that literal token; the managed line
-            # is rewritten quoted and the launcher then reads the same value.
-            # Any other unreadable line stopped the install earlier; if the
-            # file changed since, stop and roll back here instead.
-            if ($null -eq $parsedValue -and $name -cne 'CLAUDEX_PROXY_TOKEN') {
+            # Keep a legacy managed value as the earlier installer read it;
+            # the managed line is rewritten quoted, so the launcher then reads
+            # the same value. Any other unreadable line stopped the install
+            # earlier; if the file changed since, stop and roll back here.
+            $legacyValue = Test-LegacyManagedEnvValue $name $Matches[2]
+            $parsedValue = if ($legacyValue) { $rawValue -replace '\\ ', ' ' } else { ConvertFrom-ClaudexEnvValue $Matches[2] }
+            if ($null -eq $parsedValue) {
                 Fail "$envFile ($name) has an unterminated quote or text after a closing quote; write NAME=value or NAME=`"value`", put comments on their own line, then run the installer again."
             }
-            $value = if ($null -eq $parsedValue) { $rawValue -replace '\\ ', ' ' } else { [string] $parsedValue }
+            $value = [string] $parsedValue
             if (-not ($rawValue.StartsWith("'") -or $rawValue.StartsWith('"'))) { $value = Expand-ClaudexEnvHome $value }
             $existingVariables[$name] = $value
         }

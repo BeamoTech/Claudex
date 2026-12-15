@@ -3622,30 +3622,36 @@ exit `$LASTEXITCODE
     Assert-True (@([IO.File]::ReadAllLines($explicitLoginLog)).Count -eq 1) 'explicit -Login runs even for an already-valid Codex session'
 
     # Installers before 1.7.0 wrote a managed value that starts with a quote
-    # unquoted. A reinstall keeps that literal value and writes it quoted, so
-    # the launcher reads the same value instead of rejecting the line.
+    # but does not end with it unquoted, and read it literally. A reinstall
+    # keeps that literal value and writes it quoted, so the launcher reads the
+    # same value instead of rejecting the line or dropping a comment.
     $legacyQuoteEnvPath = Join-Path $env:CLAUDEX_CONFIG_DIR 'env'
     $legacyQuoteEnvBefore = [IO.File]::ReadAllText($legacyQuoteEnvPath)
-    $legacyQuoteLines = @([IO.File]::ReadAllLines($legacyQuoteEnvPath) | ForEach-Object { if ($_.StartsWith('CLAUDEX_PROXY_TOKEN=')) { 'CLAUDEX_PROXY_TOKEN="legacy token' } else { $_ } })
-    [IO.File]::WriteAllText($legacyQuoteEnvPath, (($legacyQuoteLines -join "`n") + "`n"), $utf8)
-    Remove-Item Env:CLAUDEX_PROXY_TOKEN
-    try { & (Join-Path $root 'install.ps1') | Out-Null }
-    finally {
-        $env:CLAUDEX_PROXY_TOKEN = $specialInstallerToken
-        $legacyQuoteTokenLines = @([IO.File]::ReadAllLines($legacyQuoteEnvPath) | Where-Object { $_ -match '^\s*(?:export\s+)?CLAUDEX_PROXY_TOKEN\s*=' })
-        [IO.File]::WriteAllText($legacyQuoteEnvPath, $legacyQuoteEnvBefore, $utf8)
+    foreach ($legacyCase in @(
+        @{ Line = 'CLAUDEX_PROXY_TOKEN="legacy token'; Expected = 'CLAUDEX_PROXY_TOKEN=""legacy token"' },
+        @{ Line = "CLAUDEX_PROXY_TOKEN='legacy' #token"; Expected = "CLAUDEX_PROXY_TOKEN=`"'legacy' #token`"" }
+    )) {
+        $legacyQuoteLines = @([IO.File]::ReadAllLines($legacyQuoteEnvPath) | ForEach-Object { if ($_.StartsWith('CLAUDEX_PROXY_TOKEN=')) { $legacyCase.Line } else { $_ } })
+        [IO.File]::WriteAllText($legacyQuoteEnvPath, (($legacyQuoteLines -join "`n") + "`n"), $utf8)
+        Remove-Item Env:CLAUDEX_PROXY_TOKEN
+        try { & (Join-Path $root 'install.ps1') | Out-Null }
+        finally {
+            $env:CLAUDEX_PROXY_TOKEN = $specialInstallerToken
+            $legacyQuoteTokenLines = @([IO.File]::ReadAllLines($legacyQuoteEnvPath) | Where-Object { $_ -match '^\s*(?:export\s+)?CLAUDEX_PROXY_TOKEN\s*=' })
+            [IO.File]::WriteAllText($legacyQuoteEnvPath, $legacyQuoteEnvBefore, $utf8)
+        }
+        Assert-True ($legacyQuoteTokenLines.Count -eq 1 -and $legacyQuoteTokenLines[0] -ceq $legacyCase.Expected) "Windows reinstall migrates the legacy value $($legacyCase.Line); lines=$($legacyQuoteTokenLines -join ' | ')"
     }
-    Assert-True ($legacyQuoteTokenLines.Count -eq 1 -and $legacyQuoteTokenLines[0] -ceq 'CLAUDEX_PROXY_TOKEN=""legacy token"') "Windows reinstall migrates a legacy value that starts with a quote; lines=$($legacyQuoteTokenLines -join ' | ')"
 
-    # Any other unterminated quote, managed or not, is a typing mistake the
-    # launcher would refuse. The installer stops before changing anything and
+    # An unterminated quote on any other line is a typing mistake the launcher
+    # would refuse. The installer stops before changing anything and
     # names the line, so a self update keeps the working release.
     $brokenEnvPath = Join-Path $env:CLAUDEX_CONFIG_DIR 'env'
     $brokenLauncherPath = Join-Path $env:CLAUDEX_BIN_DIR 'claudex.ps1'
     [IO.File]::WriteAllText($brokenLauncherPath, 'broken-env-launcher-sentinel', $utf8)
     $brokenEnvOriginal = [IO.File]::ReadAllText($brokenEnvPath)
     foreach ($brokenCase in @(
-        @{ Line = 'CLAUDEX_PROXY_URL="http://127.0.0.1:8318'; Name = 'CLAUDEX_PROXY_URL' },
+        @{ Line = 'export CLAUDEX_EFFORT="high'; Name = 'CLAUDEX_EFFORT' },
         @{ Line = "CLAUDEX_MODEL='gpt-6.3-astra"; Name = 'CLAUDEX_MODEL' }
     )) {
         $brokenEnvLines = @([IO.File]::ReadAllLines($brokenEnvPath) | Where-Object { $_ -notmatch ('^\s*(?:export\s+)?' + $brokenCase.Name + '=') }) + $brokenCase.Line
