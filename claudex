@@ -1782,15 +1782,18 @@ ensure_proxy() {
       scrub_competing_provider_routing
       unset BUN_OPTIONS CLAUDE_CODE_SUBAGENT_MODEL CLAUDEX_PROXY_TOKEN
       unset CLAUDEX_CONFIG_DIR CLAUDEX_CLAUDE_CONFIG_DIR CLAUDEX_INSTRUCTION_BRIDGE
-      # CLIProxyAPI loads .env from its working directory and lets token store
-      # variables override -config, so a project's .env could redirect it.
-      # Start it in the private config directory, as Windows does, and drop
-      # any inherited store selection.
+      # CLIProxyAPI loads .env from its working directory and lets token store,
+      # deploy, and writable path variables (in upper or lower case) override
+      # -config, so a project's .env could redirect it. Start it in the private
+      # config directory, as Windows does, and drop any inherited selection.
       cd "$claudex_config_dir" || exit 1
-      unset HOME_JWT
+      shopt -s nocasematch
       for proxy_environment_name in $(compgen -e); do
-        case "$proxy_environment_name" in GITSTORE_*|PGSTORE_*|OBJECTSTORE_*) unset "$proxy_environment_name" ;; esac
+        case "$proxy_environment_name" in
+          HOME_JWT|DEPLOY|WRITABLE_PATH|GITSTORE_*|PGSTORE_*|OBJECTSTORE_*) unset "$proxy_environment_name" ;;
+        esac
       done
+      shopt -u nocasematch
       exec nohup "$proxy_bin" -config "$proxy_config"
     ) >"$log_dir/cliproxyapi.log" 2>&1 </dev/null &
     proxy_pid=$!

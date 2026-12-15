@@ -89,11 +89,8 @@ process_start_identity() {
 refresh_lock_age_seconds() {
   local path="${1:-$refresh_lock}" now mtime=0
   now=$(date +%s)
-  if stat -f '%m' "$path" >/dev/null 2>&1; then
-    mtime=$(stat -f '%m' "$path" 2>/dev/null || printf 0)
-  else
-    mtime=$(stat -c '%Y' "$path" 2>/dev/null || printf 0)
-  fi
+  # GNU stat first: its -f mode reads a BSD format operand as another path.
+  mtime=$(stat -c '%Y' -- "$path" 2>/dev/null) || mtime=$(stat -f '%m' "$path" 2>/dev/null) || mtime=0
   if [[ "$now" =~ ^[0-9]+$ && "$mtime" =~ ^[0-9]+$ ]] && (( now >= mtime )); then
     printf '%s\n' "$(( now - mtime ))"
   else

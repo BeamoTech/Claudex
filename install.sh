@@ -130,8 +130,8 @@ protect_private_launcher_directory() {
     chmod -N "$directory" || fail "direct/archive installs require a private launcher directory; could not remove inherited ACLs from $directory"
   fi
   chmod 700 "$directory" || fail "direct/archive installs require a private launcher directory; could not protect $directory"
-  mode=$(stat -c '%a' "$directory" 2>/dev/null || true)
-  if [[ ! "$mode" =~ ^[0-7]{3,4}$ ]]; then mode=$(stat -f '%Lp' "$directory" 2>/dev/null || true); fi
+  mode=$(stat -L -c '%a' "$directory" 2>/dev/null || true)
+  if [[ ! "$mode" =~ ^[0-7]{3,4}$ ]]; then mode=$(stat -L -f '%Lp' "$directory" 2>/dev/null || true); fi
   [[ "$mode" =~ ^[0-7]{3,4}$ ]] || \
     fail "direct/archive installs require a private launcher directory; could not verify permissions on $directory"
   [[ "$mode" == 700 ]] || fail "direct/archive installs require a private launcher directory; $directory remained mode ${mode:-unknown}"
@@ -144,9 +144,10 @@ protect_private_launcher_directory() {
 # not help: it stops deletion, not new files.
 assert_custom_launcher_directory_safe() {
   local directory="$1" owner="" mode=""
-  owner=$(stat -c '%u' "$directory" 2>/dev/null || stat -f '%u' "$directory" 2>/dev/null || true)
-  mode=$(stat -c '%a' "$directory" 2>/dev/null || true)
-  [[ "$mode" =~ ^[0-7]{3,4}$ ]] || mode=$(stat -f '%Lp' "$directory" 2>/dev/null || true)
+  # -L reads the directory a symlink points to, which is what PATH uses.
+  owner=$(stat -L -c '%u' "$directory" 2>/dev/null || stat -L -f '%u' "$directory" 2>/dev/null || true)
+  mode=$(stat -L -c '%a' "$directory" 2>/dev/null || true)
+  [[ "$mode" =~ ^[0-7]{3,4}$ ]] || mode=$(stat -L -f '%Lp' "$directory" 2>/dev/null || true)
   [[ "$owner" =~ ^[0-9]+$ && "$mode" =~ ^[0-7]{3,4}$ ]] ||
     fail "could not read the owner and permissions of CLAUDEX_BIN_DIR $directory"
   if [[ "$owner" != "$(id -u)" && "$owner" != 0 ]]; then
@@ -308,9 +309,8 @@ install_codex() {
 # back; while any barrier exists no installer acquires the lock.
 install_lock_mtime() {
   local mtime=""
-  if stat -f '%m' "$1" >/dev/null 2>&1; then mtime=$(stat -f '%m' "$1")
-  else mtime=$(stat -c '%Y' "$1" 2>/dev/null || true)
-  fi
+  # GNU stat first: its -f mode reads a BSD format operand as another path.
+  mtime=$(stat -c '%Y' -- "$1" 2>/dev/null) || mtime=$(stat -f '%m' "$1" 2>/dev/null) || mtime=0
   [[ "$mtime" =~ ^[0-9]+$ ]] || mtime=0
   printf '%s\n' "$mtime"
 }
@@ -323,10 +323,8 @@ install_lock_age() {
 
 install_lock_directory_identity() {
   local identity=""
-  # GNU stat -f reports the filesystem and fails on the BSD format operand, so
-  # use its output only when it succeeds.
-  if identity=$(stat -f '%d:%i' "$1" 2>/dev/null); then :
-  else identity=$(stat -c '%d:%i' "$1" 2>/dev/null || true); fi
+  # GNU stat first: its -f mode reads a BSD format operand as another path.
+  identity=$(stat -c '%d:%i' -- "$1" 2>/dev/null) || identity=$(stat -f '%d:%i' "$1" 2>/dev/null) || identity=""
   [[ "$identity" =~ ^[0-9]+:[0-9]+$ ]] && printf '%s\n' "$identity"
   return 0
 }

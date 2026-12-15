@@ -198,8 +198,8 @@ legacy_process_identity() {
 
 lock_age_seconds() {
   local path="$1" mtime=0 now
-  if stat -f '%m' "$path" >/dev/null 2>&1; then mtime=$(stat -f '%m' "$path")
-  else mtime=$(stat -c '%Y' "$path" 2>/dev/null || printf 0); fi
+  # GNU stat first: its -f mode reads a BSD format operand as another path.
+  mtime=$(stat -c '%Y' -- "$path" 2>/dev/null) || mtime=$(stat -f '%m' "$path" 2>/dev/null) || mtime=0
   now=$(date +%s)
   if [[ "$mtime" =~ ^[0-9]+$ && "$now" =~ ^[0-9]+$ ]]; then printf '%s\n' "$(( now - mtime ))"
   else printf '%s\n' 0; fi
@@ -207,8 +207,7 @@ lock_age_seconds() {
 
 lock_directory_identity() {
   local path="$1" identity=""
-  if stat -f '%d:%i' "$path" >/dev/null 2>&1; then identity=$(stat -f '%d:%i' "$path")
-  else identity=$(stat -c '%d:%i' "$path" 2>/dev/null || true); fi
+  identity=$(stat -c '%d:%i' -- "$path" 2>/dev/null) || identity=$(stat -f '%d:%i' "$path" 2>/dev/null) || identity=""
   [[ -n "$identity" ]] || return 1
   printf '%s\n' "$identity"
 }
@@ -633,7 +632,11 @@ run_bounded() {
   if runner=$(timeout_command); then
     "$runner" -k "$kill_grace" "$limit" "$@" </dev/null &
     runner_pid=$!
+    # The command runs in its own process group, so an interrupt delivered to
+    # this script must be forwarded or a package manager keeps running.
+    trap 'kill -TERM -- "-$runner_pid" 2>/dev/null || kill -TERM "$runner_pid" 2>/dev/null || true; exit 130' INT TERM
     wait "$runner_pid" || status=$?
+    trap - INT TERM
     if (( status == 124 || status == 137 )); then
       # timeout leads the command's process group. Some implementations (the
       # uutils one, for example) send the final KILL only to the command, so
@@ -647,17 +650,20 @@ run_bounded() {
   # process group, and a watchdog in a separate group stops that group.
   marker="$update_dir/.timed-out.$$.$RANDOM"
   rm -f "$marker"
+  # Job control status lines are silenced; the command itself keeps the
+  # caller's standard error through descriptor 3.
   (
     set -m
-    "$@" </dev/null &
+    "$@" </dev/null 2>&3 3>&- &
     child=$!
+    trap 'kill -TERM -- "-$child" 2>/dev/null || true; exit 130' INT TERM
     (
       sleep "$limit"
       : > "$marker"
       kill -TERM -- "-$child" 2>/dev/null || exit 0
       sleep "$kill_grace"
       kill -KILL -- "-$child" 2>/dev/null || true
-    ) </dev/null >/dev/null 2>&1 &
+    ) </dev/null >/dev/null 2>&1 3>&- &
     watchdog=$!
     child_status=0
     wait "$child" || child_status=$?
@@ -666,7 +672,7 @@ run_bounded() {
     # A descendant that ignored TERM must not outlive a timed out command.
     [[ ! -e "$marker" ]] || kill -KILL -- "-$child" 2>/dev/null || true
     exit "$child_status"
-  ) 2>/dev/null || status=$?
+  ) 3>&2 2>/dev/null || status=$?
   if [[ -e "$marker" ]]; then rm -f "$marker"; return 124; fi
   return "$status"
 }

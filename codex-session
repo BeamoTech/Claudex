@@ -70,17 +70,16 @@ legacy_process_identity() {
 
 lock_directory_identity() {
   local path="$1" identity=""
-  if identity=$(stat -f '%d:%i' "$path" 2>/dev/null); then :
-  elif identity=$(stat -c '%d:%i' "$path" 2>/dev/null); then :
-  else return 1; fi
-  [[ -n "$identity" ]] || return 1
+  # GNU stat first: its -f mode reads a BSD format operand as another path.
+  identity=$(stat -c '%d:%i' -- "$path" 2>/dev/null) || identity=$(stat -f '%d:%i' "$path" 2>/dev/null) || return 1
+  [[ "$identity" =~ ^[0-9]+:[0-9]+$ ]] || return 1
   printf '%s\n' "$identity"
 }
 
 lock_age_seconds() {
   local path="$1" mtime=0 now
-  if stat -f '%m' "$path" >/dev/null 2>&1; then mtime=$(stat -f '%m' "$path")
-  else mtime=$(stat -c '%Y' "$path" 2>/dev/null || printf 0); fi
+  # GNU stat first: its -f mode reads a BSD format operand as another path.
+  mtime=$(stat -c '%Y' -- "$path" 2>/dev/null) || mtime=$(stat -f '%m' "$path" 2>/dev/null) || mtime=0
   now=$(date +%s)
   if [[ "$mtime" =~ ^[0-9]+$ && "$now" =~ ^[0-9]+$ ]]; then printf '%s\n' "$(( now - mtime ))"
   else printf '%s\n' 0; fi

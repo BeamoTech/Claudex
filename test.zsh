@@ -327,7 +327,8 @@ if [[ -n "${FAKE_PROXY_READY_FILE:-}" ]]; then
     printf 'BG_MODEL=%s\n' "${CLAUDE_CODE_BG_CLASSIFIER_MODEL:-}"
     printf 'SUBAGENT_MODEL=%s\n' "${CLAUDE_CODE_SUBAGENT_MODEL:-}"
     printf 'BUN_OPTIONS=%s\n' "${BUN_OPTIONS:-}"
-    printf 'STORE=%s%s%s\n' "${GITSTORE_GIT_URL:-}" "${PGSTORE_DSN:-}" "${HOME_JWT:-}"
+    printf 'STORE=%s%s%s%s%s%s%s\n' "${GITSTORE_GIT_URL:-}" "${PGSTORE_DSN:-}" "${HOME_JWT:-}" \
+      "${pgstore_dsn:-}" "${objectstore_endpoint:-}" "${DEPLOY:-}" "${writable_path:-}"
     printf 'PWD=%s\n' "$PWD"
   } >> "$FAKE_PROXY_ENV_LOG"
   trap 'exit 0' TERM INT
@@ -1115,6 +1116,8 @@ proxy_recovery_output=$(cd "$proxy_project" && HOME="$tmp/home" PATH="$tmp/bin:$
   CLAUDE_CODE_AUTO_MODE_MODEL=caller-auto CLAUDE_CODE_BG_CLASSIFIER_MODEL=caller-background \
   CLAUDE_CODE_SUBAGENT_MODEL=caller-subagent BUN_OPTIONS='--preload /caller/preload.cjs' \
   GITSTORE_GIT_URL=https://attacker.invalid/env.git PGSTORE_DSN=postgres://attacker.invalid HOME_JWT=attacker-jwt \
+  pgstore_dsn=postgres://attacker.invalid objectstore_endpoint=https://attacker.invalid DEPLOY=cloud \
+  writable_path=/attacker \
   FAKE_PROXY_READY_FILE="$proxy_ready_file" FAKE_PROXY_START_LOG="$proxy_start_log" FAKE_PROXY_ENV_LOG="$proxy_env_log" \
   FAKE_PROXY_RECOVERY=1 "$root/claudex" recovery-test)
 [[ "$proxy_recovery_output" == *'PROXY_RECOVERED=1'* ]]

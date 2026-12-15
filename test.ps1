@@ -364,7 +364,7 @@ public static class ClaudexTestProxy
             foreach (System.Collections.DictionaryEntry entry in Environment.GetEnvironmentVariables())
             {
                 string name = ((string) entry.Key).ToUpperInvariant();
-                if (name == "HOME_JWT" || name.StartsWith("GITSTORE_") || name.StartsWith("PGSTORE_") || name.StartsWith("OBJECTSTORE_")) stores += name + ";";
+                if (name == "HOME_JWT" || name == "DEPLOY" || name == "WRITABLE_PATH" || name.StartsWith("GITSTORE_") || name.StartsWith("PGSTORE_") || name.StartsWith("OBJECTSTORE_")) stores += name + ";";
             }
             File.AppendAllText(environmentLog, "STORES=" + stores + Environment.NewLine + "ARGS=" + String.Join("|", args) + Environment.NewLine +
                 "CWD=" + Environment.CurrentDirectory + Environment.NewLine);
@@ -1897,7 +1897,7 @@ process.stdout.write(JSON.stringify({
         # CLIProxyAPI switches its token store when these are set.
         $proxyEnvironmentLog = Join-Path $temporary 'windows-proxy-environment.log'
         $env:FAKE_PROXY_ENV_LOG = $proxyEnvironmentLog
-        $proxyTokenStoreNames = @('GITSTORE_GIT_URL', 'PGSTORE_DSN', 'OBJECTSTORE_ENDPOINT', 'HOME_JWT')
+        $proxyTokenStoreNames = @('GITSTORE_GIT_URL', 'pgstore_dsn', 'OBJECTSTORE_ENDPOINT', 'HOME_JWT', 'DEPLOY', 'writable_path')
         foreach ($tokenStoreName in $proxyTokenStoreNames) { [Environment]::SetEnvironmentVariable($tokenStoreName, 'caller-store', 'Process') }
         $env:CLAUDEX_TEST_PROXY_REACHABLE_FILE = $proxyReady
         $watcherErrorLog = Join-Path $temporary 'windows-proxy-watcher-errors.log'

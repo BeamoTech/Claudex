@@ -498,6 +498,20 @@ case_lock_age_and_racy_reads() {
   elif [[ ! "$mtime" =~ ^[0-9]+$ ]] || (( mtime > 946771200 )); then
     failed "$name" "status line mtime was '$mtime'"
   else
+    local helper function value
+    for helper in codex-session:lock_age_seconds self-update:lock_age_seconds \
+      usage-limit:refresh_lock_age_seconds install.sh:install_lock_mtime; do
+      function=${helper#*:}
+      load_function "$root/${helper%%:*}" "$function" || { failed "$name" "could not load $helper"; return; }
+      value=$(cd "$directory/cwd" && "$function" "$directory/old")
+      if [[ "$function" == install_lock_mtime ]]; then
+        [[ "$value" =~ ^[0-9]+$ ]] && (( value > 0 && value <= 946771200 )) && continue
+      else
+        [[ "$value" =~ ^[0-9]+$ ]] && (( value >= 86400 )) && continue
+      fi
+      failed "$name" "$helper returned '$value' for an old file"
+      return
+    done
     # A lock file that vanishes or changes type between the readable check and
     # the read must yield an empty value without writing to the terminal.
     output=$( { read_generation_nonce "$directory/lock"; read_legacy_lock_pid "$directory/legacy" || true; } 2>&1)
@@ -786,6 +800,46 @@ FAKE_PS
   pass "$name"
 }
 
+# A bounded update step keeps its error output on both the timeout command
+# path and the job control fallback used where no timeout command exists.
+case_bounded_update_keeps_errors() {
+  local name=bounded_update_keeps_errors directory="$tmp/bounded_update_keeps_errors" errors status mode
+  mkdir -p "$directory"
+  load_function "$root/self-update" run_bounded && load_function "$root/self-update" timeout_command \
+    || { failed "$name" 'could not load run_bounded'; return; }
+  for mode in timeout fallback; do
+    if [[ "$mode" == fallback ]]; then timeout_command() { return 1; }; fi
+    status=0
+    errors=$(update_dir="$directory" kill_grace=1 run_bounded 20 bash -c 'printf "%s\n" "step failed: details" >&2; exit 3' 2>&1 >/dev/null) || status=$?
+    if [[ "$status" != 3 || "$errors" != *'step failed: details'* ]]; then
+      failed "$name" "$mode path returned $status with errors '$errors'"
+      return
+    fi
+  done
+  pass "$name"
+}
+
+# A custom launcher directory reached through a symbolic link is judged by the
+# directory it points to, which is what PATH lookups use.
+case_custom_bin_symlink_uses_target() {
+  local name=custom_bin_symlink_uses_target directory="$tmp/custom_bin_symlink_uses_target" output status=0
+  mkdir -p "$directory/safe" "$directory/open"
+  chmod 755 "$directory/safe"; chmod 777 "$directory/open"
+  ln -s "$directory/safe" "$directory/link-safe"
+  ln -s "$directory/open" "$directory/link-open"
+  load_function "$root/install.sh" fail && load_function "$root/install.sh" assert_custom_launcher_directory_safe \
+    || { failed "$name" 'could not load the installer check'; return; }
+  output=$( (assert_custom_launcher_directory_safe "$directory/link-safe") 2>&1) || status=$?
+  if (( status != 0 )); then failed "$name" "a link to a private directory was refused: $output"; return; fi
+  status=0
+  output=$( (assert_custom_launcher_directory_safe "$directory/link-open") 2>&1) || status=$?
+  if (( status == 0 )) || [[ "$output" != *'writable by other accounts'* ]]; then
+    failed "$name" "a link to a world writable directory was accepted: $output"
+    return
+  fi
+  pass "$name"
+}
+
 for case_name in \
   case_lock_release_race \
   case_release_failure_keeps_sync_status \
@@ -801,6 +855,8 @@ for case_name in \
   case_statusline_current_usage_fallback \
   case_lock_age_and_racy_reads \
   case_identity_ignores_caller_locale \
+  case_bounded_update_keeps_errors \
+  case_custom_bin_symlink_uses_target \
   case_bridge_has_no_refresh_token \
   case_near_expiry_refresh_through_codex \
   case_recent_refresh_attempt_not_retried \

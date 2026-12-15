@@ -2569,10 +2569,12 @@ function Ensure-Proxy([string[]] $RequiredModels = @()) {
         Write-ProxyWatcherTestTrace "recovery: starting $proxyBinary"
         Write-ProxyRecoveryDiagnostic "starting compatibility service: $proxyBinary"
         # CLIProxyAPI switches its token store to Git, PostgreSQL, or object
-        # storage when these variables are set; it must use only the local
-        # Claudex credential directory.
+        # storage, cloud deploy mode, or another writable path when these
+        # variables are set; it must use only the local Claudex credential
+        # directory. PowerShell name matching ignores case, as CLIProxyAPI
+        # accepts both cases.
         $tokenStoreNames = @(Get-ChildItem Env: | Where-Object {
-            $_.Name -eq 'HOME_JWT' -or $_.Name -like 'GITSTORE_*' -or $_.Name -like 'PGSTORE_*' -or $_.Name -like 'OBJECTSTORE_*'
+            $_.Name -in @('HOME_JWT', 'DEPLOY', 'WRITABLE_PATH') -or $_.Name -like 'GITSTORE_*' -or $_.Name -like 'PGSTORE_*' -or $_.Name -like 'OBJECTSTORE_*'
         } | ForEach-Object { $_.Name })
         $spawnedProxy = Invoke-WithoutPrivateManagedEnvironment -PreserveNames @() -Action {
             $savedTokenStore = @{}
