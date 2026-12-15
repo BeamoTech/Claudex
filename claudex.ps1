@@ -1061,6 +1061,7 @@ function Write-TestUpdateWorkerAttempt([string] $Text) {
             return
         } catch [IO.IOException] { Start-Sleep -Milliseconds 20 }
     }
+    [Console]::Error.WriteLine("claudex: test mode could not record the update worker attempt: $Text")
 }
 
 function Invoke-InternalClaudeUpdate {
@@ -2717,7 +2718,8 @@ function Show-ClaudexUpdateNotice([string] $UpdateDirectory) {
     }
     if (-not $key) { return }
     [Console]::Error.WriteLine("claudex: $message")
-    # Keep recent notices plus every announced failure, so a failure is never
+    # Keep the 19 most recent other notices plus the 20 most recent announced
+    # failures (at most 40 lines with the new key), so a failure is never
     # announced again after newer available notices push it out of the window.
     $kept = @($shown | Where-Object { $_.StartsWith('failed:') } | Select-Object -Last 20) +
         @($shown | Where-Object { -not $_.StartsWith('failed:') } | Select-Object -Last 19) + $key

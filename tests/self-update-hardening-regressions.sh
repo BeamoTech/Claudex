@@ -308,13 +308,14 @@ notice=$(run_launcher notify)
   fail_test "an announced failure hid the available release notice: $notice"
 grep -Fx 'failed:1.3.2' "$launcher_update/notices-shown" >/dev/null ||
   fail_test 'an announced failure was dropped from the shown notices'
-(( $(wc -l < "$launcher_update/notices-shown") <= 21 )) || fail_test 'shown notices grew without a bound'
+(( $(grep -vc '^failed:' "$launcher_update/notices-shown") <= 20 )) || fail_test 'shown notices grew without a bound'
 # Only a release newer than the installed one is announced, as on Windows.
 jq '.availableVersion = "1.3.0" | .lastCheckedAt = 1767398400' "$launcher_update/state.json" > "$launcher_update/state.next" &&
   mv "$launcher_update/state.next" "$launcher_update/state.json"
 [[ "$(run_launcher notify)" != *'is available'* ]] || fail_test 'an older available release was announced'
-jq '.availableVersion = "1.3.2"' "$launcher_update/state.json" > "$launcher_update/state.next" &&
+jq '.availableVersion = "1.3.2" | .lastCheckedAt = 1767484800' "$launcher_update/state.json" > "$launcher_update/state.next" &&
   mv "$launcher_update/state.next" "$launcher_update/state.json"
+[[ "$(run_launcher notify)" == *'Claudex 1.3.2 is available'* ]] || fail_test 'a newer available release was not announced'
 # A later check failure must not replace the reason a release failed, and a
 # failed release that is not newer than the installed one is never announced.
 jq '.failedVersion = "1.3.3" | .failedError = "release archive checksum mismatch for 1.3.3"

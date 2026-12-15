@@ -3621,6 +3621,27 @@ exit `$LASTEXITCODE
     Remove-Item Env:FAKE_CODEX_LOGIN_LOG
     Assert-True (@([IO.File]::ReadAllLines($explicitLoginLog)).Count -eq 1) 'explicit -Login runs even for an already-valid Codex session'
 
+    # A managed line with a broken quote stops the installer with its line
+    # number instead of being replaced by a default.
+    $brokenQuoteEnvPath = Join-Path $env:CLAUDEX_CONFIG_DIR 'env'
+    $brokenQuoteEnvBefore = [IO.File]::ReadAllText($brokenQuoteEnvPath)
+    [IO.File]::WriteAllText($brokenQuoteEnvPath, $brokenQuoteEnvBefore + "CLAUDEX_CODEX_AUTH_DIR=`"D:\codex-auth`n", $utf8)
+    $brokenQuoteShell = (Get-Process -Id $PID).Path
+    $savedBrokenQuotePreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $brokenQuoteOutput = (& $brokenQuoteShell -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'install.ps1') 2>&1 | Out-String -Width 4096)
+        $brokenQuoteExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $savedBrokenQuotePreference
+        $brokenQuoteEnvAfter = [IO.File]::ReadAllText($brokenQuoteEnvPath)
+        [IO.File]::WriteAllText($brokenQuoteEnvPath, $brokenQuoteEnvBefore, $utf8)
+    }
+    # Error records wrap long messages, so compare with whitespace collapsed.
+    $brokenQuoteText = $brokenQuoteOutput -replace '\s+', ' '
+    Assert-True ($brokenQuoteExit -eq 1 -and $brokenQuoteText.Contains('has an unterminated quote')) "Windows installer stops on a broken quote in the env file; output=$brokenQuoteOutput"
+    Assert-True ($brokenQuoteEnvAfter.Contains("CLAUDEX_CODEX_AUTH_DIR=`"D:\codex-auth")) 'Windows installer keeps a broken managed line for the user to fix'
+
     $rollbackEnvBefore = Get-Content -LiteralPath (Join-Path $env:CLAUDEX_CONFIG_DIR 'env') -Raw
     $rollbackProxyBefore = Get-Content -LiteralPath (Join-Path $env:CLAUDEX_CONFIG_DIR 'cliproxyapi.yaml') -Raw
     [IO.File]::WriteAllText((Join-Path $env:CLAUDEX_CONFIG_DIR 'statusline.ps1'), 'rollback-statusline-sentinel', $utf8)

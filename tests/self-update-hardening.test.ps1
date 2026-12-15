@@ -306,7 +306,12 @@ Remove-Item Env:CLAUDEX_CONFIG_DIR -ErrorAction SilentlyContinue
     Assert-True ($notice.Contains('Claudex 1.3.2 is available (installed: 1.3.1)')) "an announced failure hid the available release notice: $notice"
     $shownNotices = @([IO.File]::ReadAllLines($shownNoticesPath) | Where-Object { $_ })
     Assert-True ($shownNotices -contains 'failed:1.3.2') 'an announced failure was dropped from the shown notices'
-    Assert-True ($shownNotices.Count -le 21) 'shown notices grew without a bound'
+    Assert-True (@($shownNotices | Where-Object { -not $_.StartsWith('failed:') }).Count -le 20) 'shown notices grew without a bound'
+    # Only a release newer than the installed one is announced, as on Unix.
+    Write-Json $launcherStatePath ([ordered]@{ schemaVersion = 1; currentVersion = '1.3.1'; latestVersion = '1.3.0'; lastCheckAt = 1767398400; nextCheckAt = 1767484800; consecutiveFailures = 0 })
+    Assert-True (-not (Invoke-Launcher 'notify').Contains('is available')) 'an older available release was announced'
+    Write-Json $launcherStatePath ([ordered]@{ schemaVersion = 1; currentVersion = '1.3.1'; latestVersion = '1.3.2'; lastCheckAt = 1767484800; nextCheckAt = 1767571200; consecutiveFailures = 0 })
+    Assert-True ((Invoke-Launcher 'notify').Contains('Claudex 1.3.2 is available')) 'a newer available release was not announced'
     # A later check failure must not replace the reason a release failed, and a
     # failed release that is not newer than the installed one is never announced.
     Write-Json $launcherStatePath ([ordered]@{ schemaVersion = 1; currentVersion = '1.3.1'; latestVersion = '1.3.3'; lastCheckAt = 1767229800; nextCheckAt = 1767312000
