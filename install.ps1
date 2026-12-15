@@ -321,11 +321,12 @@ function ConvertFrom-ClaudexEnvValue([string] $Value) {
 # NAME=value line) whenever their reader, which removed only a matching pair
 # of outer quotes, returned it unchanged, and read it back literally. A token
 # from the caller's environment could start with a quote, so such a line
-# starts with a quote but does not end with the same quote. Installers from
-# 1.7.0 on never write that shape, so it keeps the literal value the earlier
-# installer read: a custom proxy config still holds that key. The other
-# managed keys hold a URL or an absolute Windows path, which cannot start with
-# a quote in a working install, so a broken quote there is a typing mistake.
+# starts with a quote but does not end with the same quote; installers from
+# 1.7.0 on never write that shape. Such a line that is now unreadable keeps
+# the literal value; one that reads cleanly is read as the launcher and the
+# Unix installer read it. The other managed keys hold a URL or an absolute
+# Windows path, which cannot start with a quote in a working install, so a
+# broken quote there is a typing mistake.
 function Test-LegacyProxyTokenLine([string] $Line) {
     if ($Line -cnotmatch '^CLAUDEX_PROXY_TOKEN=(.*)$') { return $false }
     $value = $Matches[1].Trim()
@@ -1000,6 +1001,7 @@ if (-not $skipDependencies -and $env:CLAUDEX_SKIP_CLAUDE_UPDATE -ne '1') {
 
 $existingVariables = [ordered]@{}
 $existingLines = @()
+$legacyTokenReadChanged = $false
 if (Test-Path -LiteralPath $envFile -PathType Leaf) {
     foreach ($line in [IO.File]::ReadAllLines($envFile)) {
         if ($line -match '^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$') {
@@ -1009,7 +1011,12 @@ if (Test-Path -LiteralPath $envFile -PathType Leaf) {
             # managed line is rewritten quoted, so the launcher then reads the
             # same value. Any other unreadable line stopped the install
             # earlier; if the file changed since, stop and roll back here.
-            $parsedValue = if (Test-LegacyProxyTokenLine $line) { $rawValue -replace '\\ ', ' ' } else { ConvertFrom-ClaudexEnvValue $rawValue }
+            $parsedValue = ConvertFrom-ClaudexEnvValue $rawValue
+            if (Test-LegacyProxyTokenLine $line) {
+                $legacyTokenValue = $rawValue -replace '\\ ', ' '
+                if ($null -eq $parsedValue) { $parsedValue = $legacyTokenValue }
+                elseif ($parsedValue -cne $legacyTokenValue) { $legacyTokenReadChanged = $true }
+            }
             if ($null -eq $parsedValue) {
                 Fail "$envFile ($name) has an unterminated quote or text after a closing quote; write NAME=value or NAME=`"value`", put comments on their own line, then run the installer again."
             }
@@ -1062,6 +1069,12 @@ $runtimeProxyUrl = if ($callerProxyUrlSet) {
     "http://127.0.0.1:$proxyPort"
 } elseif ($existingProxyUrl) { $existingProxyUrl } else { "http://127.0.0.1:$proxyPort" }
 $runtimeProxyConfig = if ($env:CLAUDEX_PROXY_CONFIG) { $env:CLAUDEX_PROXY_CONFIG } elseif ($existingVariables['CLAUDEX_PROXY_CONFIG']) { $existingVariables['CLAUDEX_PROXY_CONFIG'] } else { $proxyConfigTarget }
+# The managed proxy config gets the token below; a custom one is not
+# rewritten, so name the change instead of letting requests fail with 401.
+if ($legacyTokenReadChanged -and -not $env:CLAUDEX_PROXY_TOKEN -and
+    [IO.Path]::GetFullPath($runtimeProxyConfig) -ne [IO.Path]::GetFullPath($proxyConfigTarget)) {
+    [Console]::Error.WriteLine("install.ps1: CLAUDEX_PROXY_TOKEN in $envFile was written by an installer before 1.7.0 and is now read as the launcher and Unix read it (a quoted value ends at its closing quote). Update the API key in $runtimeProxyConfig if it still holds the old text.")
+}
 $existingProxyBin = [string] $existingVariables['CLAUDEX_PROXY_BIN']
 $existingProxyBinLeaf = if ($existingProxyBin) { Split-Path $existingProxyBin -Leaf } else { '' }
 $existingProxyBinParent = if ($existingProxyBin) { Split-Path $existingProxyBin -Parent } else { '' }
