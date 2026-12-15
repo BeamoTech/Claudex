@@ -27,8 +27,9 @@ claim against current source before acting on it.
   Windows API fallback.
 - Checks passed locally: Unix (WSL Ubuntu) `self-update-hardening`,
   `self-update`, `bootstrap`, `installer`, `installer-hardening`,
-  `background-watcher`, `helper-audit` regressions, `self-update-release-
-  upgrade.sh`, `npm test`, `build-release.sh`, `check-release-artifacts.sh`;
+  `background-watcher`, `helper-audit` regressions,
+  `tests/self-update-release-upgrade.sh`, `npm test`,
+  `scripts/build-release.sh`, `scripts/check-release-artifacts.sh`;
   Windows PS 5.1 `self-update-hardening.test.ps1`,
   `installer-hardening.ps1`, `bootstrap-windows.test.ps1` (also pwsh 7),
   `self-update-release-upgrade.test.ps1`, `self-update-lock-regressions.ps1`,
