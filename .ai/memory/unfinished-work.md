@@ -281,7 +281,8 @@ claim against current source before acting on it.
   startup on every run since 2026-12-14T21:23Z (PR #39, first failing run
   49396206487; PR #40 run 49474990927). Its last success was 2026-10-25 on
   PR #38, already under BeamoTech. No job is created and GitHub reports only
-  "a workflow file issue". The 2026-12-12 app installation updates are the
+  "a workflow file issue". Still failing the same way on PRs #41, #42 and #43
+  (2026-12-15). The 2026-12-12 app installation updates are the
   only known change in between; not confirmed as the cause.
 - Checks done: the workflow file is unchanged since `32319c0`; the pinned
   `actions/labeler` SHA exists; org and repository allow all actions with no
@@ -309,7 +310,9 @@ claim against current source before acting on it.
   and B); one update schedule, notify to on applies at the next launch, and
   one failure backoff on both platforms (C and D); the resume footer finds
   hashed project folders over 200 characters and the Windows env reader
-  only exports `CLAUDEX_*` names (`7974d38`).
+  exports what Bash would: `CLAUDEX_*` names, `export NAME=` lines and
+  names already in the environment, not other plain assignments
+  (`7974d38`; source and tests only, no CHANGELOG line).
 - Owner decisions:
   - Settled 2026-12-15: use the Jallieson name and do not register the
     BeamoINT GitHub name. Residual risk recorded in CLX-2026-12-15-01.
