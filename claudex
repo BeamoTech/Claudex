@@ -2422,24 +2422,34 @@ if (( no_session_persistence )); then export CLAUDEX_NO_SESSION_PERSISTENCE=1
 else unset CLAUDEX_NO_SESSION_PERSISTENCE
 fi
 
+# Plan values follow the Codex PlanType enums (codex-rs protocol auth.rs and
+# account.rs, and the backend rate limit payload). A readable snapshot is
+# accepted even when its plan is missing or unknown: it then shows the neutral
+# ChatGPT label instead of forcing a foreground refresh on every launch.
 chatgpt_plan_label_from_cache() {
   local cache_file="$claudex_config_dir/usage-cache/limits.json"
   local plan normalized
   [[ -r "$cache_file" ]] || return 1
-  plan=$(jq -r '.plan_type // empty' "$cache_file" 2>/dev/null) || return 1
+  plan=$(jq -r 'if type == "object" then (.plan_type | if type == "string" then . else "" end) else error("snapshot is not an object") end' \
+    "$cache_file" 2>/dev/null) || return 1
   normalized=$(printf '%s' "$plan" | tr '[:upper:]' '[:lower:]' | tr -cd '[:alnum:]')
   case "$normalized" in
-    free|chatgptfree) printf '%s\n' 'ChatGPT Free' ;;
+    free|chatgptfree|freeworkspace) printf '%s\n' 'ChatGPT Free' ;;
     go|chatgptgo) printf '%s\n' 'ChatGPT Go' ;;
     plus|chatgptplus) printf '%s\n' 'ChatGPT Plus' ;;
     pro|chatgptpro) printf '%s\n' 'ChatGPT Pro' ;;
-    team|chatgptteam|business|chatgptbusiness) printf '%s\n' 'ChatGPT Business' ;;
-    enterprise|chatgptenterprise) printf '%s\n' 'ChatGPT Enterprise' ;;
-    edu|education|chatgptedu|chatgpteducation) printf '%s\n' 'ChatGPT Edu' ;;
+    prolite) printf '%s\n' 'ChatGPT Pro Lite' ;;
+    promax) printf '%s\n' 'ChatGPT Pro Max' ;;
+    team|chatgptteam|business|chatgptbusiness|selfservebusinessprolite|selfservebusinessusagebased)
+      printf '%s\n' 'ChatGPT Business' ;;
+    enterprise|chatgptenterprise|ent26|hc|hcconsumption|law|finserv|enterprisecbpautomation|enterprisecbpusagebased)
+      printf '%s\n' 'ChatGPT Enterprise' ;;
+    edu|education|chatgptedu|chatgpteducation|eduplus|edupro) printf '%s\n' 'ChatGPT Edu' ;;
+    sci|sciplus) printf '%s\n' 'ChatGPT Academic' ;;
     teacher|teachers|chatgptteacher|chatgptteachers) printf '%s\n' 'ChatGPT Teachers' ;;
     k12|chatgptk12) printf '%s\n' 'ChatGPT K-12' ;;
     healthcare|chatgpthealthcare) printf '%s\n' 'ChatGPT Healthcare' ;;
-    *) return 1 ;;
+    *) printf '%s\n' 'ChatGPT' ;;
   esac
 }
 
@@ -2449,9 +2459,9 @@ prepare_chatgpt_plan_label() {
   unset CLAUDEX_CHATGPT_PLAN_LABEL
   [[ "${CLAUDEX_INTERACTIVE_TUI:-0}" == 1 ]] || return 0
   if ! plan_label=$(chatgpt_plan_label_from_cache); then
-    # A stale or malformed snapshot is no more useful than a missing one.
-    # Refresh once on startup so a repaired login/account tier is reflected
-    # immediately instead of falling back indefinitely.
+    # A malformed snapshot is no more useful than a missing one. Refresh once
+    # on startup so a repaired login/account tier is reflected immediately;
+    # the status line keeps a readable snapshot current in the background.
     if [[ -x "$usage_helper" ]]; then
       "$usage_helper" --refresh-cache >/dev/null 2>&1 || true
       plan_label=$(chatgpt_plan_label_from_cache 2>/dev/null || true)

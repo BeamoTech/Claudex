@@ -5,6 +5,39 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
 
 ## [Unreleased]
 
+### Fixed
+
+- Stopped Codex and the proxy from racing over one refresh token. The bridge
+  credential no longer carries a refresh token, so the proxy never spends it,
+  and an older bridge that still holds one is rewritten. Codex is now the only
+  refresher: when the access token expires within 48 hours, Claudex asks
+  `codex app-server` to refresh it through `account/read`, at launch and from
+  the session watcher, at most once every 30 minutes and with a timeout. An
+  expired token that Codex cannot refresh now stops the launch with a pointer
+  to `claudex --login`; a token that is still valid continues.
+- Read a time string in the bridge `expired` field as a timestamp on Windows,
+  not as an expired credential, in the usage helper and the auth bridge.
+- Kept the per model limit reached state from the Codex app server on
+  Windows, so a model at its limit no longer shows as available.
+- Recognized every current ChatGPT plan type, so an unfamiliar plan no longer
+  forces a foreground usage refresh on every launch, and showed readable plan
+  names in the detailed usage view instead of raw values such as
+  `Hc_consumption`.
+- Pointed users whose Codex login lives in the OS keyring at
+  `claudex --login` instead of reporting them as logged out.
+- Preserved `allowed: false` in the Unix usage helper JSON output.
+- Failed promptly when the Codex app server answers a usage request with an
+  error on Unix, instead of waiting for the full timeout.
+- Cleared the bridge credential and account state on logout even when the
+  synchronization lock cannot be taken.
+- Restored error messages from the Unix usage helper after it releases its
+  refresh lock; closing that descriptor had silenced every later message.
+
+### Changed
+
+- The welcome screen plan label now covers Pro Lite, Pro Max and Academic
+  plans, and shows a neutral `ChatGPT` label for an unknown plan.
+
 ## [1.7.0] - 2026-12-14
 
 ### Changed

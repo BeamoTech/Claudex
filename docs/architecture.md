@@ -56,7 +56,7 @@ the plan file and workspace after completion or interruption.
 | --- | --- | --- | --- |
 | Launcher | `claudex` | `claudex.ps1`, `claudex.cmd` | Parse Claudex flags, negotiate Claude capabilities, configure the session, and launch Claude Code |
 | Installer | `install.sh` | `install.ps1` | Install dependencies, private config, launchers, and verified compatibility binary |
-| Auth bridge | `codex-session` | `codex-session.ps1` | Validate Codex login and atomically synchronize the minimum credential fields |
+| Auth bridge | `codex-session` | `codex-session.ps1` | Validate Codex login, ask Codex to refresh a token near expiry, and atomically synchronize the minimum credential fields |
 | Usage helper | `usage-limit` | `usage-limit.ps1` | Fetch, sanitize, cache, and display usage limits |
 | Status line | `statusline` | `statusline.ps1` | Render model, effort, stable context, and cached usage status |
 | Terminal preload | `preload.cjs` | shared | Translate Astraplan input and replace only the interactive startup billing field without modifying Claude Code or machine output |
@@ -65,19 +65,33 @@ the plan file and workspace after completion or interruption.
 
 ## Authentication lifecycle
 
-1. Codex owns the user facing login flow.
+1. Codex owns the user facing login flow and is the only party that refreshes
+   it.
 2. Claudex verifies `codex login status`.
 3. A file backed ChatGPT session is read from the standard Codex location.
-4. The minimum fields needed by CLIProxyAPI are written atomically into
-   Claudex's private credential directory with restrictive permissions.
-5. A newer source refresh, different account, disabled bridge, or expired
-   bridge causes a replacement.
-6. While a proxied Claudex session is open, a lightweight watcher fingerprints
-   the standard Codex credential file. A Codex Desktop or CLI account change is
-   synchronized atomically without exposing token contents.
-7. An account change clears the explicit usage account selection and sanitized
+4. When the access token expires within 48 hours, Claudex asks Codex to
+   refresh its own login: it starts `codex app-server` and sends
+   `account/read` with `refreshToken` set, then reads `auth.json` again. A
+   refresh that does not help is retried at most once every 30 minutes. An
+   expired token that Codex cannot refresh is never published; synchronization
+   fails and asks for `claudex --login`.
+5. The access token, ID token, account, email, and refresh time are written
+   atomically into Claudex's private credential directory with restrictive
+   permissions. The bridge never contains the refresh token. CLIProxyAPI never
+   refreshes a Codex credential without one, so it cannot rotate the shared
+   refresh token behind Codex, which would trigger Codex's reuse detection and
+   sign the user out.
+6. Any difference in the projected fields, a different account, a disabled or
+   expired bridge, a newer source refresh time, or a bridge that still holds
+   a refresh token causes a replacement.
+7. While a proxied Claudex session is open, a lightweight watcher fingerprints
+   the standard Codex credential file and checks the token expiry every minute,
+   so a session that lasts several days stays signed in. A Codex Desktop or CLI
+   account change is synchronized atomically without exposing token contents.
+8. An account change clears the explicit usage account selection and sanitized
    quota cache so data from the previous account cannot appear in the footer.
-8. Logout always removes the bridge, even if the upstream logout command fails.
+9. Logout always removes the bridge and account scoped state, even if the
+   upstream logout command fails or another synchronization holds the lock.
 
 Claudex never places an OAuth token in process arguments or intended terminal
 output. The repository contains no credentials.

@@ -588,11 +588,16 @@ function Acquire-RefreshLock {
     throw 'another usage refresh is already in progress.'
 }
 
+# Only a JSON true disables or expires a credential, as on Unix. CLIProxyAPI
+# writes expired as an RFC3339 time string, which PowerShell would otherwise
+# treat as true.
+function Test-JsonTrue($Value) { return $Value -is [bool] -and $Value }
+
 function Test-UsableCodexCredential($Credential) {
     return (Get-Property $Credential 'type' '') -eq 'codex' -and
         -not [string]::IsNullOrWhiteSpace([string] (Get-Property $Credential 'access_token' '')) -and
-        -not [bool] (Get-Property $Credential 'disabled' $false) -and
-        -not [bool] (Get-Property $Credential 'expired' $false)
+        -not (Test-JsonTrue (Get-Property $Credential 'disabled' $false)) -and
+        -not (Test-JsonTrue (Get-Property $Credential 'expired' $false))
 }
 
 function Get-ProxyAuthDirectory {
@@ -692,8 +697,8 @@ function Show-CodexAccounts {
         $entry = $files[$index]
         $marker = if ($entry.File.FullName -eq $active) { '*' } else { ' ' }
         $email = [string] (Get-Property $entry.Data 'email' 'unknown account')
-        $suffix = if ([bool] (Get-Property $entry.Data 'disabled' $false)) { ' (disabled)' }
-            elseif ([bool] (Get-Property $entry.Data 'expired' $false)) { ' (expired)' }
+        $suffix = if (Test-JsonTrue (Get-Property $entry.Data 'expired' $false)) { ' (expired)' }
+            elseif (Test-JsonTrue (Get-Property $entry.Data 'disabled' $false)) { ' (disabled)' }
             else { '' }
         Write-Output "[$marker] $($index + 1). $email$suffix"
     }
@@ -757,9 +762,19 @@ function Convert-Window($Window, [switch] $AppServer) {
 
 function Convert-Limit($Limit, [switch] $AppServer) {
     if ($null -eq $Limit) { return $null }
+    if ($AppServer) {
+        # The app server reports a reached limit only through the per limit
+        # rateLimitReachedType, as Unix maps it; it never sends allowed or
+        # limit_reached.
+        $reached = $null -ne (Get-Property $Limit 'rateLimitReachedType' $null)
+        $allowed = -not $reached
+    } else {
+        $allowed = -not ((Get-Property $Limit 'allowed' $true) -is [bool] -and -not (Get-Property $Limit 'allowed' $true))
+        $reached = Test-JsonTrue (Get-Property $Limit 'limit_reached' $false)
+    }
     return [ordered]@{
-        allowed = [bool] (Get-Property $Limit 'allowed' $true)
-        limit_reached = [bool] (Get-Property $Limit 'limit_reached' $false)
+        allowed = $allowed
+        limit_reached = $reached
         primary_window = Convert-Window (Get-Property $Limit 'primary_window' (Get-Property $Limit 'primary' $null)) -AppServer:$AppServer
         secondary_window = Convert-Window (Get-Property $Limit 'secondary_window' (Get-Property $Limit 'secondary' $null)) -AppServer:$AppServer
     }
@@ -1176,9 +1191,30 @@ function Write-LimitRows([string] $Name, $Limit) {
     }
 }
 
+# A readable name for a Codex PlanType value. Raw values such as
+# hc_consumption are never printed; an unknown plan shows the neutral ChatGPT.
+function Get-PlanDisplayName($Plan) {
+    $text = if ($Plan -is [string]) { $Plan } else { '' }
+    switch ($text.ToLowerInvariant() -replace '[^a-z0-9]', '') {
+        { $_ -in @('free', 'chatgptfree', 'freeworkspace') } { return 'Free' }
+        { $_ -in @('go', 'chatgptgo') } { return 'Go' }
+        { $_ -in @('plus', 'chatgptplus') } { return 'Plus' }
+        { $_ -in @('pro', 'chatgptpro') } { return 'Pro' }
+        { $_ -eq 'prolite' } { return 'Pro Lite' }
+        { $_ -eq 'promax' } { return 'Pro Max' }
+        { $_ -in @('team', 'chatgptteam', 'business', 'chatgptbusiness', 'selfservebusinessprolite', 'selfservebusinessusagebased') } { return 'Business' }
+        { $_ -in @('enterprise', 'chatgptenterprise', 'ent26', 'hc', 'hcconsumption', 'law', 'finserv', 'enterprisecbpautomation', 'enterprisecbpusagebased') } { return 'Enterprise' }
+        { $_ -in @('edu', 'education', 'chatgptedu', 'chatgpteducation', 'eduplus', 'edupro') } { return 'Edu' }
+        { $_ -in @('sci', 'sciplus') } { return 'Academic' }
+        { $_ -in @('teacher', 'teachers', 'chatgptteacher', 'chatgptteachers') } { return 'Teachers' }
+        { $_ -in @('k12', 'chatgptk12') } { return 'K-12' }
+        { $_ -in @('healthcare', 'chatgpthealthcare') } { return 'Healthcare' }
+        default { return 'ChatGPT' }
+    }
+}
+
 function Write-Detail($Snapshot) {
-    $plan = [string] (Get-Property $Snapshot 'plan_type' 'unknown')
-    if ($plan.Length -gt 0) { $plan = $plan.Substring(0, 1).ToUpperInvariant() + $plan.Substring(1) }
+    $plan = Get-PlanDisplayName (Get-Property $Snapshot 'plan_type' $null)
     Write-Output "Codex usage limits ($plan plan)"
     Write-LimitRows 'Codex' (Get-Property $Snapshot 'rate_limit' $null)
     Write-LimitRows 'Code review' (Get-Property $Snapshot 'code_review_rate_limit' $null)

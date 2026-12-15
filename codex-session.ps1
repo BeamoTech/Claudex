@@ -18,6 +18,14 @@ $usageCacheDir = Join-Path $configDir 'usage-cache'
 $usageAccountFile = Join-Path $configDir 'codex-usage-account'
 $usageGenerationFile = Join-Path $configDir 'usage-generation'
 $sessionSyncLock = Join-Path $bridgeAuthDir '.codex-session-sync.lock'
+# Codex alone refreshes the shared login. The bridge carries no refresh token,
+# so Claudex asks Codex to refresh an access token that expires within this
+# window, and retries a refresh that did not help only after the retry delay.
+$tokenRefreshLock = Join-Path $bridgeAuthDir '.codex-token-refresh.lock'
+$tokenRefreshAttemptFile = Join-Path $configDir 'codex-token-refresh-attempt'
+$tokenRefreshWindowSeconds = 172800
+$tokenRefreshRetrySeconds = 1800
+$tokenRefreshTimeoutSeconds = 30
 $utf8 = New-Object Text.UTF8Encoding($false)
 $isWindowsPlatform = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
 $script:sessionTemporary = ''
@@ -676,11 +684,19 @@ function Acquire-SessionSyncLock {
 
 function Clear-BridgeSession {
     if (-not $script:sessionSyncOwned) { throw 'internal error: bridge mutation requires credential synchronization ownership.' }
+    Remove-BridgeSession
+}
+
+function Remove-BridgeSession {
     Remove-Item -LiteralPath $bridgeAuthFile -Force -ErrorAction SilentlyContinue
 }
 
 function Clear-AccountScopedState {
     if (-not $script:sessionSyncOwned) { throw 'internal error: account-state mutation requires credential synchronization ownership.' }
+    Remove-AccountScopedState
+}
+
+function Remove-AccountScopedState {
     Remove-Item -LiteralPath $usageAccountFile -Force -ErrorAction SilentlyContinue
     foreach ($name in @('limits.json', 'summary', 'last-attempt', 'last-success')) {
         Remove-Item -LiteralPath (Join-Path $usageCacheDir $name) -Force -ErrorAction SilentlyContinue
@@ -894,6 +910,183 @@ function Test-CodexLogin {
     }
 }
 
+# Login status is checked against the file store Claudex reads. A plain
+# `codex login` can store credentials in the OS keyring instead, which leaves
+# this check failing, so only `claudex --login` is a reliable repair.
+function Write-MissingFileLoginFailure {
+    Write-Failure 'Codex has no file backed login for Claudex to use. Run `claudex --login` and retry.'
+    Write-Failure 'A plain `codex login` can store credentials in the OS keyring, which Claudex cannot read.'
+}
+
+# The unverified exp claim of the Codex access token, in epoch seconds, or
+# $null when the token is not a JWT with a numeric exp claim.
+function Get-CodexAccessTokenExpiry {
+    try { $source = [IO.File]::ReadAllText($codexAuthFile) | ConvertFrom-Json } catch { return $null }
+    $tokens = Get-JsonProperty $source 'tokens' $null
+    if ($tokens -isnot [Management.Automation.PSCustomObject]) { return $null }
+    $claims = Get-IdTokenClaims (Get-JsonProperty $tokens 'access_token' $null)
+    $expiry = Get-JsonProperty $claims 'exp' $null
+    if ($null -eq $expiry -or $expiry -is [bool] -or $expiry -is [string] -or $expiry -isnot [ValueType]) { return $null }
+    try { $seconds = [long] [math]::Floor([double] $expiry) } catch { return $null }
+    if ($seconds -le 0) { return $null }
+    return $seconds
+}
+
+function Get-UnixSeconds { return [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
+
+function Test-TokenRefreshAttemptRecent {
+    if (-not (Test-Path -LiteralPath $tokenRefreshAttemptFile -PathType Leaf)) { return $false }
+    $last = 0L
+    try { $text = [IO.File]::ReadAllText($tokenRefreshAttemptFile).Trim() } catch { return $false }
+    if (-not [long]::TryParse($text, [ref] $last)) { return $false }
+    $now = Get-UnixSeconds
+    return ($last -le $now -and ($now - $last) -lt $tokenRefreshRetrySeconds)
+}
+
+function Write-TokenRefreshAttempt {
+    [IO.Directory]::CreateDirectory($configDir) | Out-Null
+    Protect-PrivatePath $configDir $true
+    $temporary = Join-Path $configDir ('.codex-token-refresh-' + [guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        [IO.File]::WriteAllText($temporary, ([string] (Get-UnixSeconds) + "`n"), $utf8)
+        Protect-PrivatePath $temporary $false
+        Move-Item -LiteralPath $temporary -Destination $tokenRefreshAttemptFile -Force
+        Protect-PrivatePath $tokenRefreshAttemptFile $false
+    } finally {
+        Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Stop-TokenRefreshServer($Process) {
+    try { $Process.StandardInput.Close() } catch { }
+    # Closing stdin lets the server exit by itself; end the tree only if it stays.
+    if ($Process.WaitForExit(1000)) { return }
+    if ($isWindowsPlatform) {
+        try { & taskkill.exe /PID ([string] $Process.Id) /T *> $null } catch { }
+    } else {
+        try { $Process.Kill() } catch { }
+    }
+    if (-not $Process.WaitForExit(500)) {
+        if ($isWindowsPlatform) {
+            try { & taskkill.exe /PID ([string] $Process.Id) /T /F *> $null } catch { }
+        } else {
+            try { $Process.Kill() } catch { }
+        }
+        [void] $Process.WaitForExit(1000)
+    }
+}
+
+# Ask Codex to refresh its own login through its app server, exactly like a
+# Codex client would. The token never appears in arguments or output; Codex
+# persists the rotated tokens in its own auth.json.
+function Invoke-CodexTokenRefresh {
+    $codex = Resolve-CodexCommand
+    if (-not $codex) { return $false }
+    $commandPath = [string] $codex.Source
+    $extension = [IO.Path]::GetExtension($commandPath).ToLowerInvariant()
+    $startInfo = New-Object Diagnostics.ProcessStartInfo
+    if ($codex.CommandType -eq 'ExternalScript' -or $extension -eq '.ps1') {
+        # A script shim runs in a child PowerShell. The encoded command keeps
+        # the path and the configuration override as data.
+        $bootstrap = "& '" + $commandPath.Replace("'", "''") + "' '-c' 'cli_auth_credentials_store=''file''' 'app-server'; exit `$LASTEXITCODE"
+        $startInfo.FileName = (Get-Process -Id $PID).Path
+        $startInfo.Arguments = '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ' +
+            [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($bootstrap))
+    } else {
+        $startInfo.FileName = $commandPath
+        $startInfo.Arguments = "-c cli_auth_credentials_store='file' app-server"
+    }
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardInput = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $process = New-Object Diagnostics.Process
+    $process.StartInfo = $startInfo
+    $processStarted = $false
+    try {
+        if (-not $process.Start()) { return $false }
+        $processStarted = $true
+        # Drain stderr so a noisy child cannot fill the pipe; it is discarded.
+        [void] $process.StandardError.ReadToEndAsync()
+        $deadline = [DateTime]::UtcNow.AddSeconds($tokenRefreshTimeoutSeconds)
+        $phase = 1
+        $lineTask = $process.StandardOutput.ReadLineAsync()
+        $process.StandardInput.WriteLine('{"id":1,"method":"initialize","params":{"clientInfo":{"name":"Claudex","title":"Claudex credential refresh","version":"1.0.0"}}}')
+        $process.StandardInput.Flush()
+        while ([DateTime]::UtcNow -lt $deadline) {
+            $remaining = [math]::Max(1, [int] ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
+            $delayTask = [Threading.Tasks.Task]::Delay($remaining)
+            $completed = [Threading.Tasks.Task]::WhenAny([Threading.Tasks.Task[]] @($lineTask, $delayTask)).GetAwaiter().GetResult()
+            if (-not [object]::ReferenceEquals($completed, $lineTask)) { return $false }
+            $line = $lineTask.GetAwaiter().GetResult()
+            if ($null -eq $line) { return $false }
+            $lineTask = $process.StandardOutput.ReadLineAsync()
+            try { $message = $line | ConvertFrom-Json } catch { continue }
+            if ($message -isnot [Management.Automation.PSCustomObject]) { continue }
+            $messageId = Get-JsonProperty $message 'id' $null
+            if ($messageId -isnot [ValueType] -or $messageId -is [bool] -or [long] $messageId -ne $phase) { continue }
+            if ($null -ne $message.PSObject.Properties['error'] -or $null -eq $message.PSObject.Properties['result']) { return $false }
+            if ($phase -eq 2) { return $true }
+            $phase = 2
+            $process.StandardInput.WriteLine('{"method":"initialized"}')
+            $process.StandardInput.WriteLine('{"id":2,"method":"account/read","params":{"refreshToken":true}}')
+            $process.StandardInput.Flush()
+        }
+        return $false
+    } catch {
+        return $false
+    } finally {
+        if ($processStarted) { Stop-TokenRefreshServer $process }
+        $process.Dispose()
+    }
+}
+
+function Write-ExpiredCodexTokenFailure {
+    Write-Failure 'the Codex access token has expired and Codex could not refresh it.'
+    Write-Failure 'Run `claudex --login` to sign in again, then retry.'
+}
+
+# Keep Codex the only refresher of the shared login. When the access token is
+# close to expiry, ask Codex to refresh it, at most once per retry delay. An
+# expired token that cannot be refreshed is never published.
+function Update-CodexTokenIfNeeded([switch] $Quiet) {
+    $expiry = Get-CodexAccessTokenExpiry
+    if ($null -eq $expiry) { return 0 }
+    $now = Get-UnixSeconds
+    if ($expiry - $now -gt $tokenRefreshWindowSeconds) { return 0 }
+    if (Test-TokenRefreshAttemptRecent) {
+        if ($expiry -gt $now) { return 0 }
+        if (-not $Quiet) { Write-ExpiredCodexTokenFailure }
+        return 16
+    }
+    # A valid token never waits for another refresher; an expired one waits so
+    # the concurrent refresh result can be used.
+    if ($expiry -gt $now) { $lockAttempts = 1; $lockDelay = 20 }
+    else { $lockAttempts = ($tokenRefreshTimeoutSeconds + 5) * 10; $lockDelay = 100 }
+    $lockToken = ''
+    try { $lockToken = Acquire-OwnedLock $tokenRefreshLock $lockAttempts $lockDelay 2 60 } catch { $lockToken = '' }
+    if ($lockToken) {
+        try {
+            $expiry = Get-CodexAccessTokenExpiry
+            $now = Get-UnixSeconds
+            if ($null -ne $expiry -and $expiry - $now -le $tokenRefreshWindowSeconds -and -not (Test-TokenRefreshAttemptRecent)) {
+                try { Write-TokenRefreshAttempt } catch { }
+                [void] (Invoke-CodexTokenRefresh)
+            }
+        } finally { Release-OwnedLock $tokenRefreshLock $lockToken }
+    }
+    $expiry = Get-CodexAccessTokenExpiry
+    $now = Get-UnixSeconds
+    if ($null -eq $expiry -or $expiry - $now -gt $tokenRefreshWindowSeconds) {
+        Remove-Item -LiteralPath $tokenRefreshAttemptFile -Force -ErrorAction SilentlyContinue
+        return 0
+    }
+    if ($expiry -gt $now) { return 0 }
+    if (-not $Quiet) { Write-ExpiredCodexTokenFailure }
+    return 16
+}
+
 function Sync-Session {
     [IO.Directory]::CreateDirectory($bridgeAuthDir) | Out-Null
     Protect-PrivatePath $bridgeAuthDir $true
@@ -910,7 +1103,7 @@ function Sync-Session {
                 Clear-OwnedSessionState
             } finally { Release-SessionSyncLock }
             if ($script:codexResolutionFailure) { Write-Failure $script:codexResolutionFailure }
-            else { Write-Failure 'Codex CLI was not found. Install Codex, run `codex login`, and retry.' }
+            else { Write-Failure 'Codex CLI was not found. Install Codex, run `claudex --login`, and retry.' }
             return 10
         }
         if (-not (Test-CodexLogin)) {
@@ -919,7 +1112,7 @@ function Sync-Session {
                 if (Test-CodexLogin) { continue }
                 Clear-OwnedSessionState
             } finally { Release-SessionSyncLock }
-            Write-Failure 'Codex is logged out. Run `codex login` (or `claudex --login`) and retry.'
+            Write-MissingFileLoginFailure
             return 11
         }
         if (-not (Test-Path -LiteralPath $codexAuthFile -PathType Leaf)) {
@@ -946,6 +1139,9 @@ function Sync-Session {
         break
     }
 
+    $refreshStatus = Update-CodexTokenIfNeeded
+    if ($refreshStatus -ne 0) { return $refreshStatus }
+
     foreach ($attempt in 1..3) {
         $snapshot = Get-CodexSourceSnapshot
         if (-not $snapshot.Valid) {
@@ -963,11 +1159,9 @@ function Sync-Session {
         $tokens = Get-JsonProperty $source 'tokens' $null
         $authModeValue = Get-JsonProperty $source 'auth_mode' $null
         $accessTokenValue = Get-JsonProperty $tokens 'access_token' $null
-        $refreshTokenValue = Get-JsonProperty $tokens 'refresh_token' $null
         $accountIdValue = Get-JsonProperty $tokens 'account_id' $null
         $authMode = if ($authModeValue -is [string]) { $authModeValue } else { '' }
         $accessToken = if ($accessTokenValue -is [string]) { $accessTokenValue } else { '' }
-        $refreshToken = if ($refreshTokenValue -is [string]) { $refreshTokenValue } else { '' }
         $accountId = if ($accountIdValue -is [string]) { $accountIdValue } else { '' }
         $idToken = [string] (Get-JsonProperty $tokens 'id_token' '')
         if (-not $accountId) { $accountId = [string] (Get-JsonProperty (Get-IdTokenAuthClaims $idToken) 'chatgpt_account_id' '') }
@@ -975,10 +1169,13 @@ function Sync-Session {
         $sourceRefresh = Get-JsonStringField $sourceRaw $source 'last_refresh'
         $sourceIdentity = Get-ManagedIdentityKey $accountId $idToken $email
         $sourceFingerprint = Get-TextFingerprint $sourceRaw
+        # The bridge has no refresh_token: CLIProxyAPI never refreshes a Codex
+        # credential without one, so Codex stays the only party that rotates
+        # the shared refresh token and its reuse detection never signs the
+        # user out.
         $candidate = [ordered]@{
             type = 'codex'
             access_token = $accessToken
-            refresh_token = $refreshToken
             id_token = $idToken
             account_id = $accountId
             last_refresh = $sourceRefresh
@@ -1001,13 +1198,16 @@ function Sync-Session {
                     $existing = $existingRaw | ConvertFrom-Json
                     $previousIdentity = Get-ManagedIdentityKey ([string] (Get-JsonProperty $existing 'account_id' '')) ([string] (Get-JsonProperty $existing 'id_token' '')) ([string] (Get-JsonProperty $existing 'email' ''))
                     $existingRefresh = Get-JsonStringField $existingRaw $existing 'last_refresh'
-                    $existingDisabled = $null -ne $existing.PSObject.Properties['disabled'] -and [bool] $existing.disabled
-                    $existingExpired = $null -ne $existing.PSObject.Properties['expired'] -and [bool] $existing.expired
+                    # Only a JSON true disables or expires the bridge, as on
+                    # Unix. CLIProxyAPI writes expired as an RFC3339 string.
+                    $existingDisabled = (Get-JsonProperty $existing 'disabled' $false) -is [bool] -and [bool] (Get-JsonProperty $existing 'disabled' $false)
+                    $existingExpired = (Get-JsonProperty $existing 'expired' $false) -is [bool] -and [bool] (Get-JsonProperty $existing 'expired' $false)
+                    $existingRefreshToken = [string] (Get-JsonProperty $existing 'refresh_token' '')
                     $existingEmail = [string] (Get-JsonProperty $existing 'email' '')
                     if ($existing.type -eq 'codex' -and $existing.access_token -and
                         $existing.account_id -eq $accountId -and
                         $existing.access_token -eq $accessToken -and
-                        $existing.refresh_token -eq $refreshToken -and
+                        $existingRefreshToken.Length -eq 0 -and
                         ([string] (Get-JsonProperty $existing 'id_token' '')) -eq $idToken -and
                         $existingEmail -eq $email -and
                         -not $existingDisabled -and -not $existingExpired -and
@@ -1143,6 +1343,12 @@ function Watch-Session {
     $failedFingerprint = ''
     $failureBackoff = 0
     $retryAfter = [DateTime]::MinValue
+    $tokenCheckSeconds = 60
+    $testTokenCheckSeconds = 0
+    if ($env:CLAUDEX_TEST_MODE -eq '1' -and [int]::TryParse([string] $env:CLAUDEX_TEST_TOKEN_CHECK_SECONDS, [ref] $testTokenCheckSeconds) -and $testTokenCheckSeconds -gt 0) {
+        $tokenCheckSeconds = $testTokenCheckSeconds
+    }
+    $nextTokenCheck = [DateTime]::UtcNow.AddSeconds($tokenCheckSeconds)
     while ($true) {
         if (Test-WatchParentCurrent) { $emptyPolls = 0 }
         elseif ($BackgroundWatch) {
@@ -1154,6 +1360,12 @@ function Watch-Session {
             } else { $emptyPolls = 0 }
         } else { break }
         Start-Sleep -Seconds $interval
+        # A multi day session outlives the access token. Ask Codex to refresh
+        # it before expiry; the changed auth.json is then synchronized below.
+        if ([DateTime]::UtcNow -ge $nextTokenCheck) {
+            $nextTokenCheck = [DateTime]::UtcNow.AddSeconds($tokenCheckSeconds)
+            try { [void] (Update-CodexTokenIfNeeded -Quiet) } catch { }
+        }
         $next = Get-AuthFingerprint
         if ($next -eq $fingerprint) { continue }
         # The same rejected content is retried only with exponential backoff;
@@ -1201,19 +1413,35 @@ switch ($Action) {
         Write-Output 'Claudex is opening the official Codex sign-in flow...'
         Invoke-CodexCommand -Codex $codex -Arguments @('-c', "cli_auth_credentials_store='file'", 'login')
         if ($script:lastCodexCommandExitCode -ne 0) { exit $script:lastCodexCommandExitCode }
+        # A new sign in starts a new refresh history.
+        Remove-Item -LiteralPath $tokenRefreshAttemptFile -Force -ErrorAction SilentlyContinue
         $result = Sync-Session
         if ($result -ne 0) { exit $result }
         Write-Output 'Codex authentication is ready for Claudex.'
     }
     'logout' {
-        Acquire-SessionSyncLock
+        # Logout always tears down the bridge. When another synchronization
+        # holds the lock past the timeout, clear without it: once Codex has
+        # logged out its source is gone, so a racing synchronization cannot
+        # publish it again.
+        $locked = $true
+        try { Acquire-SessionSyncLock }
+        catch {
+            $locked = $false
+            Write-Failure "$($_.Exception.Message) Logging out without the synchronization lock."
+        }
         try {
             $codex = Resolve-CodexCommand
             if ($codex) {
                 Invoke-CodexCommand -Codex $codex -Arguments @('-c', "cli_auth_credentials_store='file'", 'logout')
                 $exitCode = $script:lastCodexCommandExitCode
             } else { $exitCode = 10 }
-            Clear-OwnedSessionState
+            if ($locked) { Clear-OwnedSessionState }
+            else {
+                Remove-BridgeSession
+                Remove-AccountScopedState
+            }
+            Remove-Item -LiteralPath $tokenRefreshAttemptFile -Force -ErrorAction SilentlyContinue
         }
         finally { Release-SessionSyncLock }
         if ($exitCode -ne 0) {

@@ -3045,25 +3045,34 @@ if ($useProxy) {
     }
 }
 
+# Plan values follow the Codex PlanType enums (codex-rs protocol auth.rs and
+# account.rs, and the backend rate limit payload). A readable snapshot is
+# accepted even when its plan is missing or unknown: it then shows the neutral
+# ChatGPT label instead of forcing a foreground refresh on every launch.
 function Get-ChatGptPlanLabelFromCache {
     $cacheFile = Join-Path (Join-Path $configDir 'usage-cache') 'limits.json'
     if (-not (Test-Path -LiteralPath $cacheFile -PathType Leaf)) { return $null }
     try {
         $snapshot = Get-Content -LiteralPath $cacheFile -Raw | ConvertFrom-Json
-        $plan = if ($null -ne $snapshot.PSObject.Properties['plan_type']) { [string] $snapshot.plan_type } else { '' }
+        if ($snapshot -isnot [Management.Automation.PSCustomObject]) { return $null }
+        $planValue = if ($null -ne $snapshot.PSObject.Properties['plan_type']) { $snapshot.plan_type } else { $null }
+        $plan = if ($planValue -is [string]) { $planValue } else { '' }
         $normalized = ($plan.ToLowerInvariant() -replace '[^a-z0-9]', '')
         switch ($normalized) {
-            { $_ -in @('free', 'chatgptfree') } { return 'ChatGPT Free' }
+            { $_ -in @('free', 'chatgptfree', 'freeworkspace') } { return 'ChatGPT Free' }
             { $_ -in @('go', 'chatgptgo') } { return 'ChatGPT Go' }
             { $_ -in @('plus', 'chatgptplus') } { return 'ChatGPT Plus' }
             { $_ -in @('pro', 'chatgptpro') } { return 'ChatGPT Pro' }
-            { $_ -in @('team', 'chatgptteam', 'business', 'chatgptbusiness') } { return 'ChatGPT Business' }
-            { $_ -in @('enterprise', 'chatgptenterprise') } { return 'ChatGPT Enterprise' }
-            { $_ -in @('edu', 'education', 'chatgptedu', 'chatgpteducation') } { return 'ChatGPT Edu' }
+            { $_ -eq 'prolite' } { return 'ChatGPT Pro Lite' }
+            { $_ -eq 'promax' } { return 'ChatGPT Pro Max' }
+            { $_ -in @('team', 'chatgptteam', 'business', 'chatgptbusiness', 'selfservebusinessprolite', 'selfservebusinessusagebased') } { return 'ChatGPT Business' }
+            { $_ -in @('enterprise', 'chatgptenterprise', 'ent26', 'hc', 'hcconsumption', 'law', 'finserv', 'enterprisecbpautomation', 'enterprisecbpusagebased') } { return 'ChatGPT Enterprise' }
+            { $_ -in @('edu', 'education', 'chatgptedu', 'chatgpteducation', 'eduplus', 'edupro') } { return 'ChatGPT Edu' }
+            { $_ -in @('sci', 'sciplus') } { return 'ChatGPT Academic' }
             { $_ -in @('teacher', 'teachers', 'chatgptteacher', 'chatgptteachers') } { return 'ChatGPT Teachers' }
             { $_ -in @('k12', 'chatgptk12') } { return 'ChatGPT K-12' }
             { $_ -in @('healthcare', 'chatgpthealthcare') } { return 'ChatGPT Healthcare' }
-            default { return $null }
+            default { return 'ChatGPT' }
         }
     } catch { return $null }
 }
@@ -3073,9 +3082,9 @@ function Set-ChatGptPlanLabel {
     if ($env:CLAUDEX_INTERACTIVE_TUI -ne '1') { return }
     $planLabel = Get-ChatGptPlanLabelFromCache
     $usageHelper = Join-Path $configDir 'usage-limit.ps1'
-    # Refresh malformed, incomplete, and unknown snapshots once as well as
-    # missing ones. Otherwise a repaired login or plan can remain hidden until
-    # another command happens to rewrite the cache.
+    # Refresh a malformed snapshot once as well as a missing one, so a
+    # repaired login or plan is reflected immediately. A readable snapshot with
+    # an unknown plan keeps the neutral label; the status line keeps it current.
     if (-not $planLabel -and (Test-Path -LiteralPath $usageHelper -PathType Leaf)) {
         try {
             Invoke-WithoutPrivateManagedEnvironment -PreserveNames @('CLAUDEX_CONFIG_DIR', 'CLAUDEX_CODEX_AUTH_DIR') -Action {
