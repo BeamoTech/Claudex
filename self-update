@@ -468,7 +468,7 @@ record_failure() {
 # Return codes: 0 checked, 1 failed and recorded, 3 deferred by the schedule,
 # 4 another updater holds the lock.
 check_release() {
-  local now next metadata tag="" candidate failures last
+  local now next metadata tag="" candidate failures last failed
   now=$(date +%s); next=$(read_state_number nextAttemptAt)
   if (( background )); then
     (( now >= next )) || return 3
@@ -510,7 +510,11 @@ check_release() {
     write_state "$now" "$latest" "" "$(read_state_number failureCount)" $(( now + interval )) \
       "$(read_state_text appliedVersion)" "$(read_state_text failedVersion)"
   elif [[ -n "$latest" ]]; then
-    write_state "$now" "$latest" "" 0 $(( now + interval ))
+    # Keep a failed release that is still newer than the installed one so the
+    # launcher can report it; drop one that is installed or older.
+    failed=$(read_state_text failedVersion)
+    version_is_newer "$failed" "$current" || failed=""
+    write_state "$now" "$latest" "" 0 $(( now + interval )) "$(read_state_text appliedVersion)" "$failed"
   else
     write_state "$now" "" "" 0 $(( now + interval )) "$(read_state_text appliedVersion)" ""
   fi

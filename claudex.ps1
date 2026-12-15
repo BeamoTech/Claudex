@@ -1055,7 +1055,8 @@ function Write-TestUpdateWorkerAttempt([string] $Text) {
     if ($env:CLAUDEX_TEST_MODE -ne '1' -or -not $env:CLAUDEX_TEST_UPDATE_WORKER_ATTEMPT_FILE) { return }
     for ($attempt = 0; $attempt -lt 100; $attempt++) {
         try {
-            $stream = [IO.File]::Open($env:CLAUDEX_TEST_UPDATE_WORKER_ATTEMPT_FILE, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
+            # One writer at a time, so two workers never append at one offset.
+            $stream = [IO.File]::Open($env:CLAUDEX_TEST_UPDATE_WORKER_ATTEMPT_FILE, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)
             try { $bytes = $utf8.GetBytes("$Text`r`n"); $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
             return
         } catch [IO.IOException] { Start-Sleep -Milliseconds 20 }
@@ -1224,21 +1225,19 @@ function Assert-SkillBridgeNode {
 # Unix sources the private env file. Windows reads the same NAME=value subset
 # without running code: blank and # comment lines are skipped, an `export `
 # prefix is accepted, a quoted value is taken literally and may be followed by
-# a # comment, and an unquoted value ends before a whitespace # comment as on
-# Unix. Unquoted values keep their backslashes (Windows paths) apart from `\ `
-# for a space and a leading `~` for the home directory.
+# a # comment, and an unquoted value is read to the end of the line (so
+# Windows paths, including ones an earlier installer wrote with " #" in them,
+# keep every character) apart from `\ ` for a space and a leading `~` for the
+# home directory.
 function ConvertFrom-ClaudexEnvAssignment([string] $Value, [string] $Location) {
     $trimmed = $Value.Trim()
-    # Unquoted values keep their backslashes on Windows, so any whitespace
-    # before # starts a comment, even after a path's trailing backslash.
-    $uncommented = ($Value -replace '\s+#.*$', '').Trim()
     if ($trimmed.StartsWith("'") -or $trimmed.StartsWith('"')) {
         if ($trimmed -notmatch '^(["''])(.*?)\1(?:\s+#.*)?$') {
             Fail "$Location has an unterminated quote or text after a closing quote; write NAME=value or NAME=`"value`" and put comments on their own line." 2
         }
         return $Matches[2]
     }
-    $unquoted = $uncommented -replace '\\ ', ' '
+    $unquoted = $trimmed -replace '\\ ', ' '
     if ($unquoted -ceq '~' -or $unquoted.StartsWith('~/') -or $unquoted.StartsWith('~\')) {
         $unquoted = $env:USERPROFILE + $unquoted.Substring(1)
     }
@@ -2718,7 +2717,10 @@ function Show-ClaudexUpdateNotice([string] $UpdateDirectory) {
     }
     if (-not $key) { return }
     [Console]::Error.WriteLine("claudex: $message")
-    $kept = @($shown | Select-Object -Last 19) + $key
+    # Keep recent notices plus every announced failure, so a failure is never
+    # announced again after newer available notices push it out of the window.
+    $kept = @($shown | Where-Object { $_.StartsWith('failed:') } | Select-Object -Last 20) +
+        @($shown | Where-Object { -not $_.StartsWith('failed:') } | Select-Object -Last 19) + $key
     $temporary = "$shownPath.$PID.tmp"
     try {
         [IO.File]::WriteAllText($temporary, (($kept -join "`n") + "`n"), $utf8)

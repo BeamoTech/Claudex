@@ -792,8 +792,9 @@ function New-State($OldState, [hashtable] $Changes) {
     return $result
 }
 
-# A failed release stays recorded until it is installed or no newer release is
-# available, so the launcher can still report it after a later check.
+# A failed release stays recorded while it and the latest release are newer
+# than the installed version, so the launcher can still report it after a
+# later check; otherwise it is settled.
 function Record-CheckSuccess($State, $CurrentVersion, $Release) {
     $now = Get-UnixTime
     $interval = 86400
@@ -813,7 +814,13 @@ function Record-CheckSuccess($State, $CurrentVersion, $Release) {
         consecutiveFailures = 0
         lastError = $null
     }
-    if ((Compare-StableVersion $Release.Version $CurrentVersion) -le 0) {
+    $keepFailed = $false
+    $failedText = [string] (Get-PropertyValue $State @('lastFailedVersion'))
+    if ($failedText -and (Compare-StableVersion $Release.Version $CurrentVersion) -gt 0) {
+        try { $keepFailed = (Compare-StableVersion (ConvertTo-StableVersion $failedText 'failed version') $CurrentVersion) -gt 0 }
+        catch { $keepFailed = $false }
+    }
+    if (-not $keepFailed) {
         $changes.lastFailedVersion = $null
         $changes.lastFailedError = $null
     }

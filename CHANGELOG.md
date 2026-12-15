@@ -148,13 +148,13 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
   including variadic options such as `--tools`, `--allowedTools`, and
   `--add-dir`, so values after them are no longer mistaken for maintenance
   commands or prompts on Windows.
-- Read `export NAME=value`, quoted and unquoted values followed by a comment,
-  and a leading `~` in the Windows private configuration file, and named the
-  line of an unterminated quote instead of reading the rest of the line as the
-  value. The Windows installer now reads and replaces managed lines written
-  with `export`, so a reinstall can no longer leave a stale local key that
-  overrides the new one, and quotes a managed value that contains a space
-  followed by `#` instead of refusing to install.
+- Read `export NAME=value`, quoted values followed by a comment, and a
+  leading `~` in the Windows private configuration file, and named the line
+  of an unterminated quote instead of reading the rest of the line as the
+  value. The Windows installer now reads values the same way, so a reinstall
+  replaces managed lines written with `export` instead of leaving a stale
+  local key that overrides the new one, and quotes a managed value that
+  starts with a quote instead of writing a line the launcher rejects.
 - Gave the leader on Windows the same capacity, task, Codex, and plan guidance
   as on Unix, so Agent Teams and ordinary delegation behave alike on both
   platforms.
@@ -177,8 +177,8 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
   cannot be released; the next synchronization recovers that lock as stale.
 - Kept the reason an automatic update failed separate from later check
   errors, announced a failed update only when that release is newer than the
-  installed one, and kept an announced failure from hiding a newer release in
-  notify mode.
+  installed one, kept an announced failure from hiding a newer release in
+  notify mode, and never announced the same failure twice.
 - Reported a retired model setting once during Fableplan instead of twice.
 
 ### Security

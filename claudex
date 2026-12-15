@@ -1920,7 +1920,7 @@ maybe_update_claude() {
 # next interactive launch reports what the last run found: an applied or failed
 # release, or in notify mode an available one. Each notice prints once.
 show_self_update_notice() {
-  local update_dir="$claudex_config_dir/update/claudex" notice key message shown temporary
+  local update_dir="$claudex_config_dir/update/claudex" notice key message shown temporary candidate
   local state="$claudex_config_dir/update/claudex/state.json" receipt="$claudex_config_dir/install.json"
   if [[ "${CLAUDEX_TEST_MODE:-0}" == 1 && -n "${CLAUDEX_TEST_UPDATE_NOTICE:-}" ]]; then
     [[ "$CLAUDEX_TEST_UPDATE_NOTICE" == 1 ]] || return 0
@@ -1947,7 +1947,9 @@ show_self_update_notice() {
         (if $applied != "" and $applied == $installed then
           "applied:\($applied)\tClaudex was updated to \($applied)."
         else empty end),
-        (if $mode == "notify" and $available != "" and $available != $installed and (.currentVersion | text) == $installed then
+        (if $mode == "notify" and $available != "" and (.currentVersion | text) == $installed
+            and ($available | version) != null and ($installed | version) != null
+            and ($available | version) > ($installed | version) then
           "available:\($available):\(.lastCheckedAt)\tClaudex \($available) is available (installed: \($installed)). Run: claudex self-update --apply"
         else empty end)
       end' "$state" 2>/dev/null) || return 0
@@ -1963,7 +1965,10 @@ show_self_update_notice() {
   [[ -n "$key" ]] || return 0
   printf 'claudex: %s\n' "$message" >&2
   temporary="$update_dir/.notices-shown.$$"
-  { [[ ! -r "$shown" ]] || tail -n 19 "$shown"; printf '%s\n' "$key"; } > "$temporary" 2>/dev/null &&
+  # Keep recent notices plus every announced failure, so a failure is never
+  # announced again after newer available notices push it out of the window.
+  { [[ ! -r "$shown" ]] || { grep '^failed:' "$shown" | tail -n 20; grep -v '^failed:' "$shown" | tail -n 19; }
+    printf '%s\n' "$key"; } > "$temporary" 2>/dev/null &&
     mv -f "$temporary" "$shown" 2>/dev/null || rm -f "$temporary"
 }
 

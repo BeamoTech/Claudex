@@ -307,12 +307,13 @@ function Write-TextAtomic([string] $Path, [string] $Value) {
 }
 
 # Read a value the way the launcher does: a quoted value is literal and may be
-# followed by a # comment; an unquoted value ends before a whitespace # comment
-# and keeps its backslashes.
+# followed by a # comment, a value that starts with a quote but does not close
+# it cleanly is unreadable ($null), and an unquoted value runs to the end of
+# the line and keeps its backslashes.
 function ConvertFrom-ClaudexEnvValue([string] $Value) {
     $parsed = $Value.Trim()
     if ($parsed -match '^(["''])(.*?)\1(?:\s+#.*)?$') { return $Matches[2] }
-    $parsed = ($Value -replace '\s+#.*$', '').Trim()
+    if ($parsed.StartsWith("'") -or $parsed.StartsWith('"')) { return $null }
     return ($parsed -replace '\\ ', ' ')
 }
 
@@ -324,7 +325,8 @@ function Expand-ClaudexEnvHome([string] $Value) {
 }
 
 # Write the value unquoted when it reads back unchanged, otherwise quoted (a
-# path may contain " #", for example); fail only when neither form round trips.
+# value may start with a quote, for example); fail only when no form round
+# trips.
 function ConvertTo-ClaudexEnvLine([string] $Name, [string] $Value) {
     if ($Value.Contains("`r") -or $Value.Contains("`n")) { Fail "$Name contains an unsupported newline" }
     foreach ($candidate in @($Value, ('"' + $Value + '"'), ("'" + $Value + "'"))) {
@@ -967,7 +969,7 @@ if (Test-Path -LiteralPath $envFile -PathType Leaf) {
         if ($line -match '^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$') {
             $name = $Matches[1]
             $rawValue = $Matches[2].Trim()
-            $value = ConvertFrom-ClaudexEnvValue $Matches[2]
+            $value = [string] (ConvertFrom-ClaudexEnvValue $Matches[2])
             if (-not ($rawValue.StartsWith("'") -or $rawValue.StartsWith('"'))) { $value = Expand-ClaudexEnvHome $value }
             $existingVariables[$name] = $value
         }

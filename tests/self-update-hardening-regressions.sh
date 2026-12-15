@@ -156,6 +156,11 @@ first_delay=$(( $(state_field nextAttemptAt) - $(state_field lastCheckedAt) ))
 "$root/self-update" --check >/dev/null 2>&1 || fail_test 'check after a failed apply failed'
 [[ "$(state_field failedVersion)" == 1.3.2 && -n "$(state_field failedError)" && "$(state_field availableVersion)" == 1.3.2 ]] ||
   fail_test 'a check dropped the failed release before it was installed'
+jq '.failedVersion = "1.3.0" | .failedError = "an older release failed"' "$update/state.json" > "$update/state.next" &&
+  mv "$update/state.next" "$update/state.json"
+"$root/self-update" --check >/dev/null 2>&1 || fail_test 'check with an older failed release failed'
+[[ -z "$(state_field failedVersion)" && -z "$(state_field failedError)" ]] ||
+  fail_test 'a check kept a failed release that is not newer than the installed one'
 
 # 4. A WinGet receipt fails clearly without invoking WinGet.
 reset_state; write_receipt 1.3.1 winget; : > "$FAKE_WINGET_LOG"
@@ -293,12 +298,23 @@ notice=$(run_launcher on)
 [[ "$notice" == *'Automatic update to Claudex 1.3.2 failed: release archive checksum mismatch'* &&
    "$notice" == *'claudex self-update --status'* ]] || fail_test "failed apply was not announced: $notice"
 [[ -z "$(run_launcher on)" ]] || fail_test 'failed apply notice repeated'
-# An announced failure must not hide a later available notice in notify mode.
+# An announced failure must not hide a later available notice in notify mode,
+# and stays recorded as shown after many newer notices.
+for index in $(seq 1 25); do printf 'available:1.3.2:%s\n' "$index" >> "$launcher_update/notices-shown"; done
 jq '.lastCheckedAt = 1767312000' "$launcher_update/state.json" > "$launcher_update/state.next" &&
   mv "$launcher_update/state.next" "$launcher_update/state.json"
 notice=$(run_launcher notify)
 [[ "$notice" == *'Claudex 1.3.2 is available (installed: 1.3.1)'* ]] ||
   fail_test "an announced failure hid the available release notice: $notice"
+grep -Fx 'failed:1.3.2' "$launcher_update/notices-shown" >/dev/null ||
+  fail_test 'an announced failure was dropped from the shown notices'
+(( $(wc -l < "$launcher_update/notices-shown") <= 21 )) || fail_test 'shown notices grew without a bound'
+# Only a release newer than the installed one is announced, as on Windows.
+jq '.availableVersion = "1.3.0" | .lastCheckedAt = 1767398400' "$launcher_update/state.json" > "$launcher_update/state.next" &&
+  mv "$launcher_update/state.next" "$launcher_update/state.json"
+[[ "$(run_launcher notify)" != *'is available'* ]] || fail_test 'an older available release was announced'
+jq '.availableVersion = "1.3.2"' "$launcher_update/state.json" > "$launcher_update/state.next" &&
+  mv "$launcher_update/state.next" "$launcher_update/state.json"
 # A later check failure must not replace the reason a release failed, and a
 # failed release that is not newer than the installed one is never announced.
 jq '.failedVersion = "1.3.3" | .failedError = "release archive checksum mismatch for 1.3.3"
