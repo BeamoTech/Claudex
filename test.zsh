@@ -2471,7 +2471,8 @@ if HOME="$tmp/home" PATH="$tmp/bin:$PATH" CLAUDEX_CURL_BIN="$tmp/bin/curl" CLAUD
   printf '%s\n' 'expected logged-out Codex session to fail' >&2
   exit 1
 fi
-grep -F 'Codex is logged out. Run `codex login` (or `claudex --login`) and retry.' "$tmp/logged-out.stderr" >/dev/null
+grep -F 'Codex has no file backed login for Claudex to use. Run `claudex --login` and retry.' "$tmp/logged-out.stderr" >/dev/null
+grep -F 'can store credentials in the OS keyring' "$tmp/logged-out.stderr" >/dev/null
 
 bridge_file="$tmp/home/.cli-proxy-api/codex-claudex-managed.json"
 cat > "$bridge_file" <<'EOF'
