@@ -759,6 +759,33 @@ case_plan_detail_names() {
   pass "$name"
 }
 
+# Without /proc (macOS) the process identity is ps lstart output, which follows
+# the caller's locale and time zone. Two sessions in different time zones must
+# compute the same identity for one live lock owner.
+case_identity_ignores_caller_locale() {
+  local name=identity_ignores_caller_locale directory="$tmp/identity_ignores_caller_locale" first second body
+  mkdir -p "$directory/bin"
+  cat > "$directory/bin/ps" <<'FAKE_PS'
+#!/bin/sh
+printf '  Mon Dec 15 10:00:00 2026 %s %s\n' "${TZ:-local}" "${LC_ALL:-default}"
+FAKE_PS
+  chmod +x "$directory/bin/ps"
+  for body in "codex-session process_identity" "usage-limit process_start_identity"; do
+    set -- $body
+    eval "$(awk -v name="$2" '$0 ~ "^" name "\\(\\) \\{" { on = 1 } on { print } on && /^}/ { exit }' "$root/$1" \
+      | sed -e 's#/proc/#/nonexistent-proc/#g' -e 's#/bin/ps #ps #g')" \
+      || { failed "$name" "could not load $2"; return; }
+    unset CLAUDEX_TEST_PROCESS_IDENTITY CLAUDEX_TEST_REFRESH_PROCESS_IDENTITY
+    first=$(PATH="$directory/bin:$PATH" TZ=Asia/Tokyo LC_ALL=POSIX "$2" "$$")
+    second=$(PATH="$directory/bin:$PATH" TZ=America/New_York LC_ALL= "$2" "$$")
+    if [[ -z "$first" || "$first" != "$second" ]]; then
+      failed "$name" "$1 identity changed with the caller locale: '$first' vs '$second'"
+      return
+    fi
+  done
+  pass "$name"
+}
+
 for case_name in \
   case_lock_release_race \
   case_release_failure_keeps_sync_status \
@@ -773,6 +800,7 @@ for case_name in \
   case_curl_config_removed_on_interrupt \
   case_statusline_current_usage_fallback \
   case_lock_age_and_racy_reads \
+  case_identity_ignores_caller_locale \
   case_bridge_has_no_refresh_token \
   case_near_expiry_refresh_through_codex \
   case_recent_refresh_attempt_not_retried \

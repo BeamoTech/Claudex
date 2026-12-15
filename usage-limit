@@ -78,7 +78,9 @@ process_start_identity() {
     printf '%s\n' "$CLAUDEX_TEST_REFRESH_PROCESS_IDENTITY"
     return 0
   fi
-  started=$(/bin/ps -p "$pid" -o lstart= 2>/dev/null | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]][[:space:]]*/ /g') || return 1
+  # A fixed C locale and UTC keep one process's identity stable across
+  # sessions with different locales or time zones.
+  started=$(LC_ALL=C TZ=UTC0 /bin/ps -p "$pid" -o lstart= 2>/dev/null | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]][[:space:]]*/ /g') || return 1
   [[ -n "$started" ]] || return 1
   checksum=$(printf '%s' "$started" | cksum) || return 1
   printf '%s-%s\n' "${checksum%% *}" "${checksum##* }"
@@ -163,7 +165,18 @@ refresh_owner_is_current() {
   [[ "$pid" =~ ^[0-9]+$ ]] || return 1
   kill -0 "$pid" 2>/dev/null || return 1
   current=$(process_start_identity "$pid" 2>/dev/null || true)
-  [[ -z "$identity" || -z "$current" || "$current" == "$identity" ]]
+  [[ -z "$identity" || -z "$current" || "$current" == "$identity" ]] && return 0
+  # Owners from releases before the fixed locale hashed lstart in their own
+  # locale and time zone.
+  [[ "$(legacy_process_start_identity "$pid" 2>/dev/null || true)" == "$identity" ]]
+}
+
+legacy_process_start_identity() {
+  local started checksum
+  started=$(/bin/ps -p "$1" -o lstart= 2>/dev/null | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]][[:space:]]*/ /g') || return 1
+  [[ -n "$started" ]] || return 1
+  checksum=$(printf '%s' "$started" | cksum) || return 1
+  printf '%s-%s\n' "${checksum%% *}" "${checksum##* }"
 }
 
 legacy_refresh_owner_is_current() {

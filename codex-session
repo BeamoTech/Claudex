@@ -55,9 +55,17 @@ process_identity() {
       fi
     fi
   fi
-  identity=$(ps -p "$pid" -o lstart= 2>/dev/null | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]][[:space:]]*/ /g' || true)
+  # lstart is printed in the caller's locale and time zone; a fixed C locale
+  # and UTC keep one process's identity stable across sessions and DST.
+  identity=$(LC_ALL=C TZ=UTC0 ps -p "$pid" -o lstart= 2>/dev/null | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]][[:space:]]*/ /g' || true)
   [[ -n "$identity" ]] || return 1
   printf '%s\n' "$identity"
+}
+
+# Owners written by releases before the fixed locale recorded lstart in their
+# own locale and time zone; accept that form so a live owner is never reclaimed.
+legacy_process_identity() {
+  ps -p "$1" -o lstart= 2>/dev/null | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]][[:space:]]*/ /g' || true
 }
 
 lock_directory_identity() {
@@ -106,7 +114,8 @@ lock_owner_is_current() {
   kill -0 "$pid" 2>/dev/null || return 1
   [[ -n "$identity" ]] || return 0
   current=$(process_identity "$pid" || true)
-  [[ -z "$current" || "$current" == "$identity" ]]
+  [[ -z "$current" || "$current" == "$identity" ]] && return 0
+  [[ "$current" != proc:* && "$identity" != proc:* && "$(legacy_process_identity "$pid")" == "$identity" ]]
 }
 
 lock_barrier_exists() {
@@ -939,7 +948,9 @@ watch_parent_is_current() {
   kill -0 "$parent_pid" 2>/dev/null || return 1
   [[ -n "$expected_identity" ]] || return 0
   current_identity=$(process_identity "$parent_pid" 2>/dev/null || true)
-  [[ -n "$current_identity" && "$current_identity" == "$expected_identity" ]]
+  [[ -n "$current_identity" && "$current_identity" == "$expected_identity" ]] && return 0
+  [[ -n "$current_identity" && "$current_identity" != proc:* && "$expected_identity" != proc:* \
+    && "$(legacy_process_identity "$parent_pid")" == "$expected_identity" ]]
 }
 
 managed_background_registry_state() {
