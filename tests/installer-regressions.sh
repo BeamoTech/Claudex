@@ -225,21 +225,33 @@ grep -F -- '--retry-connrefused' "$root/install.sh" >/dev/null
 grep -F 'download_with_retry "$claude_installer"' "$root/install.sh" >/dev/null
 grep -F 'download_with_retry "$archive" "$url"' "$root/install.sh" >/dev/null
 
-# An explicitly selected direct/archive launcher directory is protected before
-# publication, including removal of inherited macOS ACL entries.
-custom_direct_bin="$temporary/custom-direct-bin"
-mkdir -p "$custom_direct_bin"
-chmod 0777 "$custom_direct_bin"
-if [[ "$(uname -s)" == Darwin ]]; then
-  chmod +a 'everyone allow delete_child' "$custom_direct_bin"
-fi
+# A custom direct/archive launcher directory that the installer creates is
+# made private before publication.
+custom_direct_bin="$temporary/custom-direct-parent/custom-direct-bin"
 env "${installer_env[@]}" CLAUDEX_BIN_DIR="$custom_direct_bin" CLAUDEX_INSTALL_METHOD=archive \
   "$root/install.sh" >/dev/null
 custom_direct_mode=$(directory_mode "$custom_direct_bin")
 [[ "$custom_direct_mode" == 700 ]]
-if [[ "$(uname -s)" == Darwin ]]; then
-  ! ls -lde "$custom_direct_bin" | grep -F 'everyone:allow:delete_child' >/dev/null
+
+# An existing custom launcher directory may be shared with other users, so its
+# permissions are left alone. One that other accounts can write is refused,
+# because they could replace the launcher.
+shared_direct_bin="$temporary/shared-direct-bin"
+mkdir -p "$shared_direct_bin"
+chmod 0755 "$shared_direct_bin"
+env "${installer_env[@]}" CLAUDEX_BIN_DIR="$shared_direct_bin" CLAUDEX_INSTALL_METHOD=archive \
+  "$root/install.sh" >/dev/null
+[[ "$(directory_mode "$shared_direct_bin")" == 755 && -x "$shared_direct_bin/claudex" ]]
+writable_direct_bin="$temporary/writable-direct-bin"
+mkdir -p "$writable_direct_bin"
+chmod 0777 "$writable_direct_bin"
+if env "${installer_env[@]}" CLAUDEX_BIN_DIR="$writable_direct_bin" CLAUDEX_INSTALL_METHOD=archive \
+    "$root/install.sh" >/dev/null 2>"$temporary/writable-bin.err"; then
+  printf '%s\n' 'an existing launcher directory writable by other accounts was accepted' >&2
+  exit 1
 fi
+grep -F 'is writable by other accounts' "$temporary/writable-bin.err" >/dev/null
+[[ "$(directory_mode "$writable_direct_bin")" == 777 && ! -e "$writable_direct_bin/claudex" ]]
 
 # Package-manager bin directories are owned by the package manager and must
 # retain their existing policy instead of being made private by Claudex.

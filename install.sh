@@ -36,6 +36,12 @@ absolute_install_directory() {
   printf -v "$output_name" '%s' "$result"
 }
 bin_dir=""; absolute_install_directory "${CLAUDEX_BIN_DIR:-$HOME/.local/bin}" bin_dir; readonly bin_dir
+default_bin_dir=""; absolute_install_directory "$HOME/.local/bin" default_bin_dir; readonly default_bin_dir
+# Only the default launcher directory, or one this installer creates, is made
+# private. An existing custom CLAUDEX_BIN_DIR may be shared with other users.
+bin_dir_preexisted=0
+[[ ! -d "$bin_dir" ]] || bin_dir_preexisted=1
+readonly bin_dir_preexisted
 config_dir=""; absolute_install_directory "${CLAUDEX_CONFIG_DIR:-$HOME/.config/claudex}" config_dir; readonly config_dir
 readonly managed_bin_dir="$config_dir/bin"
 readonly managed_node_dir="$config_dir/node"
@@ -129,6 +135,25 @@ protect_private_launcher_directory() {
   [[ "$mode" =~ ^[0-7]{3,4}$ ]] || \
     fail "direct/archive installs require a private launcher directory; could not verify permissions on $directory"
   [[ "$mode" == 700 ]] || fail "direct/archive installs require a private launcher directory; $directory remained mode ${mode:-unknown}"
+}
+
+# An existing custom launcher directory keeps its permissions, but a launcher
+# that another account can replace would run as this user. Refuse a directory
+# that is not owned by this user or root, or that group or others can write
+# without the sticky bit.
+assert_custom_launcher_directory_safe() {
+  local directory="$1" owner="" mode=""
+  owner=$(stat -c '%u' "$directory" 2>/dev/null || stat -f '%u' "$directory" 2>/dev/null || true)
+  mode=$(stat -c '%a' "$directory" 2>/dev/null || true)
+  [[ "$mode" =~ ^[0-7]{3,4}$ ]] || mode=$(stat -f '%Lp' "$directory" 2>/dev/null || true)
+  [[ "$owner" =~ ^[0-9]+$ && "$mode" =~ ^[0-7]{3,4}$ ]] ||
+    fail "could not read the owner and permissions of CLAUDEX_BIN_DIR $directory"
+  if [[ "$owner" != "$(id -u)" && "$owner" != 0 ]]; then
+    fail "CLAUDEX_BIN_DIR $directory belongs to another account, which could replace the launcher; choose a directory you own"
+  fi
+  if (( (8#$mode & 8#022) != 0 && (8#$mode & 8#1000) == 0 )); then
+    fail "CLAUDEX_BIN_DIR $directory is writable by other accounts, which could replace the launcher; remove group and other write access or choose another directory"
+  fi
 }
 
 while (( $# > 0 )); do
@@ -796,10 +821,12 @@ if (( package_managed_install )); then
   # Package managers own their shim/package directories and must retain the
   # directory policy needed for atomic upgrades and link management.
   mkdir -p "$bin_dir"
-else
+elif [[ "$bin_dir" == "$default_bin_dir" ]] || (( ! bin_dir_preexisted )); then
   # A protected launcher file is still replaceable when its parent grants
   # broad write/DeleteChild access. Direct/archive installs own this directory.
   protect_private_launcher_directory "$bin_dir"
+else
+  assert_custom_launcher_directory_safe "$bin_dir"
 fi
 mkdir -p "$config_dir" "$managed_bin_dir" "$auth_dir"
 chmod 700 "$config_dir" "$managed_bin_dir" "$auth_dir"
