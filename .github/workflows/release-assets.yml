@@ -131,7 +131,16 @@ jobs:
 
       - name: Publish complete release atomically
         run: |
-          gh release edit "$RELEASE_TAG" --draft=false --latest
+          # Bootstraps install the release GitHub marks latest, so a patch for
+          # an older line must never take that mark from a newer release.
+          current_latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2>/dev/null || true)
+          if [[ -z "$current_latest" ]] || [[ "$(printf '%s\n%s\n' "${current_latest#v}" "${RELEASE_TAG#v}" | sort -V | tail -n 1)" == "${RELEASE_TAG#v}" ]]; then
+            latest_flag=--latest
+          else
+            latest_flag=--latest=false
+            printf 'Keeping %s as the latest release; %s is older.\n' "$current_latest" "$RELEASE_TAG"
+          fi
+          gh release edit "$RELEASE_TAG" --draft=false "$latest_flag"
           release=$(gh release view "$RELEASE_TAG" --json isDraft,isPrerelease,assets)
           test "$(jq -r '.isDraft' <<<"$release")" = false
           test "$(jq -r '.isPrerelease' <<<"$release")" = false

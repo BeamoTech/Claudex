@@ -32,7 +32,7 @@ fi
 
 claudex_is_maintenance_command() {
   case "$1" in
-    --help|-h|--version|-v|agents|attach|auth|auto-mode|doctor|gateway|install|kill|logs|mcp|plugin|plugins|project|remote-control|respawn|rm|self-update|setup-token|skills|stop|ultrareview|update|upgrade) return 0 ;;
+    --help|-h|--version|-v|accept-program|agents|attach|auth|auto-mode|doctor|gateway|import|install|kill|logs|mcp|plugin|plugins|project|purge|remote-control|respawn|rm|self-update|setup-token|skills|stop|ultrareview|update|upgrade) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -55,6 +55,8 @@ tool_value_allows_lifecycle() {
 classify_claude_argv() {
   claude_maintenance_command=""
   claude_first_party_route=0
+  claude_first_party_token=""
+  parsed_claudex_managed_flag=""
   parsed_agent_option=0
   parsed_agents_option=0
   parsed_lifecycle_tools_restricted=0
@@ -76,11 +78,13 @@ classify_claude_argv() {
     [[ "$token" != -- ]] || return 0
     case "$token" in
       --astra|--sol|--terra|--luna|--astraplan|--solplan|--manual|--auto|--accept-edits|--ultracode|--max-effort|--claude-chrome)
+        [[ "$token" == --claude-chrome || -n "$parsed_claudex_managed_flag" ]] || parsed_claudex_managed_flag="$token"
         index=$((index + 1)); continue ;;
       --help|-h|--version|-v)
         claude_maintenance_command="$token"; return 0 ;;
-      --agent|--agents|--append-system-prompt|--append-system-prompt-file|--debug-file|--effort|--fallback-model|--input-format|--json-schema|--max-budget-usd|--model|-n|--name|--output-format|--permission-mode|--plugin-dir|--plugin-url|--remote-control-session-name-prefix|--session-id|--setting-sources|--settings|--system-prompt|--system-prompt-file)
+      --agent|--agents|--append-system-prompt|--append-system-prompt-file|--autocompact|--debug-file|--effort|--environment|--fallback-model|--input-format|--json-schema|--max-budget-usd|--model|-n|--name|--output-format|--permission-mode|--permission-prompts|--plugin-dir|--plugin-url|--remote-control-session-name-prefix|--session-id|--setting-sources|--settings|--system-prompt|--system-prompt-file|--system-prompt-snapshot)
         case "$token" in
+          --environment) claude_first_party_route=1; claude_first_party_token="${claude_first_party_token:-$token}" ;;
           --agent) parsed_agent_option=1 ;;
           --agents) parsed_agents_option=1 ;;
           --effort) parsed_effort_option=1 ;;
@@ -99,8 +103,9 @@ classify_claude_argv() {
         fi
         continue
         ;;
-      --agent=*|--agents=*|--append-system-prompt=*|--append-system-prompt-file=*|--debug-file=*|--effort=*|--fallback-model=*|--input-format=*|--json-schema=*|--max-budget-usd=*|--model=*|--name=*|--output-format=*|--permission-mode=*|--plugin-dir=*|--plugin-url=*|--remote-control-session-name-prefix=*|--session-id=*|--setting-sources=*|--settings=*|--system-prompt=*|--system-prompt-file=*)
+      --agent=*|--agents=*|--append-system-prompt=*|--append-system-prompt-file=*|--autocompact=*|--debug-file=*|--effort=*|--environment=*|--fallback-model=*|--input-format=*|--json-schema=*|--max-budget-usd=*|--model=*|--name=*|--output-format=*|--permission-mode=*|--permission-prompts=*|--plugin-dir=*|--plugin-url=*|--remote-control-session-name-prefix=*|--session-id=*|--setting-sources=*|--settings=*|--system-prompt=*|--system-prompt-file=*|--system-prompt-snapshot=*)
         case "$token" in
+          --environment=*) claude_first_party_route=1; claude_first_party_token="${claude_first_party_token:-${token%%=*}}" ;;
           --agent=*) parsed_agent_option=1 ;;
           --agents=*) parsed_agents_option=1 ;;
           --effort=*) parsed_effort_option=1 ;;
@@ -135,9 +140,9 @@ classify_claude_argv() {
         esac
         index=$((index + 1)); continue
         ;;
-      --remote-control|--rc|-r|--resume|--from-pr|--prompt-suggestions|-w|--worktree)
+      --cloud|--remote-control|--rc|-r|--resume|--from-pr|--prompt-suggestions|--teleport|-w|--worktree)
         case "$token" in
-          --remote-control|--rc) claude_first_party_route=1 ;;
+          --cloud|--remote-control|--rc|--teleport) claude_first_party_route=1; claude_first_party_token="${claude_first_party_token:-$token}" ;;
           -w|--worktree) parsed_worktree=1 ;;
         esac
         index=$((index + 1))
@@ -149,8 +154,9 @@ classify_claude_argv() {
         if (( index < count )) && [[ "${argv[$index]}" != -* ]]; then index=$((index + 1)); fi
         continue
         ;;
-      --remote-control=*|--rc=*)
-        claude_first_party_route=1; index=$((index + 1)); continue ;;
+      --cloud=*|--remote-control=*|--rc=*|--teleport=*|--desktop)
+        claude_first_party_route=1; claude_first_party_token="${claude_first_party_token:-${token%%=*}}"
+        index=$((index + 1)); continue ;;
       --debug=*|-d=*|-d?*|--from-pr=*|--prompt-suggestions=*|--resume=*|-r=*|-r?*|--worktree=*|-w=*|-w?*)
         case "$token" in --worktree=*|-w=*|-w?*) parsed_worktree=1 ;; esac
         index=$((index + 1)); continue ;;
@@ -160,7 +166,7 @@ classify_claude_argv() {
         parsed_no_session_persistence=1; index=$((index + 1)); continue ;;
       --allow-dangerously-skip-permissions|--dangerously-skip-permissions)
         parsed_permission_option=1; index=$((index + 1)); continue ;;
-      --ax-screen-reader|--background|--bg|--brief|--chrome|-c|--continue|--disable-slash-commands|--exclude-dynamic-system-prompt-sections|--fork-session|--forward-subagent-text|--ide|--include-hook-events|--include-partial-messages|--no-chrome|-p|--print|--replay-user-messages|--strict-mcp-config|--tmux|--verbose)
+      --allow-account-switch|--ax-screen-reader|--background|--bg|--brief|--chrome|-c|--continue|--disable-slash-commands|--exclude-dynamic-system-prompt-sections|--fork-session|--forward-subagent-text|--ide|--include-hook-events|--include-partial-messages|--no-chrome|-p|--print|--replay-user-messages|--restricted|--strict-mcp-config|--tmux|--verbose)
         case "$token" in --background|--bg) parsed_background=1 ;; esac
         index=$((index + 1)); continue ;;
       --tmux=*) index=$((index + 1)); continue ;;
@@ -168,7 +174,7 @@ classify_claude_argv() {
       *)
         if (( ! positional_seen )) && claudex_is_maintenance_command "$token"; then
           claude_maintenance_command="$token"
-          case "$token" in remote-control|ultrareview) claude_first_party_route=1 ;; esac
+          case "$token" in remote-control|ultrareview) claude_first_party_route=1; claude_first_party_token="${claude_first_party_token:-$token}" ;; esac
           return 0
         fi
         positional_seen=1
@@ -372,7 +378,21 @@ case "${1:-}" in
 esac
 
 classify_claude_argv "$@"
-if (( claude_first_party_route )); then exec_native_claude first-party "$@"; fi
+if (( claude_first_party_route )); then
+  # Claude hosted routes run native Claude Code, which rejects Claudex flags.
+  if [[ -n "$parsed_claudex_managed_flag" ]]; then
+    printf 'claudex: %s applies only to managed GPT sessions; remove it to use %s.\n' \
+      "$parsed_claudex_managed_flag" "$claude_first_party_token" >&2
+    exit 2
+  fi
+  exec_native_claude first-party "$@"
+fi
+
+# A managed launch from inside another managed session must compute its own
+# mode, effort, and instruction settings instead of inheriting the parent's.
+if [[ "${CLAUDEX_MANAGED_SESSION:-}" == 1 ]]; then
+  unset CLAUDEX_SESSION_MODE CLAUDEX_MODEL_MODE CLAUDE_CODE_EFFORT_LEVEL CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD
+fi
 
 early_runtime_bypass=0
 if [[ -n "$claude_maintenance_command" ]]; then early_runtime_bypass=1; fi
@@ -733,11 +753,9 @@ process_identity() {
 
 lock_age_seconds() {
   local path="$1" mtime=0 now
-  if stat -f '%m' "$path" >/dev/null 2>&1; then
-    mtime=$(stat -f '%m' "$path")
-  else
-    mtime=$(stat -c '%Y' "$path" 2>/dev/null || printf 0)
-  fi
+  # GNU stat first: its -f mode treats '%m' as another path, so a file named
+  # '%m' in the working directory would make the BSD probe succeed.
+  mtime=$(stat -c '%Y' -- "$path" 2>/dev/null) || mtime=$(stat -f '%m' "$path" 2>/dev/null) || mtime=0
   now=$(date +%s)
   if [[ "$mtime" =~ ^[0-9]+$ && "$now" =~ ^[0-9]+$ ]]; then
     printf '%s\n' "$(( now - mtime ))"
@@ -786,7 +804,8 @@ lock_test_pause() {
 read_generation_nonce() {
   local generation_file="$1/generation" nonce=""
   [[ -r "$generation_file" ]] || return 0
-  IFS= read -r nonce < "$generation_file" || nonce=""
+  # The owner may remove the file between the check and the read.
+  { IFS= read -r nonce < "$generation_file"; } 2>/dev/null || nonce=""
   printf '%s\n' "$nonce"
 }
 
@@ -800,7 +819,7 @@ read_legacy_lock_pid() {
   local directory="$1" file line pid
   for file in "$directory/owner" "$directory/owner-pid"; do
     [[ -r "$file" ]] || continue
-    IFS= read -r line < "$file" || line=""
+    { IFS= read -r line < "$file"; } 2>/dev/null || line=""
     pid="${line%%[[:space:]]*}"
     [[ "$pid" =~ ^[0-9]+$ ]] && { printf '%s\n' "$pid"; return 0; }
   done
@@ -1722,6 +1741,15 @@ ensure_proxy() {
       trap - EXIT
       return 1
     }
+    # Without its own config CLIProxyAPI falls back to config.yaml in its
+    # working directory, which is never an acceptable source.
+    if [[ ! -r "$proxy_config" ]]; then
+      record_proxy_recovery "proxy config is missing"
+      printf '%s\n' "claudex: the compatibility service config $proxy_config is missing or unreadable. Rerun the Claudex installer to restore it." >&2
+      release_proxy_lock "$lock_dir" "$owner_nonce"
+      trap - EXIT
+      return 1
+    fi
     log_dir="$CLAUDE_CONFIG_DIR/logs"
     mkdir -p "$log_dir"
     (
@@ -1732,11 +1760,16 @@ ensure_proxy() {
       scrub_competing_provider_routing
       unset BUN_OPTIONS CLAUDE_CODE_SUBAGENT_MODEL CLAUDEX_PROXY_TOKEN
       unset CLAUDEX_CONFIG_DIR CLAUDEX_CLAUDE_CONFIG_DIR CLAUDEX_INSTRUCTION_BRIDGE
-      if [[ -r "$proxy_config" ]]; then
-        exec nohup "$proxy_bin" -config "$proxy_config"
-      else
-        exec nohup "$proxy_bin"
-      fi
+      # CLIProxyAPI loads .env from its working directory and lets token store
+      # variables override -config, so a project's .env could redirect it.
+      # Start it in the private config directory, as Windows does, and drop
+      # any inherited store selection.
+      cd "$claudex_config_dir" || exit 1
+      unset HOME_JWT
+      for proxy_environment_name in $(compgen -e); do
+        case "$proxy_environment_name" in GITSTORE_*|PGSTORE_*|OBJECTSTORE_*) unset "$proxy_environment_name" ;; esac
+      done
+      exec nohup "$proxy_bin" -config "$proxy_config"
     ) >"$log_dir/cliproxyapi.log" 2>&1 </dev/null &
     proxy_pid=$!
     if ! write_managed_proxy_pid "$proxy_pid"; then
@@ -1840,7 +1873,7 @@ run_claude_update_worker() {
   local now last=0 lock_dir="$update_dir/lock" lock_nonce completed temporary
   mkdir -p "$update_dir"
   now=$(date +%s)
-  if [[ -r "$stamp" ]]; then read -r last < "$stamp" || last=0; fi
+  if [[ -r "$stamp" ]]; then { read -r last < "$stamp"; } 2>/dev/null || last=0; fi
   [[ "$last" =~ ^[0-9]+$ ]] || last=0
   (( now - last >= interval )) || return 0
 
@@ -1865,7 +1898,7 @@ run_claude_update_worker() {
   # lock acquisition. Recheck while serialized before invoking Claude.
   now=$(date +%s)
   last=0
-  if [[ -r "$stamp" ]]; then read -r last < "$stamp" || last=0; fi
+  if [[ -r "$stamp" ]]; then { read -r last < "$stamp"; } 2>/dev/null || last=0; fi
   [[ "$last" =~ ^[0-9]+$ ]] || last=0
   if (( now - last < interval )); then
     release_owned_lock "$lock_dir" "$lock_nonce"
@@ -1900,7 +1933,7 @@ maybe_update_claude() {
   local update_dir="$claudex_config_dir/update" stamp="$claudex_config_dir/update/last-success" now last=0
   now=$(date +%s)
   if [[ -r "$stamp" ]]; then
-    read -r last < "$stamp" || last=0
+    { read -r last < "$stamp"; } 2>/dev/null || last=0
   fi
   [[ "$last" =~ ^[0-9]+$ ]] || last=0
   (( now - last >= CLAUDEX_CLAUDE_UPDATE_INTERVAL_SECONDS )) || return 0
@@ -2008,7 +2041,20 @@ load_claude_capabilities() {
     printf '%s\n' 'claudex: Claude Code was not found. Install Claude Code and retry.' >&2
     return 1
   }
-  claude_help_cache=$(claude --help 2>/dev/null || true)
+  # The help call also checks whether this Claude Code build still runs the
+  # managed preload (ahead of time builds from 2.1.339 ignore BUN_OPTIONS).
+  claude_preload_supported=0
+  local preload_probe_file=""
+  if [[ "${BUN_OPTIONS:-}" == "$managed_preload_option"* ]]; then
+    preload_probe_file=$(mktemp "$claudex_config_dir/.preload-probe.XXXXXX" 2>/dev/null) || preload_probe_file=""
+  fi
+  if [[ -n "$preload_probe_file" ]]; then
+    claude_help_cache=$(CLAUDEX_PRELOAD_PROBE_FILE="$preload_probe_file" claude --help 2>/dev/null || true)
+    [[ ! -s "$preload_probe_file" ]] || claude_preload_supported=1
+    rm -f "$preload_probe_file"
+  else
+    claude_help_cache=$(claude --help 2>/dev/null || true)
+  fi
   [[ -n "$claude_help_cache" ]] || {
     printf '%s\n' 'claudex: Claude Code did not return its capability list.' >&2
     return 1
@@ -2174,7 +2220,10 @@ doctor() {
   printf '%s\n' "CLIProxyAPI: ${proxy_version}"
   "$codex_session_helper" status
   printf '%s\n' "Proxy: healthy at ${CLAUDEX_PROXY_URL}"
-  printf '%s\n' "Saved model: $(model_name "$saved_model") (${saved_model})"
+  # Claudex passes --model on every launch, so the model saved by /model
+  # applies only until the next launch.
+  printf '%s\n' "Launch model: $(model_name "$CLAUDEX_MODEL") (${CLAUDEX_MODEL})"
+  printf '%s\n' "Last /model choice: $(model_name "$saved_model") (${saved_model})"
   printf '%s\n' "Default permission mode: ${CLAUDEX_PERMISSION_MODE}"
   printf '%s\n' "Auto mode classifier: ${CLAUDEX_AUTO_MODE_MODEL} (only used when auto mode is selected)"
   printf '%s\n' "Auto mode provider: Codex/OpenAI through the authenticated loopback bridge"
@@ -2197,7 +2246,7 @@ doctor() {
   printf '%s\n' "Plan mode policy: ${CLAUDEX_PLAN_MODE_POLICY} (implementation first unless planning is genuinely required)"
   printf '%s\n' "Rendering: stable mode with native terminal cursor"
   printf '%s\n' "Terminal UI: fullscreen (launch command hidden while Claudex is open)"
-  printf '%s\n' "Header model name: $(model_name "$saved_model")"
+  printf '%s\n' "Header model name: $(model_name "$CLAUDEX_MODEL")"
   printf '%s\n' "Mouse pointer: ${CLAUDEX_MOUSE_POINTER_SHAPE}"
   printf '%s\n' "Isolation: Claudex config at ${CLAUDE_CONFIG_DIR}; normal Claude config is untouched"
 
@@ -2484,6 +2533,17 @@ fi
 
 if (( use_proxy )) || [[ -n "$effort_mode" ]]; then
   load_claude_capabilities
+  if (( use_proxy )) && [[ "${BUN_OPTIONS:-}" == "$managed_preload_option"* ]] && (( ! claude_preload_supported )); then
+    if [[ -n "$inherited_bun_options" ]]; then export BUN_OPTIONS="$inherited_bun_options"; else unset BUN_OPTIONS; fi
+    if [[ "${CLAUDEX_INTERACTIVE_TUI:-}" == 1 ]]; then
+      preload_notice_file="$claudex_config_dir/run/preload-notice"
+      preload_notice_key=$(printf '%s' "$claude_help_cache" | cksum | awk '{print $1 "-" $2}')
+      if [[ "$(cat "$preload_notice_file" 2>/dev/null || true)" != "$preload_notice_key" ]]; then
+        printf '%s\n' "claudex: this Claude Code build ignores Claudex's terminal preload, so typing /model astraplan and the ChatGPT plan label in the welcome banner are unavailable. Pick GPT-6.3 Astraplan in the /model menu or start with claudex --astraplan." >&2
+        mkdir -p "$claudex_config_dir/run" 2>/dev/null && printf '%s\n' "$preload_notice_key" > "$preload_notice_file" 2>/dev/null || true
+      fi
+    fi
+  fi
 else
   command -v claude >/dev/null 2>&1 || {
     printf '%s\n' 'claudex: Claude Code was not found. Install Claude Code and retry.' >&2
@@ -2719,6 +2779,13 @@ if (( use_proxy )) && [[ -n "$start_model" ]] && (( ! forwarded_model_specified 
   if [[ "$start_model" == opusplan ]]; then export CLAUDEX_MODEL_MODE=solplan; fi
 elif (( use_proxy && forwarded_model_specified )) && [[ "$start_model" == opusplan ]]; then
   export CLAUDEX_MODEL_MODE=solplan
+fi
+if (( use_proxy )); then
+  # The status line treats a saved /model choice as current only once it
+  # differs from what was saved when this session started.
+  CLAUDEX_LAUNCH_SAVED_MODEL=$(jq -r 'if (.model | type) == "string" then .model else "" end' \
+    "$claudex_config_dir/settings.json" 2>/dev/null) || CLAUDEX_LAUNCH_SAVED_MODEL=""
+  export CLAUDEX_LAUNCH_SAVED_MODEL
 fi
 case "$effort_mode" in
   ultracode)

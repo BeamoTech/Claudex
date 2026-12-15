@@ -1,5 +1,21 @@
 'use strict';
 
+// Claude Code 2.1.339 and later are compiled ahead of time and ignore
+// BUN_OPTIONS preloads. The launcher asks this file to record that it ran
+// during one capability check; a probe run installs nothing.
+function recordPreloadProbe() {
+  const probeFile = process.env.CLAUDEX_PRELOAD_PROBE_FILE;
+  if (!probeFile) return false;
+  delete process.env.CLAUDEX_PRELOAD_PROBE_FILE;
+  try {
+    require('node:fs').writeFileSync(probeFile, 'preload\n');
+  } catch {
+    // The launcher treats a missing record as an unsupported preload.
+  }
+  return true;
+}
+const preloadProbeOnly = recordPreloadProbe();
+
 // Claude Code 2.1.211 has no supported setting for replacing its hardcoded
 // "API Usage Billing" welcome label for a custom API-compatible backend.
 // Claudex replaces only that one startup field with the real ChatGPT plan.
@@ -377,7 +393,10 @@ class InputAliasRewriter {
       return;
     }
     if (bytes[1] !== 0x5b) {
+      // Alt key bindings (word moves, Alt-Backspace, Alt-D) edit the prompt in
+      // ways this tracker does not model, so stop trusting it until submit.
       this.control = null;
+      this.reliable = false;
       return;
     }
     const final = bytes[bytes.length - 1];
@@ -391,6 +410,12 @@ class InputAliasRewriter {
 
   applyCsi(parameters, final) {
     const count = Math.max(1, Number.parseInt(parameters, 10) || 1);
+    if (parameters.includes(';') || final === 0x75) {
+      // Modified keys (Ctrl or Alt arrows move by word) and CSI u key reports
+      // carry edits the tracker cannot reproduce.
+      this.reliable = false;
+      return;
+    }
     if (final === 0x44) { // Cursor left.
       if (this.reliable) this.cursor = Math.max(0, this.cursor - count);
     } else if (final === 0x43) { // Cursor right.
@@ -450,6 +475,10 @@ class InputAliasRewriter {
       this.insertUnit('\t', start, end);
     } else if (byte >= 0x20 && byte <= 0x7e) {
       this.insertUnit(String.fromCharCode(byte), start, end);
+    } else if (byte < 0x20) {
+      // Ctrl-W, Ctrl-K, Ctrl-Y, Ctrl-T, Ctrl-B, Ctrl-F and other bindings edit
+      // or move within the prompt in ways the tracker does not model.
+      this.reliable = false;
     } else if (byte >= 0x80) {
       const expected = utf8SequenceLength(byte);
       if (expected === 1) this.insertUnit('\ufffd', start, end);
@@ -525,7 +554,7 @@ function rewriteSolplanInput(text) {
   return defaultInputRewriter.rewrite(text);
 }
 
-if (process.stdin.isTTY || process.env.CLAUDEX_TEST_TTY_INPUT === '1') {
+if (!preloadProbeOnly && (process.stdin.isTTY || process.env.CLAUDEX_TEST_TTY_INPUT === '1')) {
   // Bun's native stdin implementation dispatches raw-mode input directly to
   // registered listeners instead of consistently calling the JavaScript
   // EventEmitter.emit method. Wrap the listener boundary, and the read method
@@ -592,7 +621,7 @@ if (process.stdin.isTTY || process.env.CLAUDEX_TEST_TTY_INPUT === '1') {
 // The replacement preserves Claude Code's absolute cursor anchor, fills the
 // original field width, restores the native writer immediately, and never runs
 // for print/JSON output.
-installWelcomePlanFilter();
+if (!preloadProbeOnly) installWelcomePlanFilter();
 
 module.exports = {
   chatGptPlanLabel,

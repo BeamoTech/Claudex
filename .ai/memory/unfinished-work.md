@@ -18,7 +18,14 @@ claim against current source before acting on it.
   both platforms; CLX-2026-12-14-08 engineering items fixed or documented;
   website author metadata names Jallieson; both full suites pass; PR with
   recorded review; release 1.7.1 with packages and website updated.
-- Next action: run parallel read only audits, then fix on this branch.
+- Progress: `7974d38` fixes the long project folder resume footer and the
+  Windows env export parity (CLX-2026-12-14-08 items). Website branch
+  `fix/jallieson-author` (`3d80571`, local) names Jallieson; 34/34 tests in
+  WSL. Auth audit done: a subagent implements its 8 findings in a worktree
+  (bridge without refresh token, Codex owned refresh, Windows `expired`
+  and limit parity, plan labels, messages, logout teardown).
+- Next action: merge the auth worktree branch, fix the launcher, Windows,
+  installer and docs audit findings, then run both full suites.
 
 ## CLX-2026-12-14-09: automated review and labeler availability (open)
 
@@ -428,7 +435,9 @@ claim against current source before acting on it.
   - Managed models are hardwired to GPT-5.6 Sol/Terra/Luna, which the Codex
     catalog now marks legacy. CLIProxyAPI v8.1.27 hides `gpt-5.6-sol` and
     `gpt-5.6-terra`; the pin is still 7.2.80. `gpt-6.3-astra` shipped
-    2026-12-11 and needs Codex CLI 0.177.0 or newer.
+    2026-12-11. Correction (2026-12-15): only Codex's bundled catalog sets
+    0.177.0 as a minimum; the server catalog lists Astra for 0.172.0, and
+    managed sessions reach it through CLIProxyAPI, so no Codex floor.
   - Windows: `Protect-PrivatePath` (`Set-Acl`) fails with
     `SeSecurityPrivilege` for non elevated users whenever the target already
     has a protected DACL, which Claudex itself creates. Reproduced on Windows

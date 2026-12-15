@@ -5,6 +5,43 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
 
 ## [Unreleased]
 
+### Security
+
+- Started the compatibility service from the private Claudex configuration
+  folder with external token store variables removed on macOS and Linux, so a
+  `.env` file in the project folder can no longer redirect where it stores
+  credentials. A missing or unreadable service configuration now fails with a
+  repair hint instead of starting with defaults.
+
+### Fixed
+
+- Recognized the newer Claude Code options `--autocompact`,
+  `--permission-prompts`, `--system-prompt-snapshot`, `--environment`,
+  `--cloud`, `--teleport`, `--desktop`, `--allow-account-switch` and
+  `--restricted`, so their values are never mistaken for a prompt and hosted
+  session commands reach Claude Code unchanged.
+- A Claudex model shortcut combined with a native Claude Code command such as
+  `--remote-control` now stops with a clear message instead of silently
+  dropping the shortcut.
+- A Claudex session started from inside another managed session no longer
+  inherits its model mode, effort, or extra instruction folders.
+- The status line no longer shows Astraplan for a session started with another
+  model just because an earlier session saved Astraplan as the default.
+- The `/model astraplan` input alias stops rewriting after editing keys it
+  cannot follow (such as `Ctrl-W`, `Ctrl-K`, Alt word keys and modified
+  arrows), so a changed prompt is never replaced with a stray `opusplan`
+  message.
+- Lock and status line timestamps use GNU `stat` first, and lock files that
+  disappear mid read no longer print shell errors.
+- `claudex doctor` shows the launch model and the last `/model` choice
+  separately.
+- Claude Code 2.1.339 and later ignore Claudex's terminal preload. Claudex now
+  detects this, restores your own `BUN_OPTIONS`, and says once that typed
+  `/model astraplan` and the welcome banner plan label are unavailable on that
+  build; GPT-6.3 Astraplan remains in the `/model` menu and `--astraplan`.
+- Release publication only marks a release as latest when its version is not
+  older than the current latest release.
+
 ## [1.7.0] - 2026-12-14
 
 ### Changed

@@ -426,6 +426,45 @@ case_statusline_current_usage_fallback() {
   pass "$name"
 }
 
+# Load one top level function from a shipped script without running the script.
+load_function() {
+  local file="$1" name="$2" body
+  body=$(awk -v name="$name" '$0 ~ "^" name "\\(\\) \\{" { on = 1 } on { print } on && /^}/ { exit }' "$file")
+  [[ -n "$body" ]] || return 1
+  eval "$body"
+}
+
+case_lock_age_and_racy_reads() {
+  local name=lock_age_and_racy_reads directory="$tmp/lock_age_and_racy_reads" age mtime output
+  mkdir -p "$directory/cwd" "$directory/lock/generation" "$directory/legacy/owner"
+  load_function "$root/claudex" lock_age_seconds \
+    && load_function "$root/claudex" read_generation_nonce \
+    && load_function "$root/claudex" read_legacy_lock_pid \
+    && load_function "$root/statusline" statusline_file_mtime \
+    || { failed "$name" 'could not load the helper functions'; return; }
+  : > "$directory/old"
+  touch -t 200001010000 "$directory/old"
+  # GNU stat -f treats a BSD format operand as a path, so a file named '%m'
+  # in the working directory must not turn every lock age into zero.
+  : > "$directory/cwd/%m"
+  age=$(cd "$directory/cwd" && lock_age_seconds "$directory/old")
+  mtime=$(cd "$directory/cwd" && statusline_file_mtime "$directory/old")
+  if [[ ! "$age" =~ ^[0-9]+$ ]] || (( age < 86400 )); then
+    failed "$name" "lock age of an old file was '$age'"
+  elif [[ ! "$mtime" =~ ^[0-9]+$ ]] || (( mtime > 946771200 )); then
+    failed "$name" "status line mtime was '$mtime'"
+  else
+    # A lock file that vanishes or changes type between the readable check and
+    # the read must yield an empty value without writing to the terminal.
+    output=$( { read_generation_nonce "$directory/lock"; read_legacy_lock_pid "$directory/legacy" || true; } 2>&1)
+    if [[ -n "$output" ]]; then
+      failed "$name" "racy lock reads printed: $output"
+    else
+      pass "$name"
+    fi
+  fi
+}
+
 for case_name in \
   case_lock_release_race \
   case_release_failure_keeps_sync_status \
@@ -438,7 +477,8 @@ for case_name in \
   case_appserver_window_without_duration \
   case_missing_used_percent_is_unknown \
   case_curl_config_removed_on_interrupt \
-  case_statusline_current_usage_fallback; do
+  case_statusline_current_usage_fallback \
+  case_lock_age_and_racy_reads; do
   if [[ -z "${CLAUDEX_HELPER_AUDIT_CASES:-}" || " $CLAUDEX_HELPER_AUDIT_CASES " == *" ${case_name#case_} "* ]]; then
     "$case_name"
   fi

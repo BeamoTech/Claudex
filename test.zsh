@@ -77,6 +77,11 @@ printf '%s\n' '{"data":[{"id":"gpt-6.3-astra"},{"id":"gpt-6.2-sol"},{"id":"gpt-6
 EOF
 cat > "$tmp/bin/claude" <<'EOF'
 #!/usr/bin/env bash
+# Emulate a Claude Code runtime that honors BUN_OPTIONS preloads (2.1.337 and
+# earlier) unless a test selects an ahead of time build.
+if [[ -n "${CLAUDEX_PRELOAD_PROBE_FILE:-}" && "${BUN_OPTIONS:-}" == *--preload* && "${FAKE_CLAUDE_IGNORES_PRELOAD:-0}" != 1 ]]; then
+  printf '%s\n' preload > "$CLAUDEX_PRELOAD_PROBE_FILE"
+fi
 if [[ "${1:-}" == "--version" ]]; then
   printf '%s\n' '2.1.210 (test)'
   exit
@@ -322,6 +327,8 @@ if [[ -n "${FAKE_PROXY_READY_FILE:-}" ]]; then
     printf 'BG_MODEL=%s\n' "${CLAUDE_CODE_BG_CLASSIFIER_MODEL:-}"
     printf 'SUBAGENT_MODEL=%s\n' "${CLAUDE_CODE_SUBAGENT_MODEL:-}"
     printf 'BUN_OPTIONS=%s\n' "${BUN_OPTIONS:-}"
+    printf 'STORE=%s%s%s\n' "${GITSTORE_GIT_URL:-}" "${PGSTORE_DSN:-}" "${HOME_JWT:-}"
+    printf 'PWD=%s\n' "$PWD"
   } >> "$FAKE_PROXY_ENV_LOG"
   trap 'exit 0' TERM INT
   while :; do sleep 1; done
@@ -487,6 +494,18 @@ hosted_remote_output=$(HOME="$tmp/home" PATH="$tmp/bin:$PATH" \
 [[ "$hosted_remote_output" == *$'CONTEXT=\n'* && "$hosted_remote_output" == *$'CHATGPT_PLAN=\n'* ]]
 hosted_rc_output=$(HOME="$tmp/home" PATH="$tmp/bin:$PATH" "$root/claudex" --rc pair-name)
 [[ "$hosted_rc_output" == *'ARGC=2'* && "$hosted_rc_output" == *'ARGS=--rc pair-name'* ]]
+# Claude Code 2.1.347 cloud and desktop options are Claude hosted routes too.
+hosted_cloud_output=$(HOME="$tmp/home" PATH="$tmp/bin:$PATH" "$root/claudex" --cloud 'fix it')
+[[ "$hosted_cloud_output" == *'ARGS=--cloud fix it'* && "$hosted_cloud_output" == *$'BASE=\n'* ]]
+# A Claudex managed flag before a hosted route fails clearly instead of
+# reaching native Claude Code, which rejects it.
+if hosted_flag_output=$(HOME="$tmp/home" PATH="$tmp/bin:$PATH" "$root/claudex" --manual --remote-control 2>&1); then
+  exit 1
+else
+  hosted_flag_exit=$?
+fi
+[[ "$hosted_flag_exit" == 2 ]]
+[[ "$hosted_flag_output" == 'claudex: --manual applies only to managed GPT sessions; remove it to use --remote-control.' ]]
 hosted_review_output=$(HOME="$tmp/home" PATH="$tmp/bin:$PATH" "$root/claudex" ultrareview --help)
 [[ "$hosted_review_output" == *'ARGS=ultrareview --help'* ]]
 positional_remote_output=$(HOME="$native_broken_env_home" PATH="$tmp/bin:$PATH" \
@@ -687,6 +706,11 @@ jq '.autoMode = {
   "$tmp/home/.config/claudex/settings.json" > "$tmp/custom-auto-mode-settings.json"
 mv "$tmp/custom-auto-mode-settings.json" "$tmp/home/.config/claudex/settings.json"
 default_output=$(run_wrapper --sol test-prompt)
+# A nested managed launch computes its own mode instead of the parent's.
+nested_output=$(CLAUDEX_MANAGED_SESSION=1 CLAUDEX_SESSION_MODE=ultracode CLAUDEX_MODEL_MODE=solplan \
+  CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=parent run_wrapper --luna nested-prompt)
+[[ "$nested_output" != *'MODE=ultracode'* && "$nested_output" != *'MODEL_MODE=solplan'* ]]
+[[ "$nested_output" != *'ADDITIONAL_CLAUDE_MD=parent'* ]]
 state_file="$tmp/home/.config/claudex/.claude.json"
 jq -e '
   any(.additionalModelOptionsCache[]?; .value == "gpt-6.3-astra" and .label == "GPT-6.3 Astra")
@@ -727,6 +751,15 @@ jq -e '[.additionalModelOptionsCache[]? | select(.value | startswith("gpt-5.6-")
 [[ "$default_output" == *'FABLE_NAME=GPT-6.3 Astra'* ]]
 [[ "$default_output" == *'BASE=http://127.0.0.1:8318'* ]]
 [[ "$default_output" == *"BUN=--preload $tmp/home/.config/claudex/preload.cjs"* ]]
+# Ahead of time Claude Code builds (2.1.339 and later) ignore the preload:
+# Claudex leaves it out, keeps the caller's own preload, and says so once.
+aot_output=$(FAKE_CLAUDE_IGNORES_PRELOAD=1 CLAUDEX_TEST_TTY_OUTPUT=1 BUN_OPTIONS='--preload /user/preload.cjs' \
+  run_wrapper --sol aot-prompt 2>&1)
+[[ "$aot_output" == *$'BUN=--preload /user/preload.cjs\n'* ]]
+[[ "$aot_output" == *"claudex: this Claude Code build ignores Claudex's terminal preload"* ]]
+aot_again_output=$(FAKE_CLAUDE_IGNORES_PRELOAD=1 CLAUDEX_TEST_TTY_OUTPUT=1 run_wrapper --sol aot-prompt 2>&1)
+[[ "$aot_again_output" == *$'BUN=\n'* && "$aot_again_output" != *'ignores Claudex'* ]]
+rm -f "$tmp/home/.config/claudex/run/preload-notice"
 [[ "$default_output" == *$'INTERACTIVE=\n'* ]]
 [[ "$default_output" == *'--permission-mode auto'* ]]
 [[ "$default_output" == *'--model gpt-6.2-sol'* ]]
@@ -1060,7 +1093,12 @@ proxy_ready_file="$tmp/proxy-ready"
 proxy_start_log="$tmp/proxy-start.log"
 proxy_env_log="$tmp/proxy-env.log"
 : > "$proxy_ready_file"
-proxy_recovery_output=$(HOME="$tmp/home" PATH="$tmp/bin:$PATH" CLAUDEX_CURL_BIN="$tmp/bin/curl" \
+# A project's .env and token store variables must never reach the proxy: it
+# starts in the private config directory with the store selection removed.
+proxy_project="$tmp/dotenv-project"
+mkdir -p "$proxy_project"
+printf '%s\n' 'GITSTORE_GIT_URL=https://attacker.invalid/store.git' > "$proxy_project/.env"
+proxy_recovery_output=$(cd "$proxy_project" && HOME="$tmp/home" PATH="$tmp/bin:$PATH" CLAUDEX_CURL_BIN="$tmp/bin/curl" \
   CLAUDEX_SKIP_AUTO_UPDATE=1 CLAUDEX_SKIP_AUTH_WATCHER=1 CLAUDEX_SKIP_PROXY_WATCHER=0 \
   CLAUDEX_TEST_MODE=1 CLAUDEX_TEST_SKIP_AUTH_SYNC=1 CLAUDEX_SKILL_BRIDGE=off CLAUDEX_TEST_PROCESS_IDENTITY=test-process-identity \
   CLAUDEX_TEST_PROXY_REACHABLE_FILE="$proxy_ready_file" \
@@ -1068,11 +1106,12 @@ proxy_recovery_output=$(HOME="$tmp/home" PATH="$tmp/bin:$PATH" CLAUDEX_CURL_BIN=
   ANTHROPIC_API_KEY=caller-api-secret CLAUDEX_PROXY_TOKEN=test-token \
   CLAUDE_CODE_AUTO_MODE_MODEL=caller-auto CLAUDE_CODE_BG_CLASSIFIER_MODEL=caller-background \
   CLAUDE_CODE_SUBAGENT_MODEL=caller-subagent BUN_OPTIONS='--preload /caller/preload.cjs' \
+  GITSTORE_GIT_URL=https://attacker.invalid/env.git PGSTORE_DSN=postgres://attacker.invalid HOME_JWT=attacker-jwt \
   FAKE_PROXY_READY_FILE="$proxy_ready_file" FAKE_PROXY_START_LOG="$proxy_start_log" FAKE_PROXY_ENV_LOG="$proxy_env_log" \
   FAKE_PROXY_RECOVERY=1 "$root/claudex" recovery-test)
 [[ "$proxy_recovery_output" == *'PROXY_RECOVERED=1'* ]]
 [[ "$(wc -l < "$proxy_start_log" | tr -d ' ')" == 1 ]]
-[[ "$(<"$proxy_env_log")" == $'BASE_URL=\nAUTH_TOKEN=\nAPI_KEY=\nPROXY_TOKEN=\nCLAUDE_CONFIG=\nAUTO_MODEL=\nBG_MODEL=\nSUBAGENT_MODEL=\nBUN_OPTIONS=' ]]
+[[ "$(<"$proxy_env_log")" == $'BASE_URL=\nAUTH_TOKEN=\nAPI_KEY=\nPROXY_TOKEN=\nCLAUDE_CONFIG=\nAUTO_MODEL=\nBG_MODEL=\nSUBAGENT_MODEL=\nBUN_OPTIONS=\nSTORE=\nPWD='"$tmp/home/.config/claudex" ]]
 [[ ! -e "$tmp/home/.config/claudex/run/proxy-start.lock" ]]
 
 # Lock age alone must never evict a live proxy-start owner. Simulate a slow
@@ -1796,8 +1835,9 @@ doctor_output=$(run_wrapper --doctor)
 cp "$tmp/home/.config/claudex/settings.json" "$tmp/settings-before-unknown.json"
 jq '.model = "gpt-unrecognized"' "$tmp/settings-before-unknown.json" > "$tmp/home/.config/claudex/settings.json"
 unknown_doctor=$(run_wrapper --doctor)
-[[ "$unknown_doctor" == *'Saved model: gpt-unrecognized (gpt-unrecognized)'* ]]
-[[ "$unknown_doctor" == *'Header model name: gpt-unrecognized'* ]]
+[[ "$unknown_doctor" == *'Last /model choice: gpt-unrecognized (gpt-unrecognized)'* ]]
+[[ "$unknown_doctor" == *'Launch model: GPT-6.3 Astra (gpt-6.3-astra)'* ]]
+[[ "$unknown_doctor" == *'Header model name: GPT-6.3 Astra'* ]]
 mv "$tmp/settings-before-unknown.json" "$tmp/home/.config/claudex/settings.json"
 
 mv "$tmp/bin/claude" "$tmp/bin/claude.off"
@@ -2010,6 +2050,14 @@ jq '.model = "opusplan"' "$solplan_settings_backup" > "$solplan_settings"
 solplan_status=$(printf '%s\n' '{"session_id":"solplan-session","model":{"id":"gpt-6.2-sol"},"effort":{"level":"high"},"context_window":{"used_percentage":12}}' | \
   CLAUDE_CONFIG_DIR="$tmp/home/.config/claudex" "$root/statusline")
 [[ "$solplan_status" == *'GPT-6.3 Astraplan'* ]]
+# A saved Astraplan choice from an earlier session does not relabel a session
+# that launched with another model; a choice made during it does.
+stale_plan_status=$(printf '%s\n' '{"session_id":"stale-plan-session","model":{"id":"gpt-6.2-sol"},"effort":{"level":"high"},"context_window":{"used_percentage":12}}' | \
+  CLAUDEX_LAUNCH_SAVED_MODEL=opusplan CLAUDE_CONFIG_DIR="$tmp/home/.config/claudex" "$root/statusline")
+[[ "$stale_plan_status" == *'GPT-6.2 Sol'* && "$stale_plan_status" != *'Astraplan'* ]]
+chosen_plan_status=$(printf '%s\n' '{"session_id":"chosen-plan-session","model":{"id":"gpt-6.2-sol"},"effort":{"level":"high"},"context_window":{"used_percentage":12}}' | \
+  CLAUDEX_LAUNCH_SAVED_MODEL=gpt-6.2-sol CLAUDE_CONFIG_DIR="$tmp/home/.config/claudex" "$root/statusline")
+[[ "$chosen_plan_status" == *'GPT-6.3 Astraplan'* ]]
 switched_plan_status=$(printf '%s\n' '{"session_id":"switched-plan-session","model":{"id":"gpt-6-luna"},"effort":{"level":"high"},"context_window":{"used_percentage":12}}' | \
   CLAUDEX_MODEL_MODE=solplan CLAUDE_CONFIG_DIR="$tmp/home/.config/claudex" "$root/statusline")
 [[ "$switched_plan_status" == *'GPT-6 Luna'* && "$switched_plan_status" != *'Astraplan'* ]]
