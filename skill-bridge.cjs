@@ -5,7 +5,6 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
-const childProcess = require('child_process');
 
 const BRIDGE_SCHEMA = 3;
 const BRIDGE_FORMAT = 'skills-v8-stable-snapshots-20261214';
@@ -13,6 +12,20 @@ const MAX_FILES = 4096;
 const MAX_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_TREE_BYTES = 64 * 1024 * 1024;
 const MAX_DEPTH = 32;
+// One published generation holds every bridged skill, so it has its own,
+// larger bounds. Skills that would exceed them are left out in precedence
+// order with a warning instead of failing the launch.
+const MAX_GENERATION_FILES = 32768;
+const MAX_GENERATION_BYTES = 512 * 1024 * 1024;
+// Room kept for the manifest, plugin manifests, and the reference hook.
+const GENERATION_RESERVED_FILES = 64;
+const GENERATION_RESERVED_BYTES = 4 * 1024 * 1024;
+// Adapting SKILL.md frontmatter can grow it slightly.
+const GENERATION_SKILL_SLACK_BYTES = 4096;
+// Codex scans ordinary skill roots recursively to this depth and skips hidden
+// folders below the root (codex-rs ext/skills loader/discovery.rs).
+const CODEX_SKILL_SCAN_DEPTH = 6;
+const CODEX_SKILL_SCAN_DIRECTORIES = 2000;
 const MAX_GENERATIONS_PER_PROJECT = 8;
 const MAX_TOTAL_GENERATIONS = 256;
 const MAX_STAGE_DIRECTORIES = 8;
@@ -203,6 +216,12 @@ function instructionAt(directory, boundary, scope, warnings, fallbackFilenames =
         warnings.push(`Ignored Codex instruction symlink outside its ${scope} boundary: ${candidate}`);
         continue;
       }
+      // A configured fallback name such as .env, or a harmless name linked to
+      // a credential file, must never reach the model's instruction context.
+      if (sensitivePath(candidate) || sensitivePath(resolved)) {
+        warnings.push(`Ignored Codex instruction file that may contain credentials: ${candidate}`);
+        continue;
+      }
       if (linkStat.isSymbolicLink()) stat = fs.statSync(resolved);
       if (!stat.isFile()) {
         warnings.push(`Ignored unsupported Codex instruction file: ${candidate}`);
@@ -241,7 +260,11 @@ function discoverInstructions(projectDir, repoRoot, warnings, config = effective
   const files = [];
   const global = instructionAt(codexHome, codexHome, 'global', warnings);
   if (global) files.push(global);
-  if (!globalOnly) {
+  const projectAllowed = !config.projectTrusted || config.projectTrusted.active !== 'untrusted';
+  if (!globalOnly && !projectAllowed) {
+    warnings.push('Codex marks this project untrusted, so its AGENTS.md instructions were not bridged.');
+  }
+  if (!globalOnly && projectAllowed) {
     for (const directory of ancestry(projectDir, repoRoot).reverse()) {
       const project = instructionAt(directory, repoRoot, 'project', warnings, config.fallbackFilenames);
       if (project) files.push(project);
@@ -327,11 +350,19 @@ function replaceFrontmatterField(markdown, key, value) {
   });
   if (index >= 0) {
     const scalar = yamlMappingEntry(lines[index]).value.trim();
+    // A top-level value continues on every following line that is indented
+    // (plain, quoted, and block scalars alike), and an empty value may also
+    // own a block sequence at column zero. Replace all of it so no orphan
+    // continuation line is left behind as invalid YAML.
     let end = index + 1;
-    if (scalar === '' || /^[>|][+-]?[0-9]*$/.test(scalar)) {
-      while (end < lines.length && (lines[end].trim() === '' || /^\s+/.test(lines[end]))) end++;
+    let last = index;
+    while (end < lines.length) {
+      const next = lines[end];
+      if (next.trim() === '') { end++; continue; }
+      if (/^[ \t]/.test(next) || (scalar === '' && /^-(?:[ \t]|$)/.test(next))) { last = end; end++; continue; }
+      break;
     }
-    lines.splice(index, end - index, line);
+    lines.splice(index, last - index + 1, line);
   } else lines.unshift(line);
   const body = lines.join(parsed.eol);
   return `${parsed.open}${parsed.eol}${body}${parsed.closePrefix}---${parsed.closeEol}${parsed.rest}`;
@@ -524,52 +555,169 @@ function splitTomlTopLevel(source) {
   return parts;
 }
 
-function codexSystemConfigFile() {
-  if (process.env.CLAUDEX_CODEX_SYSTEM_CONFIG_FILE) return path.resolve(expandHome(process.env.CLAUDEX_CODEX_SYSTEM_CONFIG_FILE));
-  return isWindows
-    ? path.join(process.env.ProgramData || 'C:\\ProgramData', 'Codex', 'config.toml')
-    : '/etc/codex/config.toml';
+// Codex's system folder is `<ProgramData>\OpenAI\Codex` on Windows (the
+// ProgramData known folder, normally %ProgramData%) and `/etc/codex`
+// elsewhere (codex-rs config/src/loader/mod.rs). Its admin skills live in the
+// `skills` folder beside the system config.toml.
+function codexSystemDirectory(platform = process.platform, programData = process.env.ProgramData) {
+  return platform === 'win32'
+    ? path.win32.join(programData || 'C:\\ProgramData', 'OpenAI', 'Codex')
+    : '/etc/codex';
 }
 
-function codexProjectTrusted(repoRoot) {
-  const forced = String(process.env.CLAUDEX_CODEX_PROJECT_TRUST || '').toLowerCase();
-  if (forced === 'trusted') return true;
-  if (forced === 'untrusted') return false;
-  let trusted = true;
+function codexSystemConfigFile() {
+  if (process.env.CLAUDEX_CODEX_SYSTEM_CONFIG_FILE) return path.resolve(expandHome(process.env.CLAUDEX_CODEX_SYSTEM_CONFIG_FILE));
+  return path.join(codexSystemDirectory(), 'config.toml');
+}
+
+function codexAdminSkillsRoot() {
+  if (process.env.CLAUDEX_CODEX_ADMIN_SKILLS_DIR) return path.resolve(expandHome(process.env.CLAUDEX_CODEX_ADMIN_SKILLS_DIR));
+  return path.join(path.dirname(codexSystemConfigFile()), 'skills');
+}
+
+// Codex records trust as `[projects."<path>"] trust_level = "trusted"` in its
+// system or user config (codex-rs config/src/project_trust.rs). Keys are
+// compared as written, ignoring ASCII case only on Windows, against the
+// canonical and the original spelling of the looked up directory.
+function codexProjectTrustEntries() {
+  const entries = new Map();
   for (const file of [codexSystemConfigFile(), path.join(codexHome, 'config.toml')]) {
     let source;
     try { source = fs.readFileSync(file, 'utf8'); } catch { continue; }
     let table = null;
     for (const line of source.split(/\r?\n/)) {
-      const header = line.match(/^\s*\[\s*([^\]]+)\s*\]\s*(?:#.*)?$/);
-      if (header) { table = splitTomlDottedKey(header[1]); continue; }
-      if (!table || table.length !== 2 || table[0] !== 'projects') continue;
-      let configured;
-      try { configured = canonical(path.resolve(expandHome(table[1]))); } catch { continue; }
-      if (configured !== canonical(repoRoot)) continue;
+      const header = line.match(/^\s*\[\s*([^\][]+?)\s*\]\s*(?:#.*)?$/);
+      if (header) {
+        table = splitTomlDottedKey(header[1]);
+        if (table && table.length === 2 && table[0] === 'projects' && !entries.has(table[1])) entries.set(table[1], null);
+        continue;
+      }
+      if (/^\s*\[/.test(line)) { table = null; continue; }
       const assignment = tomlAssignment(line);
-      if (!assignment || assignment.keys.length !== 1 || assignment.keys[0] !== 'trust_level') continue;
-      const level = tomlString(assignment.value);
-      if (level === 'trusted') trusted = true;
-      if (level === 'untrusted') trusted = false;
+      if (!assignment) continue;
+      let key = null;
+      let value = null;
+      if (table && table.length === 2 && table[0] === 'projects'
+          && assignment.keys.length === 1 && assignment.keys[0] === 'trust_level') {
+        key = table[1];
+        value = assignment.value;
+      } else if (table && table.length === 1 && table[0] === 'projects'
+          && assignment.keys.length === 2 && assignment.keys[1] === 'trust_level') {
+        key = assignment.keys[0];
+        value = assignment.value;
+      } else if (table && table.length === 1 && table[0] === 'projects' && assignment.keys.length === 1) {
+        const inline = assignment.value.match(/^\{([\s\S]*)\}$/);
+        if (!inline) continue;
+        key = assignment.keys[0];
+        entries.set(key, entries.get(key) || null);
+        for (const piece of splitTomlTopLevel(inline[1])) {
+          const field = tomlAssignment(piece);
+          if (field && field.keys.length === 1 && field.keys[0] === 'trust_level') value = field.value;
+        }
+        if (value === null) continue;
+      } else continue;
+      const level = tomlString(value);
+      entries.set(key, level === 'trusted' || level === 'untrusted' ? level : null);
     }
   }
-  return trusted;
+  return entries;
 }
 
-function codexConfigFiles(projectDir, repoRoot, projectTrusted = codexProjectTrusted(repoRoot)) {
+function trustLookupSpellings(directory) {
+  if (!directory) return [];
+  const spellings = [];
+  for (const candidate of [canonical(directory), path.resolve(directory)]) {
+    if (!spellings.includes(candidate)) spellings.push(candidate);
+  }
+  return spellings;
+}
+
+function trustEntryFor(entries, spelling) {
+  if (entries.has(spelling)) return { found: true, level: entries.get(spelling) };
+  if (isWindows) {
+    const folded = spelling.toLowerCase();
+    const matches = [...entries.keys()].filter((key) => key.toLowerCase() === folded).sort(compareOrdinal);
+    if (matches.length) return { found: true, level: entries.get(matches[0]) };
+  }
+  return { found: false, level: null };
+}
+
+// The main repository root of a linked Git worktree, where Codex saves trust
+// for every worktree of that repository; otherwise the repository root.
+function mainRepositoryRoot(repoRoot) {
+  if (!repoRoot) return null;
+  const dotGit = path.join(repoRoot, '.git');
+  try {
+    const stat = fs.statSync(dotGit);
+    if (stat.isDirectory()) return repoRoot;
+    if (!stat.isFile()) return null;
+    const pointer = fs.readFileSync(dotGit, 'utf8').match(/^gitdir:\s*(.+?)\s*$/m);
+    if (!pointer) return null;
+    const gitDir = path.resolve(repoRoot, pointer[1]);
+    const common = fs.readFileSync(path.join(gitDir, 'commondir'), 'utf8').trim();
+    const commonDir = path.resolve(gitDir, common);
+    return path.basename(commonDir) === '.git' ? path.dirname(commonDir) : null;
+  } catch { return null; }
+}
+
+// Returns 'trusted', 'untrusted', or null when Codex has no decision. The
+// first configured key wins, in Codex's order of lookup directories.
+function codexTrustDecision(directories, entries = codexProjectTrustEntries()) {
+  for (const directory of directories) {
+    for (const spelling of trustLookupSpellings(directory)) {
+      const entry = trustEntryFor(entries, spelling);
+      if (entry.found) return entry.level;
+    }
+  }
+  return null;
+}
+
+function forcedCodexTrust() {
+  const forced = String(process.env.CLAUDEX_CODEX_PROJECT_TRUST || '').toLowerCase();
+  return forced === 'trusted' || forced === 'untrusted' ? forced : null;
+}
+
+// A project `.codex/config.toml` layer loads only when Codex has an explicit
+// trusted decision for it; no entry is treated exactly like untrusted.
+function codexLayerTrusted(directory, repoRoot, entries) {
+  const forced = forcedCodexTrust();
+  if (forced) return forced === 'trusted';
+  return codexTrustDecision([directory, repoRoot, mainRepositoryRoot(repoRoot)], entries) === 'trusted';
+}
+
+// Codex skips project AGENTS.md documents only for an explicitly untrusted
+// active project (cwd, then the main repository root).
+function codexActiveProjectTrust(projectDir, repoRoot, entries) {
+  const forced = forcedCodexTrust();
+  if (forced) return forced;
+  return codexTrustDecision([projectDir, mainRepositoryRoot(repoRoot)], entries);
+}
+
+function codexConfigFiles(projectDir, repoRoot, globalOnly = false) {
   const files = [codexSystemConfigFile(), path.join(codexHome, 'config.toml')];
-  if (projectTrusted && projectDir && repoRoot) {
-    for (const directory of ancestry(projectDir, repoRoot).reverse()) files.push(path.join(directory, '.codex', 'config.toml'));
+  if (!globalOnly && projectDir && repoRoot) {
+    const entries = codexProjectTrustEntries();
+    for (const directory of ancestry(projectDir, repoRoot).reverse()) {
+      const file = path.join(directory, '.codex', 'config.toml');
+      if (existsFile(file) && codexLayerTrusted(directory, repoRoot, entries)) files.push(file);
+    }
   }
   return files;
 }
 
 function effectiveCodexProjectConfig(projectDir, repoRoot, globalOnly = false) {
-  const projectTrusted = globalOnly ? false : codexProjectTrusted(repoRoot);
+  const entries = globalOnly ? new Map() : codexProjectTrustEntries();
+  const activeTrust = globalOnly ? null : codexActiveProjectTrust(projectDir, repoRoot, entries);
+  const files = codexConfigFiles(projectDir, repoRoot, globalOnly);
+  // Recorded in the policy fingerprint: the active decision and every
+  // project layer that was trusted and applied.
+  const projectTrusted = {
+    active: activeTrust,
+    layers: files.slice(2).map((file) => path.dirname(path.dirname(file))),
+  };
   let projectDocMaxBytes = DEFAULT_MAX_INSTRUCTION_BYTES;
   let fallbackFilenames = [];
-  for (const file of codexConfigFiles(projectDir, repoRoot, projectTrusted)) {
+  for (const file of files) {
     let source;
     try { source = fs.readFileSync(file, 'utf8'); } catch { continue; }
     let inTopLevel = true;
@@ -591,16 +739,22 @@ function effectiveCodexProjectConfig(projectDir, repoRoot, globalOnly = false) {
           }
         }
         const parsed = tomlStringArray(rawValue);
-        if (parsed) fallbackFilenames = [...new Set(parsed.filter((name) => typeof name === 'string' && name && path.basename(name) === name))];
+        if (parsed) {
+          fallbackFilenames = [...new Set(parsed.filter((name) => typeof name === 'string' && name
+            && name !== '.' && name !== '..' && !name.includes('\0') && path.basename(name) === name))];
+        }
       }
     }
   }
   return { projectTrusted, projectDocMaxBytes, fallbackFilenames };
 }
 
-function parseDisabledCodexSkills(projectDir, repoRoot, projectTrusted = codexProjectTrusted(repoRoot)) {
+// Codex reads `[[skills.config]]` rules only from the user config layer
+// (codex-rs config/src/skills_config.rs skill_config_rules_from_stack); system
+// and project config files never enable or disable a skill.
+function parseDisabledCodexSkills() {
   const states = new Map();
-  for (const file of codexConfigFiles(projectDir, repoRoot, projectTrusted)) {
+  for (const file of [path.join(codexHome, 'config.toml')]) {
     let source = '';
     try { source = fs.readFileSync(file, 'utf8'); } catch { continue; }
     const baseDirectory = path.dirname(file);
@@ -724,6 +878,49 @@ function overrideState(value) {
   return 'on';
 }
 
+// Codex finds skills in nested category folders up to six levels below an
+// ordinary root, skips hidden folders below the root, and follows directory
+// links with cycle detection. A folder holding SKILL.md is one skill; its own
+// support folders are not searched for more skills.
+function codexSkillDirectories(root, boundary, warnings) {
+  const result = [];
+  const visited = new Set([canonical(root)]);
+  let scanned = 0;
+  const queue = [{ directory: root, depth: 0 }];
+  while (queue.length) {
+    const { directory, depth } = queue.shift();
+    let entries;
+    try { entries = fs.readdirSync(directory, { withFileTypes: true }); }
+    catch (error) {
+      if (directory === root) throw error;
+      warnings.push(`Could not read skill directory ${directory}: ${error.message}`);
+      continue;
+    }
+    entries.sort((left, right) => compareOrdinal(left.name, right.name));
+    for (const entry of entries) {
+      if (entry.name.startsWith('.')) continue;
+      const child = path.join(directory, entry.name);
+      const symbolic = entry.isSymbolicLink();
+      if (!entry.isDirectory() && !(symbolic && existsDirectory(child))) continue;
+      const real = canonical(child);
+      if (visited.has(real)) continue;
+      visited.add(real);
+      if (existsFile(path.join(child, 'SKILL.md'))) {
+        result.push({ name: entry.name, root: child, symbolic: symbolic || depth > 0 });
+        continue;
+      }
+      if (depth + 1 >= CODEX_SKILL_SCAN_DEPTH) continue;
+      if (boundary && !isWithin(real, boundary)) continue;
+      if (++scanned > CODEX_SKILL_SCAN_DIRECTORIES) {
+        warnings.push(`Stopped scanning ${root} after ${CODEX_SKILL_SCAN_DIRECTORIES} folders.`);
+        return result;
+      }
+      queue.push({ directory: child, depth: depth + 1 });
+    }
+  }
+  return result;
+}
+
 function discoverSkillRoot(root, metadata, candidates, disabled, warnings) {
   if (!existsDirectory(root)) return;
   if (metadata.projectBoundary && !isWithin(root, metadata.projectBoundary)) {
@@ -731,13 +928,21 @@ function discoverSkillRoot(root, metadata, candidates, disabled, warnings) {
     return;
   }
   let entries = [];
-  const directSkillRoot = existsFile(path.join(root, 'SKILL.md'));
+  // A SKILL.md directly in a root is a single skill only where the root names
+  // one skill (an extra directory or a plugin skill path). Elsewhere it is a
+  // stray file and must not hide the skills beside it.
+  const directSkillRoot = existsFile(path.join(root, 'SKILL.md')) && Boolean(metadata.allowDirectSkillRoot);
+  if (!directSkillRoot && existsFile(path.join(root, 'SKILL.md'))) {
+    warnings.push(`Ignored SKILL.md placed directly in the skill directory ${root}; move it into its own skill folder.`);
+  }
   if (directSkillRoot) entries = [{ name: path.basename(root), root }];
   else {
     try {
-      entries = fs.readdirSync(root, { withFileTypes: true })
-        .filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
-        .map((entry) => ({ name: entry.name, root: path.join(root, entry.name), symbolic: entry.isSymbolicLink() }));
+      entries = metadata.recursive
+        ? codexSkillDirectories(root, metadata.projectBoundary || metadata.pluginRootBoundary || null, warnings)
+        : fs.readdirSync(root, { withFileTypes: true })
+          .filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
+          .map((entry) => ({ name: entry.name, root: path.join(root, entry.name), symbolic: entry.isSymbolicLink() }));
     } catch (error) {
       warnings.push(`Could not read skill directory ${root}: ${error.message}`);
       return;
@@ -746,11 +951,12 @@ function discoverSkillRoot(root, metadata, candidates, disabled, warnings) {
   for (const entry of entries) {
     const skillFile = path.join(entry.root, 'SKILL.md');
     if (!existsFile(skillFile)) continue;
+    // Claude Code keeps account skills synced from claude.ai in
+    // skills/synced/ and never loads a skill authored under that name.
+    if (metadata.provider === 'claude' && !directSkillRoot && entry.name.toLowerCase() === 'synced') continue;
     if (metadata.skipSources && metadata.skipSources.has(canonical(entry.root))) continue;
-    const skillOverride = overrideState(metadata.skillOverrides && metadata.skillOverrides[entry.name]);
-    if (skillOverride === 'off') continue;
     const realRoot = canonical(entry.root);
-    if (metadata.projectBoundary && entry.symbolic && !isWithin(realRoot, metadata.projectBoundary)) {
+    if (metadata.projectBoundary && (entry.symbolic || metadata.recursive) && !isWithin(realRoot, metadata.projectBoundary)) {
       warnings.push(`Ignored project skill symlink outside the repository: ${entry.root}`);
       continue;
     }
@@ -762,13 +968,22 @@ function discoverSkillRoot(root, metadata, candidates, disabled, warnings) {
     let markdown;
     try { markdown = fs.readFileSync(skillFile, 'utf8'); }
     catch (error) { warnings.push(`Could not read skill ${skillFile}: ${error.message}`); continue; }
-    let identity = skillAlias(entry.name);
+    let identity;
+    let skillOverride = 'on';
     if (metadata.provider === 'codex') {
       const parsed = codexSkillIdentity(markdown);
       if (!parsed.valid) { warnings.push(`Ignored ${skillFile}: ${parsed.reason}`); continue; }
       identity = skillAlias(parsed.name);
-    } else if (metadata.pluginRootBoundary && directSkillRoot) {
-      identity = skillAlias(yamlTopLevelScalar(markdown, 'name') || entry.name);
+    } else {
+      // Claude Code names a skill directory by its frontmatter `name`, which
+      // defaults to the folder name.
+      const declared = yamlTopLevelScalar(markdown, 'name');
+      identity = skillAlias(declared || entry.name);
+      const overrides = metadata.skillOverrides || {};
+      const configured = Object.prototype.hasOwnProperty.call(overrides, entry.name) ? overrides[entry.name]
+        : declared && Object.prototype.hasOwnProperty.call(overrides, declared) ? overrides[declared] : undefined;
+      skillOverride = overrideState(configured);
+      if (skillOverride === 'off') continue;
     }
     candidates.push({
       ...metadata,
@@ -793,7 +1008,7 @@ function discoverClaudeCommands(root, candidates, warnings, metadata = {}) {
   }
   if (existsFile(root)) {
     if (!/\.md$/i.test(root)) return;
-    const commandName = path.basename(root).replace(/\.md$/i, '');
+    const commandName = metadata.commandName || path.basename(root).replace(/\.md$/i, '');
     const skillOverride = overrideState(metadata.skillOverrides && metadata.skillOverrides[commandName]);
     if (skillOverride === 'off') return;
     candidates.push({
@@ -818,6 +1033,7 @@ function discoverClaudeCommands(root, candidates, warnings, metadata = {}) {
     discoverSkillRoot(root, {
       ...recursiveMetadata, provider: 'claude', kind: metadata.kind || 'claude-command',
       sourceTag: metadata.sourceTag || 'claude-command', priority: metadata.priority || 20,
+      allowDirectSkillRoot: true,
     }, candidates, new Set(), warnings);
     return;
   }
@@ -853,40 +1069,72 @@ function discoverClaudeCommands(root, candidates, warnings, metadata = {}) {
   }
 }
 
+// Reserve every name Claude Code itself loads from a skills and commands
+// folder pair: a skill folder answers to its folder name and to its
+// frontmatter `name`, and a command (also in a subfolder) to its basename.
 function discoverNativeNamesAt(root, names) {
   const skills = path.join(root, 'skills');
   if (existsDirectory(skills)) {
     try {
       for (const entry of fs.readdirSync(skills, { withFileTypes: true })) {
-        if ((entry.isDirectory() || entry.isSymbolicLink()) && existsFile(path.join(skills, entry.name, 'SKILL.md'))) {
+        if (entry.name.toLowerCase() === 'synced') continue;
+        const skillFile = path.join(skills, entry.name, 'SKILL.md');
+        if ((entry.isDirectory() || entry.isSymbolicLink()) && existsFile(skillFile)) {
           names.add(skillAlias(entry.name).toLowerCase());
+          let declared = null;
+          try { declared = yamlTopLevelScalar(fs.readFileSync(skillFile, 'utf8'), 'name'); } catch { }
+          if (declared) names.add(skillAlias(declared).toLowerCase());
         }
       }
     } catch { }
   }
-  const commands = path.join(root, 'commands');
-  if (existsDirectory(commands)) {
-    try {
-      for (const entry of fs.readdirSync(commands, { withFileTypes: true })) {
-        if (entry.isFile() && /\.md$/i.test(entry.name)) names.add(skillAlias(entry.name.replace(/\.md$/i, '')).toLowerCase());
+  const walkCommands = (directory, depth) => {
+    let entries = [];
+    try { entries = fs.readdirSync(directory, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      const entryPath = path.join(directory, entry.name);
+      if (entry.isDirectory() && depth < MAX_DEPTH) walkCommands(entryPath, depth + 1);
+      else if ((entry.isFile() || (entry.isSymbolicLink() && existsFile(entryPath))) && /\.md$/i.test(entry.name)) {
+        names.add(skillAlias(entry.name.replace(/\.md$/i, '')).toLowerCase());
       }
-    } catch { }
-  }
+    }
+  };
+  walkCommands(path.join(root, 'commands'), 0);
 }
 
-function claudeManagedSkillsRoot() {
+// Claude Code's administrator root. The 2.1 binary contains exactly
+// `C:\Program Files\ClaudeCode` for Windows, not a %ProgramFiles% or
+// %ProgramData% derived path. Managed settings and managed skills share it.
+function claudeManagedRoot(platform = process.platform) {
+  if (platform === 'win32') return 'C:\\Program Files\\ClaudeCode';
+  if (platform === 'darwin') return '/Library/Application Support/ClaudeCode';
+  return '/etc/claude-code';
+}
+
+function claudeManagedSettingsFile(platform = process.platform) {
+  if (process.env.CLAUDEX_CLAUDE_MANAGED_SETTINGS_FILE) return process.env.CLAUDEX_CLAUDE_MANAGED_SETTINGS_FILE;
+  return (platform === 'win32' ? path.win32 : path.posix).join(claudeManagedRoot(platform), 'managed-settings.json');
+}
+
+// Enterprise skills live in `.claude/skills` below the managed root
+// (code.claude.com/docs/en/skills, "Choose where skills load").
+function claudeManagedSkillsRoot(platform = process.platform) {
   if (process.env.CLAUDEX_CLAUDE_MANAGED_SKILLS_DIR) return path.resolve(expandHome(process.env.CLAUDEX_CLAUDE_MANAGED_SKILLS_DIR));
-  return isWindows
-    ? path.join(process.env.ProgramData || 'C:\\ProgramData', 'ClaudeCode', 'skills')
-    : process.platform === 'darwin'
-      ? '/Library/Application Support/ClaudeCode/skills'
-      : '/etc/claude-code/skills';
+  return (platform === 'win32' ? path.win32 : path.posix).join(claudeManagedRoot(platform), '.claude', 'skills');
 }
 
-function discoverNativeReservedNames() {
+// Names an imported skill must never shadow or duplicate: the isolated Claudex
+// profile, managed skills, and project skills Claude Code loads natively from
+// the launch directory up to the repository root. Claude Code gives a
+// same-named skill from an --add-dir view only a prefixed name, so the
+// native skill keeps the short name.
+function discoverNativeReservedNames(projectDir = null, repoRoot = null) {
   const names = new Set();
   discoverNativeNamesAt(configDir, names);
   discoverNativeNamesAt(path.dirname(claudeManagedSkillsRoot()), names);
+  if (projectDir && repoRoot) {
+    for (const directory of ancestry(projectDir, repoRoot)) discoverNativeNamesAt(path.join(directory, '.claude'), names);
+  }
   return names;
 }
 
@@ -945,11 +1193,7 @@ function mergedClaudeSettings(projectDir, repoRoot, globalOnly = false, userSett
     }
     apply(path.join(repoRoot, '.claude', 'settings.local.json'));
   }
-  const managed = process.env.CLAUDEX_CLAUDE_MANAGED_SETTINGS_FILE || (isWindows
-    ? path.join(process.env.SystemDrive || 'C:', 'Program Files', 'ClaudeCode', 'managed-settings.json')
-    : process.platform === 'darwin'
-      ? '/Library/Application Support/ClaudeCode/managed-settings.json'
-      : '/etc/claude-code/managed-settings.json');
+  const managed = claudeManagedSettingsFile();
   apply(managed);
   for (const dropInDirectory of [...new Set([
     path.join(path.dirname(managed), 'managed-settings.d'),
@@ -991,6 +1235,11 @@ function discoverClaudePersonalSkills(root, settings, candidates, disabled, warn
   }, candidates, disabled, warnings);
 }
 
+function commandMap(value) {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value)
+    && Object.values(value).every((entry) => entry && typeof entry === 'object' && !Array.isArray(entry)));
+}
+
 function pluginManifest(pluginRoot, provider = 'codex') {
   const codex = path.join(pluginRoot, '.codex-plugin', 'plugin.json');
   const claude = path.join(pluginRoot, '.claude-plugin', 'plugin.json');
@@ -1010,7 +1259,10 @@ function pluginManifest(pluginRoot, provider = 'codex') {
     }
     for (const field of ['skills', 'commands']) {
       if (value[field] !== undefined && typeof value[field] !== 'string'
-          && !(Array.isArray(value[field]) && value[field].every((entry) => typeof entry === 'string'))) {
+          && !(Array.isArray(value[field]) && value[field].every((entry) => typeof entry === 'string'))
+          // Claude Code also accepts an object map of command name to a
+          // `source` file or inline `content`.
+          && !(field === 'commands' && commandMap(value[field]))) {
         throw new Error(`manifest ${field} must be a string or array of strings`);
       }
     }
@@ -1036,7 +1288,7 @@ function pluginSkillRoots(pluginRoot, provider, warnings, inspected = pluginMani
   const roots = [];
   for (const relative of configured) {
     if (typeof relative !== 'string' || path.isAbsolute(relative)) continue;
-    if (claudeManifest && !relative.startsWith('./')) {
+    if (claudeManifest && !relative.startsWith('./') && relative !== '.') {
       warnings.push(`Ignored Claude plugin skill path that must start with ./: ${relative}`);
       continue;
     }
@@ -1075,21 +1327,41 @@ function discoverPluginContents(pluginRoot, metadata, candidates, disabled, warn
   for (const root of pluginSkillRoots(pluginRoot, metadata.provider, warnings, inspected)) {
     discoverSkillRoot(root, {
       ...metadata, namespace, pluginName: namespace, pluginRootBoundary: pluginRoot, runtimeComponents,
+      // A plugin skill path may name one folder holding SKILL.md directly.
+      allowDirectSkillRoot: true,
+      // Codex scans legacy plugin skill paths recursively.
+      recursive: metadata.provider === 'codex' && canonical(root) !== canonical(pluginRoot),
     }, candidates, disabled, warnings);
   }
   if (!/\.codex-plugin[\\/]plugin\.json$/i.test(manifestFile || '')) {
-    let commandRoots = manifest && manifest.commands;
-    if (typeof commandRoots === 'string') commandRoots = [commandRoots];
-    if (!Array.isArray(commandRoots)) commandRoots = ['./commands'];
-    for (const relative of commandRoots) {
+    // A manifest `commands` value replaces the default ./commands folder, as
+    // Claude Code documents for plugin.json; list ./commands to keep it.
+    const configuredCommands = manifest && manifest.commands;
+    const commandEntries = [];
+    if (commandMap(configuredCommands)) {
+      for (const [name, entry] of Object.entries(configuredCommands).sort(([left], [right]) => compareOrdinal(left, right))) {
+        if (typeof entry.source === 'string') commandEntries.push({ relative: entry.source, commandName: name });
+        else warnings.push(`Ignored inline plugin command ${namespace}:${name}; only commands stored in a file are bridged.`);
+      }
+    } else {
+      let commandRoots = configuredCommands;
+      if (typeof commandRoots === 'string') commandRoots = [commandRoots];
+      if (!Array.isArray(commandRoots)) commandRoots = ['./commands'];
+      for (const relative of commandRoots) commandEntries.push({ relative, commandName: null });
+    }
+    for (const { relative, commandName } of commandEntries) {
       if (typeof relative !== 'string' || path.isAbsolute(relative)) continue;
       if (!relative.startsWith('./')) {
         warnings.push(`Ignored Claude plugin command path that must start with ./: ${relative}`);
         continue;
       }
       const commandRoot = path.resolve(pluginRoot, relative);
+      if (commandName && !existsFile(commandRoot)) {
+        warnings.push(`Ignored plugin command ${namespace}:${commandName}; its source is not a file: ${relative}`);
+        continue;
+      }
       if (isWithin(commandRoot, pluginRoot)) discoverClaudeCommands(commandRoot, candidates, warnings, {
-        ...metadata, namespace, pluginRootBoundary: pluginRoot, runtimeComponents,
+        ...metadata, namespace, pluginRootBoundary: pluginRoot, runtimeComponents, commandName,
       });
     }
   }
@@ -1117,65 +1389,148 @@ function discoverClaudePlugins(projectDir, repoRoot, candidates, disabled, warni
   }
 }
 
-function insideGitWorktree(candidate) {
-  let cursor = path.resolve(candidate);
-  while (true) {
-    if (fs.existsSync(path.join(cursor, '.git'))) return true;
-    const parent = path.dirname(cursor);
-    if (parent === cursor) return false;
-    cursor = parent;
-  }
+// Codex version directory names (codex-rs core-plugin-common installed.rs).
+function validPluginVersionSegment(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9.+_-]+$/.test(value) && value !== '.' && value !== '..';
 }
 
-function neutralPluginInventoryCwd() {
-  for (const candidate of [os.tmpdir(), home, path.parse(configDir).root]) {
-    try {
-      const resolved = canonical(candidate);
-      if (existsDirectory(resolved) && !insideGitWorktree(resolved)) return resolved;
-    } catch { }
-  }
-  return null;
+function parseSemver(value) {
+  const match = String(value).match(/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/);
+  if (!match) return null;
+  return {
+    core: match.slice(1, 4).map((part) => BigInt(part)),
+    pre: match[4] ? match[4].split('.') : [], build: match[5] ? match[5].split('.') : [],
+  };
 }
 
-function codexPluginInventory(warnings, globalOnly = false) {
+function compareIdentifiers(left, right) {
+  for (let index = 0; index < Math.max(left.length, right.length); index += 1) {
+    if (index >= left.length) return -1;
+    if (index >= right.length) return 1;
+    const leftNumeric = /^\d+$/.test(left[index]);
+    const rightNumeric = /^\d+$/.test(right[index]);
+    if (leftNumeric && rightNumeric) {
+      const difference = BigInt(left[index]) - BigInt(right[index]);
+      if (difference !== 0n) return difference < 0n ? -1 : 1;
+    } else if (leftNumeric !== rightNumeric) return leftNumeric ? -1 : 1;
+    else if (left[index] !== right[index]) return compareOrdinal(left[index], right[index]);
+  }
+  return 0;
+}
+
+// Semver ordering when both names parse (the Rust semver crate also orders
+// build metadata), and plain ordinal comparison otherwise, like Codex.
+function comparePluginVersions(left, right) {
+  const a = parseSemver(left);
+  const b = parseSemver(right);
+  if (!a || !b) return compareOrdinal(left, right);
+  for (let index = 0; index < 3; index += 1) {
+    if (a.core[index] !== b.core[index]) return a.core[index] < b.core[index] ? -1 : 1;
+  }
+  if (a.pre.length === 0 || b.pre.length === 0) {
+    if (a.pre.length !== b.pre.length) return a.pre.length === 0 ? 1 : -1;
+  } else {
+    const pre = compareIdentifiers(a.pre, b.pre);
+    if (pre !== 0) return pre;
+  }
+  return compareIdentifiers(a.build, b.build);
+}
+
+// The version directory Codex loads: `local` when present, otherwise the
+// highest version (codex-rs core-plugin-common installed.rs
+// active_plugin_version).
+function activePluginVersion(pluginBaseRoot) {
+  let entries;
+  try { entries = fs.readdirSync(pluginBaseRoot, { withFileTypes: true }); } catch { return null; }
+  const versions = entries.filter((entry) => entry.isDirectory() && validPluginVersionSegment(entry.name))
+    .map((entry) => entry.name).sort(comparePluginVersions);
+  if (versions.length === 0) return null;
+  return versions.includes('local') ? 'local' : versions[versions.length - 1];
+}
+
+function validCodexPluginName(value) {
+  return /^[A-Za-z0-9._-]+$/.test(value) && !value.startsWith('.') && !value.endsWith('.') && !value.includes('..');
+}
+
+// Reads which plugins Codex has installed and enabled without running the
+// Codex CLI: `[plugins."<name>@<marketplace>"]` entries (enabled unless
+// `enabled = false`, with `[plugins._default]` as the fallback) across the
+// system, user, and trusted project config layers, gated by
+// `[features] plugins`. Content is the active version directory below
+// `$CODEX_HOME/plugins/cache/<marketplace>/<name>/`.
+function codexConfiguredPlugins(projectDir, repoRoot, globalOnly) {
+  const plugins = new Map();
+  let defaultEnabled;
+  let featureEnabled = true;
+  const booleanValue = (raw) => (/^(?:true|false)$/.test(String(raw).trim()) ? String(raw).trim() === 'true' : undefined);
+  const setPlugin = (id, enabled) => {
+    if (id === '_default') { if (enabled !== undefined) defaultEnabled = enabled; return; }
+    const current = plugins.has(id) ? plugins.get(id) : undefined;
+    plugins.set(id, enabled === undefined ? current : enabled);
+  };
+  for (const file of codexConfigFiles(projectDir, repoRoot, globalOnly)) {
+    let source;
+    try { source = fs.readFileSync(file, 'utf8'); } catch { continue; }
+    let table = [];
+    for (const line of source.split(/\r?\n/)) {
+      if (/^\s*\[\[/.test(line)) { table = null; continue; }
+      const header = line.match(/^\s*\[\s*([^\][]+?)\s*\]\s*(?:#.*)?$/);
+      if (header) {
+        table = splitTomlDottedKey(header[1]);
+        if (table && table.length === 2 && table[0] === 'plugins') setPlugin(table[1], undefined);
+        continue;
+      }
+      if (/^\s*\[/.test(line)) { table = null; continue; }
+      if (!table) continue;
+      const assignment = tomlAssignment(line);
+      if (!assignment) continue;
+      const keys = [...table, ...assignment.keys];
+      if (keys.length === 2 && keys[0] === 'features' && keys[1] === 'plugins') {
+        const value = booleanValue(assignment.value);
+        if (value !== undefined) featureEnabled = value;
+      } else if (keys.length === 3 && keys[0] === 'plugins' && keys[2] === 'enabled') {
+        setPlugin(keys[1], booleanValue(assignment.value));
+      } else if (keys.length === 2 && keys[0] === 'plugins') {
+        const inline = assignment.value.match(/^\{([\s\S]*)\}$/);
+        if (!inline) continue;
+        let enabled;
+        for (const piece of splitTomlTopLevel(inline[1])) {
+          const field = tomlAssignment(piece);
+          if (field && field.keys.length === 1 && field.keys[0] === 'enabled') enabled = booleanValue(field.value);
+        }
+        setPlugin(keys[1], enabled);
+      }
+    }
+  }
+  if (!featureEnabled) return { featureEnabled, plugins: [] };
+  const cacheRoot = path.join(codexHome, 'plugins', 'cache');
+  const result = [];
+  for (const [pluginId, configured] of [...plugins].sort(([left], [right]) => compareOrdinal(left, right))) {
+    const separator = pluginId.lastIndexOf('@');
+    const name = separator > 0 ? pluginId.slice(0, separator) : '';
+    const marketplaceName = separator > 0 ? pluginId.slice(separator + 1) : '';
+    if (!validCodexPluginName(name) || !/^[A-Za-z0-9_-]+$/.test(marketplaceName)) continue;
+    const enabled = configured !== undefined ? configured : defaultEnabled !== undefined ? defaultEnabled : true;
+    if (!enabled) continue;
+    const version = activePluginVersion(path.join(cacheRoot, marketplaceName, name));
+    if (!version) continue;
+    result.push({ pluginId, name, marketplaceName, version, installed: true, enabled: true });
+  }
+  return { featureEnabled, plugins: result };
+}
+
+function codexPluginInventory(warnings, projectDir, repoRoot, globalOnly = false) {
   if (!pluginEnabled) return [];
   if (process.env.CLAUDEX_TEST_CODEX_PLUGIN_LIST_FILE) {
     const fixture = readJson(process.env.CLAUDEX_TEST_CODEX_PLUGIN_LIST_FILE, {});
     const list = Array.isArray(fixture) ? fixture : fixture && fixture.installed;
     return Array.isArray(list) ? list : [];
   }
-  let result;
-  try {
-    const neutralCwd = globalOnly ? neutralPluginInventoryCwd() : null;
-    if (globalOnly && !neutralCwd) {
-      warnings.push('Could not inspect global Codex plugins from a neutral directory; standalone Codex skills are still available.');
-      return [];
-    }
-    result = childProcess.spawnSync('codex', ['plugin', 'list', '--json'], {
-      encoding: 'utf8', timeout: 5000, maxBuffer: 16 * 1024 * 1024,
-      windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], cwd: neutralCwd || undefined,
-    });
-  } catch (error) {
-    warnings.push(`Could not inspect Codex plugins: ${error.message}`);
-    return [];
-  }
-  if (result.error || result.status !== 0) {
-    warnings.push('Could not inspect enabled Codex plugins; standalone Codex skills are still available.');
-    return [];
-  }
-  try {
-    const parsed = JSON.parse(result.stdout);
-    const list = Array.isArray(parsed) ? parsed : parsed && parsed.installed;
-    if (!Array.isArray(list)) throw new Error('inventory is not an array');
-    return list;
-  } catch {
-    warnings.push('Codex returned an invalid plugin inventory; standalone Codex skills are still available.');
-    return [];
-  }
+  return codexConfiguredPlugins(projectDir, repoRoot, globalOnly).plugins;
 }
 
-function discoverCodexPlugins(candidates, disabled, warnings, globalOnly = false) {
-  const inventory = codexPluginInventory(warnings, globalOnly);
+function discoverCodexPlugins(candidates, disabled, warnings, projectDir, repoRoot, globalOnly = false) {
+  const inventory = codexPluginInventory(warnings, projectDir, repoRoot, globalOnly);
   const cacheRoot = path.join(codexHome, 'plugins', 'cache');
   for (const plugin of inventory) {
     if (!plugin || typeof plugin !== 'object') { warnings.push('Ignored malformed Codex plugin record.'); continue; }
@@ -1554,6 +1909,73 @@ function sourceSignature(mapping) {
   };
 }
 
+function generationLimits() {
+  const testValue = (name) => {
+    if (process.env.NODE_ENV !== 'test') return null;
+    const value = Number(process.env[name]);
+    return Number.isSafeInteger(value) && value > 0 ? value : null;
+  };
+  return {
+    files: testValue('CLAUDEX_TEST_GENERATION_MAX_FILES') || MAX_GENERATION_FILES,
+    bytes: testValue('CLAUDEX_TEST_GENERATION_MAX_BYTES') || MAX_GENERATION_BYTES,
+  };
+}
+
+function candidateCost(candidate) {
+  return {
+    files: candidate.tree.files.length,
+    bytes: candidate.tree.files.reduce((total, file) => total + file.size, 0) + GENERATION_SKILL_SLACK_BYTES,
+  };
+}
+
+// Admit skills in precedence order (lower priority value first, then source
+// path) while the generation stays within its bounds. A skill that does not
+// fit is left out with a warning; a launch never fails for the total size.
+function applyGenerationBudget(candidates, instructionBytes, warnings) {
+  const limits = generationLimits();
+  let files = GENERATION_RESERVED_FILES + 1;
+  let bytes = GENERATION_RESERVED_BYTES + instructionBytes;
+  const kept = new Set();
+  const omitted = [];
+  const ordered = [...candidates].sort((left, right) => left.priority - right.priority
+    || compareOrdinal(left.source, right.source));
+  for (const candidate of ordered) {
+    const cost = candidateCost(candidate);
+    if (files + cost.files > limits.files || bytes + cost.bytes > limits.bytes) {
+      omitted.push(candidate);
+      continue;
+    }
+    files += cost.files;
+    bytes += cost.bytes;
+    kept.add(candidate);
+  }
+  if (omitted.length) {
+    warnings.push(`Left out ${omitted.length} skill(s) because all bridged skills together exceed ${limits.files} files or ${limits.bytes} bytes; higher precedence skills were kept.`);
+    for (const candidate of omitted) {
+      const cost = candidateCost(candidate);
+      warnings.push(`Left out skill ${candidate.namespace ? `${candidate.namespace}:` : ''}${candidate.baseName} (${cost.files} files, ${cost.bytes - GENERATION_SKILL_SLACK_BYTES} bytes) from ${candidate.source} to stay within the snapshot limit.`);
+    }
+  }
+  return {
+    kept: candidates.filter((candidate) => kept.has(candidate)),
+    // Plugin shortcuts copy their skill a second time; keep those that fit.
+    fitShortcuts(shortcuts) {
+      const result = [];
+      for (const shortcut of shortcuts) {
+        const cost = candidateCost(shortcut.candidate);
+        if (files + cost.files > limits.files || bytes + cost.bytes > limits.bytes) {
+          warnings.push(`Left out the /${shortcut.alias} shortcut to stay within the snapshot limit; /${shortcut.shortcutFor} remains available.`);
+          continue;
+        }
+        files += cost.files;
+        bytes += cost.bytes;
+        result.push(shortcut);
+      }
+      return result;
+    },
+  };
+}
+
 function discover(projectDir, scopeMode = SCOPE_PROJECT) {
   const globalOnly = scopeMode === SCOPE_GLOBAL_ONLY;
   const warnings = [];
@@ -1562,10 +1984,10 @@ function discover(projectDir, scopeMode = SCOPE_PROJECT) {
   const codexConfig = effectiveCodexProjectConfig(projectDir, repoRoot, globalOnly);
   const instructions = discoverInstructions(projectDir, repoRoot, warnings, codexConfig, globalOnly);
   const directories = globalOnly ? [] : ancestry(projectDir, repoRoot);
-  const disabled = parseDisabledCodexSkills(projectDir, repoRoot, codexConfig.projectTrusted);
+  const disabled = parseDisabledCodexSkills();
   const claudeSettings = mergedClaudeSettings(projectDir, repoRoot, globalOnly);
   const nativeClaudeSettings = mergedClaudeSettings(projectDir, repoRoot, globalOnly, configDir);
-  const nativeNames = discoverNativeReservedNames();
+  const nativeNames = discoverNativeReservedNames(globalOnly ? null : projectDir, repoRoot);
   const nativePluginNames = discoverNativePluginNames(projectDir, globalOnly, nativeClaudeSettings);
   nativePluginNames.add('claudex-codex-skill-references');
 
@@ -1577,19 +1999,20 @@ function discover(projectDir, scopeMode = SCOPE_PROJECT) {
   directories.forEach((directory, index) => {
     discoverSkillRoot(path.join(directory, '.agents', 'skills'), {
       provider: 'codex', kind: 'codex-project', sourceTag: index === 0 ? 'codex-project' : `codex-parent-${index}`,
-      priority: 30 + index, projectBoundary: repoRoot,
+      priority: 30 + index, projectBoundary: repoRoot, recursive: true,
     }, candidates, disabled, warnings);
     discoverSkillRoot(path.join(directory, '.codex', 'skills'), {
       provider: 'codex', kind: 'codex-project-legacy', sourceTag: index === 0 ? 'codex-project-legacy' : `codex-parent-legacy-${index}`,
-      priority: 40 + index, projectBoundary: repoRoot,
+      priority: 40 + index, projectBoundary: repoRoot, recursive: true,
     }, candidates, disabled, warnings);
   });
 
   discoverSkillRoot(path.join(home, '.agents', 'skills'), {
-    provider: 'codex', kind: 'codex-user', sourceTag: 'codex', priority: 50,
+    provider: 'codex', kind: 'codex-user', sourceTag: 'codex', priority: 50, recursive: true,
   }, candidates, disabled, warnings);
+  // The hidden .system folder is pruned here and scanned separately below.
   discoverSkillRoot(path.join(codexHome, 'skills'), {
-    provider: 'codex', kind: 'codex-legacy', sourceTag: 'codex-legacy', priority: 60,
+    provider: 'codex', kind: 'codex-legacy', sourceTag: 'codex-legacy', priority: 60, recursive: true,
   }, candidates, disabled, warnings);
   // Codex ships its built-in skills below CODEX_HOME/skills/.system rather
   // than directly below the ordinary user skill root. They are visible in
@@ -1599,22 +2022,19 @@ function discover(projectDir, scopeMode = SCOPE_PROJECT) {
   discoverSkillRoot(path.join(codexHome, 'skills', '.system'), {
     provider: 'codex', kind: 'codex-system', sourceTag: 'codex-system', priority: 90,
   }, candidates, disabled, warnings);
-  const adminRoot = process.env.CLAUDEX_CODEX_ADMIN_SKILLS_DIR || (isWindows
-    ? path.join(process.env.ProgramData || 'C:\\ProgramData', 'Codex', 'skills')
-    : '/etc/codex/skills');
-  discoverSkillRoot(adminRoot, {
-    provider: 'codex', kind: 'codex-admin', sourceTag: 'codex-admin', priority: 65,
+  discoverSkillRoot(codexAdminSkillsRoot(), {
+    provider: 'codex', kind: 'codex-admin', sourceTag: 'codex-admin', priority: 65, recursive: true,
   }, candidates, disabled, warnings);
 
   for (const extra of String(process.env.CLAUDEX_SKILL_EXTRA_DIRS || '').split(path.delimiter).filter(Boolean)) {
     discoverSkillRoot(path.resolve(expandHome(extra)), {
-      provider: 'shared', kind: 'extra', sourceTag: 'extra', priority: 66,
+      provider: 'shared', kind: 'extra', sourceTag: 'extra', priority: 66, allowDirectSkillRoot: true,
     }, candidates, disabled, warnings);
   }
 
   discoverClaudePlugins(projectDir, repoRoot, candidates, disabled, warnings, globalOnly, claudeSettings);
-  discoverCodexPlugins(candidates, disabled, warnings, globalOnly);
-  const unique = uniqueCandidates(prepareCandidates(candidates, warnings));
+  discoverCodexPlugins(candidates, disabled, warnings, projectDir, repoRoot, globalOnly);
+  const prepared = uniqueCandidates(prepareCandidates(candidates, warnings));
   const allowPluginDirs = !claudeSettings.disableSideloadFlags;
   const strictSkills = claudeSettings.strictPluginOnlyCustomization === true
     || (Array.isArray(claudeSettings.strictPluginOnlyCustomization)
@@ -1631,15 +2051,21 @@ function discover(projectDir, scopeMode = SCOPE_PROJECT) {
   if (strictCommands && !strictSkills) warnings.push(
     'Managed Claude settings require commands to come from plugins; standalone imported commands were omitted while unrelated skills remain available.',
   );
-  const standalone = unique.filter((candidate) => candidate.kind === 'claude-command' ? !strictCommands : !strictSkills);
+  const publishable = prepared.filter((candidate) => (candidate.namespace
+    ? allowPluginDirs
+    : candidate.kind === 'claude-command' ? !strictCommands : !strictSkills));
+  const budget = applyGenerationBudget(publishable, instructions.renderedBytes, warnings);
+  const unique = budget.kept;
+  const standalone = unique.filter((candidate) => !candidate.namespace);
   const mappings = assignAliases(standalone, nativeNames);
   const pluginMappings = allowPluginDirs ? assignPluginAliases(unique, nativePluginNames) : [];
+  const shortcutMappings = allowPluginDirs && !strictSkills
+    ? budget.fitShortcuts(assignPluginShortcuts(pluginMappings, mappings, nativeNames))
+    : [];
   return {
     mappings,
     pluginMappings,
-    shortcutMappings: allowPluginDirs && !strictSkills
-      ? assignPluginShortcuts(pluginMappings, mappings, nativeNames)
-      : [],
+    shortcutMappings,
     instructions,
     warnings,
     repoRoot,
@@ -1734,7 +2160,10 @@ function generationResult(generation, manifest, extraWarnings = [], currentWarni
   };
 }
 
+// A published generation is bounded by the generation limits, not by the
+// per-skill limits: it holds every bridged skill together.
 function publishedContentInventory(root) {
+  const limits = generationLimits();
   const files = [];
   let total = 0;
   const walk = (directory, prefix = '') => {
@@ -1747,9 +2176,11 @@ function publishedContentInventory(root) {
       const stat = fs.lstatSync(candidate);
       if (stat.isSymbolicLink()) throw new Error(`published cache contains a symlink: ${relative}`);
       if (stat.isDirectory()) { walk(candidate, relative); continue; }
-      if (!stat.isFile() || stat.size > MAX_FILE_BYTES || files.length >= MAX_FILES) throw new Error('published cache exceeds safety limits');
+      if (!stat.isFile() || stat.size > Math.max(MAX_FILE_BYTES, MAX_TREE_BYTES) || files.length >= limits.files) {
+        throw new Error('published cache exceeds safety limits');
+      }
       total += stat.size;
-      if (total > MAX_TREE_BYTES) throw new Error('published cache exceeds safety limits');
+      if (total > limits.bytes) throw new Error('published cache exceeds safety limits');
       const bytes = fs.readFileSync(candidate);
       files.push({ relative, size: bytes.length, digest: crypto.createHash('sha256').update(bytes).digest('hex') });
     }
@@ -1762,12 +2193,21 @@ function contentIntegrity(files) {
   return crypto.createHash('sha256').update(JSON.stringify(files)).digest('hex');
 }
 
-function validManifest(file, expectedPolicyFingerprint = null) {
+// A structural manifest check that reads no published content. Retention
+// uses it for generations this launch does not use; anything that is used is
+// fully validated first.
+function manifestShape(file) {
   const manifest = readJson(file, null);
   if (!manifest || manifest.schema !== BRIDGE_SCHEMA || manifest.format !== BRIDGE_FORMAT
       || !Array.isArray(manifest.skills) || !Array.isArray(manifest.instructions)
       || !Array.isArray(manifest.pluginRelativeDirs) || !Array.isArray(manifest.contentFiles)
       || typeof manifest.contentIntegrity !== 'string') return null;
+  return manifest;
+}
+
+function validManifest(file, expectedPolicyFingerprint = null) {
+  const manifest = manifestShape(file);
+  if (!manifest) return null;
   if (expectedPolicyFingerprint && manifest.policyFingerprint !== expectedPolicyFingerprint) return null;
   const generation = path.dirname(file);
   for (const relative of manifest.pluginRelativeDirs) {
@@ -1869,11 +2309,31 @@ function garbageCollect(generations, projectHash, active) {
       }
     }
 
+    // Only this launch's generation (already validated by the caller) and the
+    // generations this project's fallback pointers name are fully hashed.
+    // Every other generation needs only a structural manifest check here,
+    // because no generation is ever used without full validation.
+    const pointed = new Set();
+    for (const entry of directoryEntries) {
+      if (!entry.isFile() || !entry.name.startsWith(`.latest-${projectHash}-`)) continue;
+      const pointer = readJson(path.join(generations, entry.name), null);
+      if (pointer && typeof pointer.generation === 'string' && pointer.generation === path.basename(pointer.generation)) {
+        pointed.add(path.join(generations, pointer.generation));
+      }
+    }
+    const fullyValidated = new Map([[active, true]]);
+    const generationValid = (directory) => {
+      if (fullyValidated.has(directory)) return fullyValidated.get(directory);
+      const manifestFile = path.join(directory, 'manifest.json');
+      const result = pointed.has(directory) ? Boolean(validManifest(manifestFile)) : Boolean(manifestShape(manifestFile));
+      fullyValidated.set(directory, result);
+      return result;
+    };
     const valid = [];
     for (const entry of directoryEntries) {
       if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
       const directory = path.join(generations, entry.name);
-      const manifest = validManifest(path.join(directory, 'manifest.json'));
+      const manifest = generationValid(directory);
       if (!manifest) {
         if (entry.name.startsWith(`${projectHash}-`) && directory !== active) {
           fs.rmSync(directory, { recursive: true, force: true });
@@ -1911,7 +2371,8 @@ function garbageCollect(generations, projectHash, active) {
       const pointer = readJson(pointerPath, null);
       if (!pointer || typeof pointer.generation !== 'string'
           || pointer.generation !== path.basename(pointer.generation)
-          || !validManifest(path.join(generations, pointer.generation, 'manifest.json'))) {
+          || !existsDirectory(path.join(generations, pointer.generation))
+          || !generationValid(path.join(generations, pointer.generation))) {
         fs.rmSync(pointerPath, { force: true });
       }
     }
@@ -2192,7 +2653,8 @@ if (require.main === module) {
 }
 
 module.exports = {
-  assignAliases, codexPolicyDisablesImplicit, codexSkillIdentity, discover, ensureManualOnly,
-  findRepoRoot, frontmatter, neutralPluginInventoryCwd, parseDisabledCodexSkills, primarySkillFile, remapClaudeModel,
-  safeName, scanTree, skillAlias, sync,
+  activePluginVersion, assignAliases, claudeManagedRoot, claudeManagedSettingsFile, claudeManagedSkillsRoot,
+  codexAdminSkillsRoot, codexPolicyDisablesImplicit, codexSkillIdentity, codexSystemDirectory, codexTrustDecision, comparePluginVersions, discover,
+  ensureManualOnly, findRepoRoot, frontmatter, mainRepositoryRoot, parseDisabledCodexSkills, primarySkillFile,
+  remapClaudeModel, replaceFrontmatterField, safeName, scanTree, skillAlias, sync,
 };

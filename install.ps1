@@ -24,6 +24,11 @@ $installBackupGenerations = 5
 $requestedBinDir = if ($env:CLAUDEX_BIN_DIR) { $env:CLAUDEX_BIN_DIR } else { Join-Path $env:USERPROFILE '.local\bin' }
 $requestedConfigDir = if ($env:CLAUDEX_CONFIG_DIR) { $env:CLAUDEX_CONFIG_DIR } else { Join-Path $env:USERPROFILE '.config\claudex' }
 $binDir = Get-AbsoluteInstallDirectory $requestedBinDir 'CLAUDEX_BIN_DIR'
+# Only the default launcher directory, or one this run creates, is made
+# private. An existing custom CLAUDEX_BIN_DIR keeps its ACL.
+$defaultBinDir = Get-AbsoluteInstallDirectory (Join-Path $env:USERPROFILE '.local\bin') 'the default launcher directory'
+$binDirIsDefault = $binDir.TrimEnd('\', '/').Equals($defaultBinDir.TrimEnd('\', '/'), [StringComparison]::OrdinalIgnoreCase)
+$binDirPreexisted = Test-Path -LiteralPath $binDir -PathType Container
 $configDir = Get-AbsoluteInstallDirectory $requestedConfigDir 'CLAUDEX_CONFIG_DIR'
 $managedBinDir = Join-Path $configDir 'bin'
 $managedNodeDir = Join-Path $configDir 'node'
@@ -68,6 +73,9 @@ $isWindowsPlatform = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
 # HKCU\Software\ClaudexTest so the real user PATH is never modified.
 $userEnvironmentKeyPath = if ($env:CLAUDEX_TEST_USER_ENVIRONMENT_KEY -like 'Software\ClaudexTest\*') { $env:CLAUDEX_TEST_USER_ENVIRONMENT_KEY } else { 'Environment' }
 $userPathChanged = $false
+# The exact entries this run prepended to the user PATH, so a rollback removes
+# only those and keeps any change another program made meanwhile.
+$userPathAdditions = New-Object System.Collections.Generic.List[string]
 function Get-UserPathValue {
     $state = [pscustomobject]@{ Exists = $false; Value = ''; Kind = [Microsoft.Win32.RegistryValueKind]::ExpandString }
     if (-not $isWindowsPlatform) {
@@ -104,6 +112,27 @@ function Set-UserPathValue($State) {
     }
 }
 $userPathBeforeInstall = Get-UserPathValue
+function Remove-UserPathAdditions {
+    if ($userPathAdditions.Count -eq 0) { return }
+    $current = Get-UserPathValue
+    if (-not $current.Exists) { return }
+    $pathSeparator = [string] [IO.Path]::PathSeparator
+    $pending = New-Object System.Collections.Generic.List[string]
+    foreach ($addition in $userPathAdditions) { $pending.Add($addition) }
+    $remaining = New-Object System.Collections.Generic.List[string]
+    foreach ($entry in @($current.Value -split [regex]::Escape($pathSeparator))) {
+        $match = -1
+        for ($index = 0; $index -lt $pending.Count; $index++) { if ($pending[$index] -ceq $entry) { $match = $index; break } }
+        if ($match -ge 0) { $pending.RemoveAt($match) } else { $remaining.Add($entry) }
+    }
+    $value = $remaining -join $pathSeparator
+    if ($value -ceq $current.Value) { return }
+    if (-not $value -and -not $userPathBeforeInstall.Exists) {
+        Set-UserPathValue ([pscustomobject]@{ Exists = $false; Value = ''; Kind = $current.Kind })
+    } else {
+        Set-UserPathValue ([pscustomobject]@{ Exists = $true; Value = $value; Kind = $current.Kind })
+    }
+}
 
 function Fail([string] $Message) {
     [Console]::Error.WriteLine("install.ps1: $Message")
@@ -215,6 +244,35 @@ namespace Claudex
 function Ensure-PrivateDirectory([string] $Path) {
     [IO.Directory]::CreateDirectory($Path) | Out-Null
     Protect-PrivatePath $Path $true
+}
+
+# An existing custom launcher directory keeps its ACL, but a launcher that
+# another account can replace, or a PATH directory where it can plant other
+# programs, would run as this user. Refuse a directory owned by another
+# account or one where any other account may create, delete or take over
+# entries.
+function Assert-CustomLauncherDirectorySafe([string] $Path) {
+    if (-not $isWindowsPlatform) { return }
+    try { $acl = Get-Acl -LiteralPath $Path }
+    catch { Fail "could not read the owner and permissions of CLAUDEX_BIN_DIR ${Path}: $($_.Exception.Message)" }
+    $currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    # The user, SYSTEM, Administrators, TrustedInstaller and CREATOR OWNER.
+    $trusted = @($currentSid, 'S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464', 'S-1-3-0')
+    $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+    if ($owner -notin $trusted) {
+        Fail "CLAUDEX_BIN_DIR $Path belongs to another account, which could replace the launcher; choose a directory you own"
+    }
+    # CreateFiles, AppendData, DeleteSubdirectoriesAndFiles, Delete,
+    # ChangePermissions, TakeOwnership, GENERIC_ALL and GENERIC_WRITE.
+    $writeMask = [int64] 0x2 -bor 0x4 -bor 0x40 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x10000000 -bor 0x40000000
+    foreach ($rule in @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))) {
+        if ($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow) { continue }
+        if (($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0) { continue }
+        if ($rule.IdentityReference.Value -in $trusted) { continue }
+        if ((([int64] $rule.FileSystemRights) -band $writeMask) -ne 0) {
+            Fail "CLAUDEX_BIN_DIR $Path is writable by other accounts ($($rule.IdentityReference.Value)), which could replace the launcher; remove their write access or choose another directory"
+        }
+    }
 }
 
 function Test-TransientDownloadFailure($ErrorRecord) {
@@ -813,9 +871,51 @@ function Complete-InstallTransaction {
     $script:installTransaction = $null
 }
 
+# Each release installs its pinned compatibility service at a versioned path.
+# After a successful install, remove earlier managed copies that neither the
+# new install nor the env file uses. A copy a running service still holds
+# open cannot be deleted and is left for a later install.
+function Remove-SupersededManagedProxies {
+    if (-not (Test-Path -LiteralPath $managedProxy -PathType Leaf)) { return }
+    $keep = @([IO.Path]::GetFullPath($managedProxy))
+    if ($runtimeProxyBin) { try { $keep += [IO.Path]::GetFullPath($runtimeProxyBin) } catch { } }
+    foreach ($candidate in @(Get-ChildItem -LiteralPath $managedBinDir -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -eq 'cliproxyapi.exe' -or $_.Name -match '^cliproxyapi-\d+\.\d+\.\d+\.exe$' })) {
+        $candidatePath = [IO.Path]::GetFullPath($candidate.FullName)
+        if (@($keep | Where-Object { $_.Equals($candidatePath, [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0) { continue }
+        try { [IO.File]::Delete($candidatePath) } catch { }
+    }
+}
+
 function Test-InteractiveInstall {
     return $env:CLAUDEX_TEST_INTERACTIVE_INSTALL -eq '1' -or
         ([Environment]::UserInteractive -and -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected)
+}
+
+# Typing claudex in PowerShell runs claudex.ps1, which a Restricted or
+# AllSigned execution policy blocks; claudex.cmd starts it with a process
+# only Bypass and always works. This installer itself runs with Bypass, so
+# the Process scope is left out to see the policy a new terminal gets. An
+# Undefined policy means the edition default: Restricted for Windows
+# PowerShell on a Windows client, RemoteSigned otherwise.
+function Get-ClaudexScriptPolicyNotice([object[]] $PolicyList, [string] $Edition, [bool] $IsServer) {
+    $effective = 'Undefined'
+    $effectiveScope = ''
+    foreach ($scope in @('MachinePolicy', 'UserPolicy', 'CurrentUser', 'LocalMachine')) {
+        $entry = @($PolicyList | Where-Object { $null -ne $_ -and [string] $_.Scope -eq $scope }) | Select-Object -First 1
+        if ($null -ne $entry -and [string] $entry.ExecutionPolicy -ne 'Undefined') {
+            $effective = [string] $entry.ExecutionPolicy
+            $effectiveScope = $scope
+            break
+        }
+    }
+    if ($effective -eq 'Undefined') { $effective = if ($Edition -eq 'Desktop' -and -not $IsServer) { 'Restricted' } else { 'RemoteSigned' } }
+    if ($effective -notin @('Restricted', 'AllSigned')) { return '' }
+    $notice = "Note: the PowerShell execution policy is $effective, which blocks claudex.ps1, so typing claudex in PowerShell fails. Run claudex.cmd instead; it works in PowerShell and Command Prompt."
+    if ($effectiveScope -in @('MachinePolicy', 'UserPolicy')) {
+        return "$notice Group Policy sets this policy, so ask your administrator before changing it."
+    }
+    return "$notice To run claudex directly, allow local scripts for your account with: Set-ExecutionPolicy -Scope CurrentUser RemoteSigned"
 }
 
 $proxyPort = 0
@@ -871,14 +971,17 @@ if ($packageManagedInstall) {
     # directory policy intact so their atomic upgrade/link management continues
     # to work; the installed Claudex files still receive explicit file ACLs.
     [IO.Directory]::CreateDirectory($binDir) | Out-Null
-} else {
+} elseif ($binDirIsDefault -or -not $binDirPreexisted) {
     # A file ACL alone cannot defend a launcher when a broadly writable parent
-    # grants DeleteChild. Direct, git, and archive installs own their bin
-    # directory, so make the directory private before publishing launchers.
+    # grants DeleteChild. Direct, git, and archive installs own the default
+    # bin directory and one they create, so make it private before publishing
+    # launchers.
     try { Ensure-PrivateDirectory $binDir }
     catch {
         Fail "direct/archive installs require a private launcher directory; could not protect ${binDir}: $($_.Exception.Message)"
     }
+} else {
+    Assert-CustomLauncherDirectorySafe $binDir
 }
 Ensure-PrivateDirectory $configDir
 Ensure-PrivateDirectory $managedBinDir
@@ -1149,16 +1252,24 @@ foreach ($pathToAdd in @(
     if ($pathToAdd -notin $userEntries) {
         $userPath = if ($userPath) { "$pathToAdd$separator$userPath" } else { $pathToAdd }
         $userEntries += $pathToAdd
+        $userPathAdditions.Add($pathToAdd)
         $userPathChanged = $true
         [Console]::WriteLine("Added to your user PATH: $pathToAdd")
     }
 }
 if ($userPathChanged) {
     Set-UserPathValue ([pscustomobject]@{ Exists = $true; Value = $userPath; Kind = $userPathState.Kind })
+    Invoke-InstallLockTestPause 'PATH'
 }
 
 [Console]::WriteLine("Installed Claudex launcher: $cmdTarget")
 [Console]::WriteLine("Installed isolated config: $configDir")
+try {
+    $installationType = [string] (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name InstallationType -ErrorAction Stop).InstallationType
+    $powerShellEdition = if ($PSVersionTable.ContainsKey('PSEdition')) { [string] $PSVersionTable['PSEdition'] } else { 'Desktop' }
+    $policyNotice = Get-ClaudexScriptPolicyNotice @(Get-ExecutionPolicy -List) $powerShellEdition ($installationType -like 'Server*')
+    if ($policyNotice) { [Console]::WriteLine($policyNotice) }
+} catch { }
 
 $authReady = $false
 if ($Login) {
@@ -1181,10 +1292,11 @@ if (-not $skipService -and $authReady) {
     else { Fail 'the live compatibility check did not pass; run `claudex --doctor` for details' }
 }
 Complete-InstallTransaction
+Remove-SupersededManagedProxies
 } finally {
     if ($null -ne $script:installTransaction) {
         Restore-InstallTransaction $installManagedPaths
-        if ($userPathChanged) { Set-UserPathValue $userPathBeforeInstall }
+        if ($userPathChanged) { Remove-UserPathAdditions }
     }
     Release-InstallLock
 }

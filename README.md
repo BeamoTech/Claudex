@@ -13,7 +13,7 @@ keeps native Claude authentication separate. Supported Claude and GPT sessions
 can run at the same time in separate processes.
 
 > [!IMPORTANT]
-> Claudex is an independent community project. It is not affiliated with, endorsed by, or supported by OpenAI or Anthropic. Its installer uses the official [Codex CLI](https://developers.openai.com/codex/cli/) npm package and [Claude Code](https://docs.anthropic.com/en/docs/claude-code/overview) installer when either prerequisite is missing. You remain responsible for the terms and usage limits of those services.
+> Claudex is an independent community project. It is not affiliated with, endorsed by, or supported by OpenAI or Anthropic. Its installer uses the official [Codex CLI](https://developers.openai.com/codex/cli/) npm package and [Claude Code](https://code.claude.com/docs/en/overview) installer when either prerequisite is missing. You remain responsible for the terms and usage limits of those services.
 
 ## Quick start
 
@@ -105,7 +105,8 @@ For release downloads, system requirements, updating, and removal, see the [inst
   Claude commands, and enabled plugin skills, with native `/skill` execution
   and Codex style `$skill` references inside Claudex.
 - The detected ChatGPT subscription tier in the startup banner instead of
-  Claude Code's misleading API billing label.
+  Claude Code's misleading API billing label, on Claude Code builds before
+  2.1.339 that still load the Claudex terminal preload.
 - Native agent activity labels that include model, reasoning effort, and task,
   such as `Sol (high) - Audit JSON parser bugs`.
 - Supported launchers and installers for macOS, Linux, Windows, and WSL, with
@@ -150,7 +151,7 @@ claudex ultrareview ...       Use Claude Ultrareview with the direct Anthropic p
 claudex --claude-chrome    Use the direct Claude profile with Chrome support
 ```
 
-Inside Claudex, `/model astraplan` selects Astraplan (`/model solplan` still works) and `/usage-limit` prints the detailed quota report. Existing Claude and Codex skills can be referenced with `/skill-name` or `$skill-name`; see the [skills guide](docs/skills.md) for discovery and collision behavior. Unknown options and supported Claude Code subcommands are passed through unchanged. See the [usage guide](docs/usage.md) for the complete command reference.
+Inside Claudex, the `GPT-6.3 Astraplan` row in `/model` selects Astraplan. On Claude Code builds before 2.1.339 you can also type `/model astraplan` (`/model solplan` still works); newer builds no longer load the preload that provides the typed alias. `/usage-limit` prints the detailed quota report. Existing Claude and Codex skills can be referenced with `/skill-name` or `$skill-name`; see the [skills guide](docs/skills.md) for discovery and collision behavior. Unknown options and supported Claude Code subcommands are passed through unchanged. See the [usage guide](docs/usage.md) for the complete command reference.
 
 The GPT model picker belongs to a managed Codex backed process. Native Claude
 selectors launch a separate first party Claude process and preserve the caller

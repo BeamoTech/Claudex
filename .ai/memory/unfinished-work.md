@@ -3,6 +3,211 @@
 Canonical backlog for incomplete Claudex work. Newest items first. Verify each
 claim against current source before acting on it.
 
+## CLX-2026-12-15-W1: Windows launcher fixes (merged into the audit branch)
+
+- Status: merged into `fix/1.7.1-audit` (`ab5649e`) on 2026-12-15; not pushed.
+  Claude Code subagent for the repository owner, part of CLX-2026-12-15-01.
+- Resolved at merge: the preload probe marker (`ecbf6ac`), the Unix doctor
+  lines (`ecbf6ac`), Unix `.claude.json` that is not an object parity (`82d3f50`), and
+  the long folder test now sized under the 260 character current folder limit
+  (`ab5649e`). The worktree and branch were removed after the merge.
+- Repo/branch: BeamoTech/Claudex `worktree-agent-a7dcd3d2e3ba28f37` in
+  `.claude/worktrees/agent-a7dcd3d2e3ba28f37`, based on `fix/1.7.1-audit`
+  at `7974d38`.
+- Files: `claudex.ps1`, `statusline.ps1`, `install.ps1` (only the new
+  execution policy notice), `test.ps1`,
+  `tests/windows-launcher-regressions.test.ps1`,
+  `tests/argv-classification-parity.test.cjs`, docs, and `CHANGELOG.md`.
+- Done locally: Windows items 1 to 12 and coordinator items P1 to P7, with
+  regressions in the focused test and `test.ps1`. Local evidence: the focused
+  test passes on PowerShell 7.7.1 and Windows PowerShell 5.1; run against the
+  `7974d38` launcher it fails the argv, agents JSON, curl, Fableplan folder and
+  LF, P3, P4, P5, P6, fork footer, interrupt, settings file, and remote proxy
+  checks. Full `test.ps1` under Windows PowerShell 5.1 (the CI shell):
+  every part passed except three failures that also occur without these
+  changes (below), and those cases were run separately or skipped.
+- Failures that are not caused by this branch (seen on this loaded machine):
+  - `tests/helper-audit-regressions.ps1` fails `usage-refresh-lock-release-race`
+    (and once `lock-release-race`, `app-server-window-without-duration`) on an
+    unmodified `7974d38` worktree too. Usage helper owner should check.
+  - `tests/self-update-release-upgrade.test.ps1` failed once on "update left
+    its staging directory" (it scans the shared temp folder, so concurrent
+    runs collide) and passed when rerun alone.
+  - The `test.ps1` case "resume footer finds a hashed long project folder"
+    (added in `7974d38`) fails on Windows PowerShell 5.1: a location longer
+    than 260 characters makes every native child fail with "The directory
+    name is invalid" (`node --version` and the Codex helper). Shown with a
+    plain `& node --version` in such a folder. The case needs a fix or a 5.1
+    skip from the owner of that commit.
+- Open dependencies for the parent branch:
+  - P6 needs `preload.cjs` to write a marker to `CLAUDEX_PRELOAD_PROBE_FILE`
+    when it runs. Without that change every launch treats the preload as
+    unsupported and drops it. Owned by the preload or Unix agent.
+  - P7 changed Windows doctor lines; Unix `claudex` still prints
+    `Saved model:` and `test.zsh` expects it. Unix must match.
+  - Unix `ensure_model_display_names` overwrites a `.claude.json` that is
+    not a JSON object; Windows now leaves it unchanged with a warning. Unix
+    should match (owned by the Unix launcher agent).
+  - Item 10e is disputed: both platforms already drop
+    `CLAUDE_CODE_SUBAGENT_MODEL` for the Fableplan implementer.
+  - Item 3 proposal, not built: a native `claudex.exe` forwarder would make
+    Command Prompt callers lossless; today the documented workaround is
+    `powershell.exe -File claudex.ps1`.
+- Not run: hosted CI, the Unix suites, the release matrix.
+- Next action: tracked under CLX-2026-12-15-01.
+
+## CLX-2026-12-15-01: second production audit pass (in progress)
+
+- Status: in progress. 2026-12-15, Claude Code session for the repository
+  owner, under the owner's full release grant.
+- Repo/branch: BeamoTech/Claudex `fix/1.7.1-audit` from `main` at
+  `f702ad9` (local only so far); website `BeamoTech/claudex-website`.
+- Request: another very thorough audit and fix pass; use the Jallieson name.
+- Owner decision (2026-12-15): use the Jallieson name; do not register the
+  old BeamoINT name. This closes that decision in CLX-2026-12-14-08.
+- Upstream on 2026-12-15: Claude Code 2.1.347 (latest), CLIProxyAPI 8.1.27
+  (latest, pinned), Codex CLI 0.177.4 upstream.
+- Acceptance criteria: verified audit findings fixed with regressions on
+  both platforms; CLX-2026-12-14-08 engineering items fixed or documented;
+  website author metadata names Jallieson; both full suites pass; PR with
+  recorded review; release 1.7.1 with packages and website updated.
+- Progress: Unix launcher, preload and docs work (`7974d38`, `ecbf6ac`,
+  `2c46261`, `845d519`) plus all four subagent branches are merged on
+  `fix/1.7.1-audit`: auth (`326750c`), skills (`1ecfd10`), installer
+  (`fc83f1d`) and Windows launcher (`ab5649e`). Follow up fixes: helper
+  process identity locale (`30d8f29`), test.zsh repairs (`6e14808`,
+  `2083fac`, `e2b756f`, `3676ccf`), doctor probe ordering (`bde5559`), Unix
+  parity for state that is not a JSON object (`82d3f50`). Immutable releases were enabled on
+  the repository on 2026-12-15. Website branch `fix/jallieson-author`
+  (`3d80571`, `bd2799a`, `308f477`, local) passes 34/34 in WSL.
+- Checks done: full `test.zsh` in WSL passed at `3676ccf`; on Windows at
+  `82d3f50`, `npm test`, both argv parity launchers (76 cases), plan label
+  parity, encoding and private environment checks, and `check-docs`.
+  Running: full `test.ps1` under PowerShell 5.1 and full `test.sh` in WSL at
+  `82d3f50`. Unrun: hosted CI.
+- Next action: when both full suites pass, push, open the PR with a recorded
+  independent review, merge after required checks, then release 1.7.1,
+  update the tap and bucket (Scoop `bin` to `bin\claudex-package.ps1`), and
+  merge and deploy the website branch.
+
+## CLX-2026-12-15-02: auth bridge and usage helper fixes (child branch)
+
+- Status: merged into `fix/1.7.1-audit` (`326750c`) on 2026-12-15; not pushed.
+  Claude Code subagent for CLX-2026-12-15-01. The pwsh 7 item below stays open.
+- Repo/branch: BeamoTech/Claudex `worktree-agent-ae9276d596891f9da` from
+  `fix/1.7.1-audit` at `7974d38`; worktree
+  `.claude/worktrees/agent-ae9276d596891f9da`. Local commits only, not pushed.
+- Scope: eight audit findings. The bridge drops the refresh token and Codex
+  refreshes through `account/read`; Windows reads a time string `expired`
+  correctly; Windows keeps the app server `rateLimitReachedType`; every
+  upstream plan type is mapped; keyring logins point at `claudex --login`;
+  Bash keeps `allowed: false`; Bash fails promptly on an app server error;
+  logout clears state without the lock. Also fixed a Bash usage helper bug
+  where closing fd 9 silenced every later error message.
+- Passed: `tests/helper-audit-regressions.sh` in WSL (23 cases), and
+  `tests/helper-audit-regressions.ps1` under PowerShell 5.1 (23 cases). The
+  new cases failed on the base product scripts, except two that pass on base
+  by design (no retry case, and Windows only or Unix only parity cases).
+  `tests/plan-label-parity.test.cjs` passed on Windows and in WSL with Bash
+  and pwsh, and failed on base. Docs, preload, syntax, parse, ASCII and
+  `git diff --check` checks passed.
+- Failed, predates this work: under pwsh 7 on Windows,
+  `usage-refresh-lock-release-race` and (intermittently)
+  `app-server-window-without-duration` fail with HEAD product scripts and
+  the HEAD test file as well. The owner refresher reports "The pipe is being
+  closed" from a `WriteLine` to the fake app server, which exits before the
+  helper finishes writing. Next action: make the fake `codex.ps1` app server
+  read its whole input before exiting, or make `usage-limit.ps1` tolerate an
+  early pipe close after a complete response, then rerun under pwsh 7.
+- Not run: full `test.sh` and `test.ps1` (machine load); hosted CI.
+- Not verified: a real Codex `account/read` refresh against a live login, and
+  the npm `codex.ps1` shim stdin behavior for that request on Windows (it
+  mirrors the existing usage helper path).
+- Judgment call for review: `prolite` and `promax` show as Pro Lite and Pro
+  Max; upstream Codex names them Pro and Pro (Max).
+
+## CLX-2026-12-15-03: installer and updater fixes A to O (merged into the audit branch)
+
+- Status: merged into `fix/1.7.1-audit` on 2026-12-15; not pushed or released.
+  2026-12-15, Claude Code subagent for the repository owner.
+- Repo/ref: BeamoTech/Claudex branch `worktree-agent-a2cac9e8f05001dcf`
+  (from `fix/1.7.1-audit` at `f702ad9`), worktree
+  `.claude/worktrees/agent-a2cac9e8f05001dcf`. Commits `99559f6`, `9da5c4e`,
+  `634a7b1`, `18d6751`, `abf6854` and a docs path fix on top.
+- Fixed with regressions on both platforms where they apply: A Unix
+  `GITHUB_TOKEN` (stdin config, api.github.com only, no redirects, unsafe
+  tokens refused); B Unix command time limits (900, 600, 1200 seconds, whole
+  process group stopped); C and D one schedule and backoff on both
+  platforms; E wrapper setup skips the service start; F BeamoINT tap and
+  bucket refusal; G LF rules for `self-update`, `env.example` and a docs
+  check for every `#!` script; H `LC_ALL=C TZ=UTC0 ps` identity in
+  `claudex` and `self-update` with legacy owners accepted; I package lag is
+  pending; J custom `CLAUDEX_BIN_DIR` permissions kept, unsafe ones
+  refused; K Windows PATH rollback removes only added entries; L Windows
+  removes superseded managed proxies (Unix keeps one unversioned file, no
+  accumulation); M Windows `releases/download` asset URLs; N
+  `bin/claudex-package.ps1`; O bootstrap redirect limits, host allowlist and
+  Windows API fallback.
+- Checks passed locally: Unix (WSL Ubuntu) `self-update-hardening`,
+  `self-update`, `bootstrap`, `installer`, `installer-hardening`,
+  `background-watcher`, `helper-audit` regressions,
+  `tests/self-update-release-upgrade.sh`, `npm test`,
+  `scripts/build-release.sh`, `scripts/check-release-artifacts.sh`;
+  Windows PS 5.1 `self-update-hardening.test.ps1`,
+  `installer-hardening.ps1`, `bootstrap-windows.test.ps1` (also pwsh 7),
+  `self-update-release-upgrade.test.ps1`, `self-update-lock-regressions.ps1`,
+  `npm test`; `check-docs`, `bash -n`, PowerShell parser, `git diff --check`.
+  New tests were shown to fail on the previous code.
+- Not run: full `test.sh` and `test.ps1` (machine load), macOS (the `set -m`
+  fallback ran on Linux only; macOS `ps` and `stat` paths are untested),
+  hosted CI.
+- Remaining for another owner: `codex-session` line 45 and `usage-limit`
+  line 81 read `ps -o lstart=` without `LC_ALL=C TZ=UTC0` (the other
+  agent's files). The Scoop bucket manifest must point `bin` at
+  `bin\claudex-package.ps1` after release.
+- Next action: tracked under CLX-2026-12-15-01 (full gates, PR, release).
+
+## CLX-2026-12-15-05: low severity review notes left open on PR #41 (open)
+
+- Status: open, low priority. 2026-12-15, Claude Code session for the
+  repository owner, from the independent review of PR #41.
+- Logout without the lock: a sync that already holds the lock and has passed
+  its fingerprint check could publish the old bridge after a logout that gave
+  up waiting (about 5 seconds). Needs a sync stalled past that timeout.
+  Acceptance: logout removes the bridge again after the stalled sync, or sync
+  rechecks the Codex login immediately before publishing. Files:
+  `codex-session` (logout), `codex-session.ps1`.
+- Process identity transition on macOS and BSD only: a process still running
+  1.7.0 compares its local time `lstart` with an owner written in the new
+  fixed format, so during an overlapping upgrade in a time zone other than UTC
+  it can treat a live new owner as stale. It resolves once every session runs
+  1.7.1; Linux uses `/proc` identities. Acceptance: documented as a transition
+  limit, or new owners also record the legacy form.
+- Not reproduced: review finding that a `node.cmd` wrapper reaches cmd.exe
+  with backslash quoting. The launcher now routes that case through its
+  quoted cmd.exe path anyway, with a regression in
+  `tests/windows-launcher-regressions.test.ps1`.
+- Next action: decide on the logout recheck when the auth helpers are next
+  changed; no blocker.
+
+## CLX-2026-12-15-04: skill bridge follow ups from the second audit (open)
+
+- Status: open, low priority. 2026-12-15, Claude Code session for the
+  repository owner. The audit fixes (`a5b36c6`, `1ecfd10`) are merged into
+  `fix/1.7.1-audit`.
+- Remaining differences from Codex, found but not fixed: a Codex plugin
+  `skills` path replaces the default folder and must start with `./`; Codex
+  also reads Agent Plugins and `.cursor-plugin` manifests and
+  `[[skills.config]] name =` selectors; Codex finds a skill nested inside
+  another skill's folder. Account synced `openai-curated-remote` plugins are
+  not on disk and are intentionally not bridged.
+- Untested: Windows trust key case folding has no test; Claude Code under WSL
+  may read `/mnt/c/Program Files/ClaudeCode` as a managed root.
+- Acceptance criteria: each difference is either implemented with a
+  regression or documented as intentional in `docs/skills.md`.
+- Next action: compare against the `codex-rs` source at the current Codex release and
+  decide per item; no blocker.
+
 ## CLX-2026-12-14-09: automated review and labeler availability (open)
 
 - Status: open. 2026-12-14, Claude Code session for the repository owner.
@@ -411,7 +616,9 @@ claim against current source before acting on it.
   - Managed models are hardwired to GPT-5.6 Sol/Terra/Luna, which the Codex
     catalog now marks legacy. CLIProxyAPI v8.1.27 hides `gpt-5.6-sol` and
     `gpt-5.6-terra`; the pin is still 7.2.80. `gpt-6.3-astra` shipped
-    2026-12-11 and needs Codex CLI 0.177.0 or newer.
+    2026-12-11. Correction (2026-12-15): only Codex's bundled catalog sets
+    0.177.0 as a minimum; the server catalog lists Astra for 0.172.0, and
+    managed sessions reach it through CLIProxyAPI, so no Codex floor.
   - Windows: `Protect-PrivatePath` (`Set-Acl`) fails with
     `SeSecurityPrivilege` for non elevated users whenever the target already
     has a protected DACL, which Claudex itself creates. Reproduced on Windows

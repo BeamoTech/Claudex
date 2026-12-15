@@ -1,8 +1,7 @@
 # Package manager installation
 
 Claudex is currently distributed through the BeamoTech Homebrew tap and Scoop
-bucket. It is not currently available from WinGet: the initial community
-submission has not passed validation or been merged. The
+bucket. It is not available from WinGet; see [WinGet](#winget) for why. The
 checksum verified source installer remains available on every supported
 platform; npm distribution is deliberately disabled.
 
@@ -44,7 +43,10 @@ with `scoop update claudex`.
 Earlier instructions added the tap and bucket from the former BeamoINT owner.
 GitHub only redirects that name while nobody else claims it, so point an
 existing tap or bucket at BeamoTech directly. The local names stay the same,
-so installed packages keep upgrading normally:
+so installed packages keep upgrading normally. Until you do,
+`claudex self-update` refuses to run Homebrew or Scoop through a tap or bucket
+whose Git origin still names BeamoINT, records the reason, and prints the
+matching command below:
 
 ```bash
 brew tap --custom-remote beamoint/tap https://github.com/BeamoTech/homebrew-tap
@@ -75,12 +77,24 @@ claudex --package-setup --login
 
 Package metadata contains no credentials or generated user state. The setup
 command creates those files locally with the same restrictive permissions as
-the source installer.
+the source installer. Package setup installs files only: it skips the live
+compatibility check that `claudex --doctor` runs, so setup after an upgrade
+never starts the service.
 
-The public `claudex` command remains owned by Homebrew or Scoop, and will remain
-owned by WinGet if that channel is accepted. Claudex keeps
+On Windows the package ships two equivalent entry points:
+`bin\claudex-package.ps1` and `claudex-package.cmd`. The Scoop manifest
+`bin` entry should point at `bin\claudex-package.ps1`. Scoop runs a `.cmd`
+target through `cmd.exe`, which expands `%NAME%` and treats `&`, `|`, `<` and
+`>` inside arguments as commands, so a prompt such as `claudex "100% done & ok"`
+would change on the way to Claudex. The PowerShell entry passes the arguments
+it receives to Node exactly and returns its exit code. PowerShell itself
+consumes a bare `--` and splits an option written as `-name:value` before any
+script sees them, so put prompt text that starts with a dash in quotes. The
+`.cmd` entry remains for existing manifests.
+
+The public `claudex` command remains owned by Homebrew or Scoop. Claudex keeps
 its internal managed launcher under `~/.config/claudex/package-bin`, preventing
-it from shadowing npm, Homebrew, Scoop, or WinGet after a later upgrade. The
+it from shadowing npm, Homebrew, or Scoop after a later upgrade. The
 installer records the manager in a private install receipt, and
 `claudex self-update --apply` delegates to that manager without invoking
 `sudo`. If manager policy or permissions reject the update, the current release

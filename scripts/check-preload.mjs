@@ -395,6 +395,25 @@ assertSubmitsOpusplan(rewriteChunks([
   Buffer.from('unknown'), Buffer.from('\x1b[A'), Buffer.from('\x15'), Buffer.from('/model solplan\r'),
 ]), 'Ctrl-U restores reliable tracking after history');
 
+// Editing keys the tracker does not model must stop rewrites until submit:
+// after Ctrl-W really deletes "astraplan", a stale tracked line would append
+// backspaces and "opusplan" and submit a stray prompt.
+for (const [label, chunks] of [
+  ['Ctrl-W', ['/model astraplan', '\x17', '\r']],
+  ['Ctrl-K', ['/model astraplan', '\x01', '\x0b', '\r']],
+  ['Alt-Backspace', ['/model astraplan', '\x1b\x7f', '\r']],
+  ['Alt-B', ['/model astraplan', '\x1bb', '\r']],
+  ['Ctrl-Left', ['/model astraplan', '\x1b[1;5D', '\r']],
+  ['Ctrl-Delete', ['/model astraplan', '\x1b[H', '\x1b[3;5~', '\r']],
+  ['CSI u key', ['/model astraplan', '\x1b[97;5u', '\r']],
+]) {
+  const untracked = rewriteChunks(chunks.map((chunk) => Buffer.from(chunk)));
+  assert.equal(untracked.includes(Buffer.from('opusplan')), false, `${label} stops speculative rewrites`);
+}
+assert.ok(rewriteChunks([
+  Buffer.from('x'), Buffer.from('\x17'), Buffer.from('\r'), Buffer.from('/model astraplan\r'),
+]).toString('utf8').endsWith('\r/model opusplan\r'), 'tracking resumes after the untracked prompt is submitted');
+
 // A lone Escape key press (interrupt or dismiss) arrives as its own read. The
 // next typed bytes are ordinary input and must reach the line tracker.
 assertSubmitsOpusplan(rewriteChunks([

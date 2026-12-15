@@ -292,6 +292,103 @@ try {
             else { Write-Pass $name }
         } catch { Write-Fail $name $_.Exception.Message }
     }
+    # 5. Only the default launcher directory or one the installer creates is
+    # made private. An existing custom directory keeps its ACL, and one that
+    # other accounts can write is refused before anything is installed.
+    $name = 'an existing custom launcher directory keeps its ACL and an unsafe one is refused'
+    try {
+        $null = Use-InstallHome 'custom-bin'
+        $caseHome = $env:USERPROFILE
+        $caseFailed = $false
+        $env:CLAUDEX_BIN_DIR = Join-Path $caseHome 'tools\new\bin'
+        $created = Invoke-Installer
+        if ($created.ExitCode -ne 0) { throw "install into a new custom directory failed: $($created.Output)" }
+        if (-not (Get-Acl -LiteralPath $env:CLAUDEX_BIN_DIR).AreAccessRulesProtected) { Write-Fail $name 'a newly created custom directory was not made private'; $caseFailed = $true }
+        $shared = Join-Path $caseHome 'shared-bin'
+        [IO.Directory]::CreateDirectory($shared) | Out-Null
+        $sharedBefore = (Get-Acl -LiteralPath $shared).Sddl
+        $env:CLAUDEX_BIN_DIR = $shared
+        $kept = Invoke-Installer
+        if ($kept.ExitCode -ne 0) { Write-Fail $name "install into an existing custom directory failed: $($kept.Output)"; $caseFailed = $true }
+        elseif ((Get-Acl -LiteralPath $shared).Sddl -cne $sharedBefore) { Write-Fail $name 'the ACL of an existing custom directory was replaced'; $caseFailed = $true }
+        elseif (-not (Test-Path -LiteralPath (Join-Path $shared 'claudex.cmd') -PathType Leaf)) { Write-Fail $name 'no launcher in the existing custom directory'; $caseFailed = $true }
+        $unsafe = Join-Path $caseHome 'unsafe-bin'
+        [IO.Directory]::CreateDirectory($unsafe) | Out-Null
+        $null = & icacls.exe $unsafe /grant '*S-1-1-0:(OI)(CI)M' 2>&1
+        if ($LASTEXITCODE -ne 0) { throw 'could not grant Everyone write access to the fixture directory' }
+        $unsafeBefore = (Get-Acl -LiteralPath $unsafe).Sddl
+        $env:CLAUDEX_BIN_DIR = $unsafe
+        $refused = Invoke-Installer
+        if ($refused.ExitCode -eq 0 -or -not $refused.Output.Contains('is writable by other accounts')) { Write-Fail $name "an unsafe custom directory was accepted: $($refused.Output)"; $caseFailed = $true }
+        elseif ((Get-Acl -LiteralPath $unsafe).Sddl -cne $unsafeBefore) { Write-Fail $name 'the ACL of a refused directory changed'; $caseFailed = $true }
+        elseif (Test-Path -LiteralPath (Join-Path $unsafe 'claudex.cmd')) { Write-Fail $name 'a launcher was written into a refused directory'; $caseFailed = $true }
+        if (-not $caseFailed) { Write-Pass $name }
+    } catch { Write-Fail $name $_.Exception.Message }
+
+    # 6. A failed install removes only the user PATH entries it added. A PATH
+    # change another program makes while the installer runs survives.
+    $name = 'a failed install removes only its own user PATH entries'
+    try {
+        $null = Use-InstallHome 'path-rollback'
+        $failingCodex = Join-Path $temporary 'path-rollback-bin'
+        [IO.Directory]::CreateDirectory($failingCodex) | Out-Null
+        Copy-Item -Path (Join-Path $fakeBin '*') -Destination $failingCodex
+        [IO.File]::WriteAllText((Join-Path $failingCodex 'codex.cmd'), "@exit /b 3`r`n", $utf8)
+        [IO.File]::WriteAllText((Join-Path $failingCodex 'codex.ps1'), "exit 3`r`n", $utf8)
+        $env:PATH = $failingCodex + [IO.Path]::PathSeparator + $originalPath
+        $seedKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($environmentKey)
+        try { $seedKey.SetValue('Path', '%USERPROFILE%\seed-tool', [Microsoft.Win32.RegistryValueKind]::ExpandString) } finally { $seedKey.Dispose() }
+        $signals = Join-Path $temporary 'path-rollback-signals'
+        [IO.Directory]::CreateDirectory($signals) | Out-Null
+        $env:CLAUDEX_TEST_MODE = '1'
+        $env:CLAUDEX_TEST_INSTALL_LOCK_PATH_READY = Join-Path $signals 'path-written'
+        $env:CLAUDEX_TEST_INSTALL_LOCK_PATH_CONTINUE = Join-Path $signals 'path-continue'
+        $process = Start-Process -FilePath $shell -ArgumentList @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$installer`"", '-Login') `
+            -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $temporary 'path-rollback.out') -RedirectStandardError (Join-Path $temporary 'path-rollback.err')
+        $null = $process.Handle
+        $script:startedProcesses += $process
+        Remove-Item Env:CLAUDEX_TEST_INSTALL_LOCK_PATH_READY, Env:CLAUDEX_TEST_INSTALL_LOCK_PATH_CONTINUE
+        if (-not (Wait-TestPath (Join-Path $signals 'path-written') 120000)) { throw "the installer never updated the user PATH: $(Get-Content -Raw -LiteralPath (Join-Path $temporary 'path-rollback.err') -ErrorAction SilentlyContinue) $(Get-Content -Raw -LiteralPath (Join-Path $temporary 'path-rollback.out') -ErrorAction SilentlyContinue)" }
+        $concurrentKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($environmentKey)
+        try {
+            $written = [string] $concurrentKey.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            $concurrentKey.SetValue('Path', "C:\concurrent-tool;$written", [Microsoft.Win32.RegistryValueKind]::ExpandString)
+        } finally { $concurrentKey.Dispose() }
+        [IO.File]::WriteAllText((Join-Path $signals 'path-continue'), '', $utf8)
+        if (-not $process.WaitForExit(120000)) { throw 'the installer did not finish' }
+        $finalKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($environmentKey, $false)
+        try {
+            $finalPath = [string] $finalKey.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            $finalKind = $finalKey.GetValueKind('Path')
+        } finally { $finalKey.Dispose() }
+        if ($process.ExitCode -eq 0) { Write-Fail $name 'the install with a failing Codex login succeeded' }
+        elseif ($finalPath -cne 'C:\concurrent-tool;%USERPROFILE%\seed-tool') { Write-Fail $name "user PATH after rollback: '$finalPath'" }
+        elseif ($finalKind -ne [Microsoft.Win32.RegistryValueKind]::ExpandString) { Write-Fail $name "user PATH kind after rollback: $finalKind" }
+        else { Write-Pass $name }
+    } catch { Write-Fail $name $_.Exception.Message }
+
+    # 7. A successful install removes superseded managed compatibility service
+    # copies and keeps the pinned one and any proxy the env file uses.
+    $name = 'superseded managed compatibility service copies are removed'
+    try {
+        $config = Use-InstallHome 'proxy-cleanup'
+        $managedBin = Join-Path $config 'bin'
+        [IO.Directory]::CreateDirectory($managedBin) | Out-Null
+        $pinnedVersion = [regex]::Match($installSource, "\`$proxyVersion = '([0-9.]+)'").Groups[1].Value
+        if (-not $pinnedVersion) { throw 'could not read the pinned proxy version' }
+        # The pinned copy must answer -version so the installer keeps it.
+        Add-Type -TypeDefinition ("public static class ClaudexPinnedProxy { public static int Main(string[] arguments) { " +
+            "System.Console.WriteLine(`"CLIProxyAPI Version: $pinnedVersion`"); return 0; } }") `
+            -OutputAssembly (Join-Path $managedBin "cliproxyapi-$pinnedVersion.exe") -OutputType ConsoleApplication
+        foreach ($leaf in @('cliproxyapi-0.0.1.exe', 'cliproxyapi.exe', 'cliproxyapi-notes.txt')) {
+            [IO.File]::WriteAllText((Join-Path $managedBin $leaf), 'fixture', $utf8)
+        }
+        $result = Invoke-Installer
+        $left = @(Get-ChildItem -LiteralPath $managedBin -File | ForEach-Object { $_.Name } | Sort-Object)
+        if ($result.ExitCode -ne 0) { Write-Fail $name "install failed: $($result.Output)" }
+        elseif (($left -join ',') -cne ((@("cliproxyapi-$pinnedVersion.exe", 'cliproxyapi-notes.txt') | Sort-Object) -join ',')) { Write-Fail $name "managed bin holds: $($left -join ', ')" }
+        else { Write-Pass $name }
+    } catch { Write-Fail $name $_.Exception.Message }
 } finally {
     foreach ($process in $script:startedProcesses) { try { if (-not $process.HasExited) { $process.Kill() } } catch { } }
     foreach ($name in $managedVariables) { [Environment]::SetEnvironmentVariable($name, $savedEnvironment[$name], 'Process') }

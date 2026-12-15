@@ -101,12 +101,21 @@ leader unless the user supplies an explicit custom agent configuration.
 
 On interactive startup, Claudex reads the sanitized plan type from the same
 account bound Codex usage snapshot used by `/usage-limit`. The welcome banner
-shows `ChatGPT Free`, `ChatGPT Go`, `ChatGPT Plus`, `ChatGPT Pro`, or the
-applicable workspace tier. If OpenAI does not return a recognized tier, it
-shows the honest fallback `ChatGPT` and never claims API usage billing.
+shows `ChatGPT Free`, `ChatGPT Go`, `ChatGPT Plus`, `ChatGPT Pro`,
+`ChatGPT Pro Lite`, `ChatGPT Pro Max`, or the applicable workspace tier. If
+OpenAI returns a tier Claudex does not recognize, it shows the honest fallback
+`ChatGPT` and never claims API usage billing. Only a missing or unreadable
+snapshot starts a usage refresh before launch; an unrecognized tier does not
+delay every launch.
 
 Enter `/model astraplan` (or the earlier `/model solplan`) as a shortcut for the
 built in plan/execution selector.
+
+Both the plan label and the typed alias depend on Claudex's terminal preload,
+which Claude Code 2.1.339 and later no longer load. On those builds Claude
+Code's own welcome text appears unchanged, and you select Astraplan from the
+`GPT-6.3 Astraplan` row in the `/model` menu or with `claudex --astraplan`.
+Claudex prints a one time notice when it detects such a build.
 Claudex does not activate plan mode merely because a task is large; plan mode
 is reserved for explicit planning or a decision that must precede execution.
 
@@ -242,6 +251,10 @@ paths use the user's Anthropic account, entitlement, and billing context rather
 than the Codex backed provider bridge. Codex cloud and remote control features
 remain available separately through `claudex codex ...`; sessions and account
 state are not interchangeable.
+A Claudex option that only applies to managed GPT sessions, such as `--sol`
+or `--ultracode`, cannot precede one of these first party routes. Claudex exits
+with status 2 and names the option and the route instead of dropping the
+option.
 
 ## Claude Code passthrough
 
@@ -257,8 +270,8 @@ Claude Code's global options with the same grammar:
   prompt before them or after `--`.
 - An option Claudex does not recognize ends its inspection; the remaining
   arguments still pass through unchanged.
- Management commands
-such as `mcp`, `plugin`, `auth`, `update`, and `doctor` bypass the GPT proxy and
+
+Management commands such as `mcp`, `plugin`, `auth`, `update`, and `doctor` bypass the GPT proxy and
 Claudex session injection. `--bare` and `--safe-mode` suppress the custom
 leader prompt, agents, and default permission override.
 An explicit `--tools` selection suppresses the task lifecycle prompt when its
@@ -293,7 +306,8 @@ passthrough matrix and upstream limitations.
 - Claude Code and CLIProxyAPI versions;
 - Codex authentication state;
 - loopback proxy health;
-- current model and model advertisement;
+- the launch model, the last `/model` choice saved in the managed settings,
+  and model advertisement;
 - permission, context, compaction, usage, update, and concurrency settings;
 - platform rendering and profile isolation.
 

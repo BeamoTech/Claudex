@@ -77,6 +77,11 @@ printf '%s\n' '{"data":[{"id":"gpt-6.3-astra"},{"id":"gpt-6.2-sol"},{"id":"gpt-6
 EOF
 cat > "$tmp/bin/claude" <<'EOF'
 #!/usr/bin/env bash
+# Emulate a Claude Code runtime that honors BUN_OPTIONS preloads (2.1.337 and
+# earlier) unless a test selects an ahead of time build.
+if [[ -n "${CLAUDEX_PRELOAD_PROBE_FILE:-}" && "${BUN_OPTIONS:-}" == *--preload* && "${FAKE_CLAUDE_IGNORES_PRELOAD:-0}" != 1 ]]; then
+  printf '%s\n' preload > "$CLAUDEX_PRELOAD_PROBE_FILE"
+fi
 if [[ "${1:-}" == "--version" ]]; then
   printf '%s\n' '2.1.210 (test)'
   exit
@@ -151,13 +156,22 @@ if [[ -n "${FAKE_CLAUDE_SIGNAL_READY_FILE:-}" ]]; then
 fi
 if [[ "${FAKE_CLAUDE_RESUME:-0}" == 1 ]]; then
   # Mirror Claude Code, which replaces UTF-16 code units in JavaScript.
-  project_key=$(node -e 'process.stdout.write(process.argv[1].replace(/[^a-zA-Z0-9]/g, "-"))' "$PWD")
+  # Longer names keep 200 characters plus a hash of the whole path, as Claude
+  # Code does; the hash here differs from Claude Code's on purpose.
+  project_key=$(node -e 'const p = process.argv[1]; let k = p.replace(/[^a-zA-Z0-9]/g, "-");
+    if (k.length > 200) { let h = 7; for (const c of p) h = (h * 31 + c.codePointAt(0)) >>> 0; k = `${k.slice(0, 200)}-${h.toString(36)}`; }
+    process.stdout.write(k)' "$PWD")
   project_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$project_key"
   mkdir -p "$project_dir"
   printf '{"sessionId":"123e4567-e89b-12d3-a456-426614174000","cwd":"%s","isSidechain":false}\n' "$PWD" > "$project_dir/123e4567-e89b-12d3-a456-426614174000.jsonl"
   if [[ "${FAKE_FOREIGN_RESUME:-0}" == 1 ]]; then
     sleep 0.1
     printf '%s\n' '{"sessionId":"223e4567-e89b-12d3-a456-426614174000","cwd":"/foreign/project","isSidechain":false}' > "$project_dir/223e4567-e89b-12d3-a456-426614174000.jsonl"
+  fi
+  if [[ "${FAKE_PREFIX_SIBLING_RESUME:-0}" == 1 ]]; then
+    sibling_dir="${project_dir%-*}-siblinghash"
+    mkdir -p "$sibling_dir"
+    printf '%s\n' '{"sessionId":"423e4567-e89b-12d3-a456-426614174000","cwd":"/foreign/long/project","isSidechain":false}' > "$sibling_dir/423e4567-e89b-12d3-a456-426614174000.jsonl"
   fi
   if [[ "${FAKE_SAME_CWD_RESUME:-0}" == 1 ]]; then
     sleep 0.1
@@ -221,6 +235,7 @@ printf '%s\n' "CONTEXT=${CLAUDE_CODE_MAX_CONTEXT_TOKENS}"
 printf '%s\n' "COMPACT=${CLAUDE_CODE_AUTO_COMPACT_WINDOW}"
 printf '%s\n' "NO_FLICKER=${CLAUDE_CODE_NO_FLICKER}"
 printf '%s\n' "ACCESSIBILITY=${CLAUDE_CODE_ACCESSIBILITY}"
+printf '%s\n' "FOREIGN_PLAIN=${FOREIGN_PLAIN_SETTING:-}" "FOREIGN_EXPORTED=${FOREIGN_EXPORTED_SETTING:-}"
 printf '%s\n' "DISABLE_1M=${CLAUDE_CODE_DISABLE_1M_CONTEXT:-}"
 printf '%s\n' "OPUS=${ANTHROPIC_DEFAULT_OPUS_MODEL}"
 printf '%s\n' "OPUS_NAME=${ANTHROPIC_DEFAULT_OPUS_MODEL_NAME}"
@@ -312,6 +327,9 @@ if [[ -n "${FAKE_PROXY_READY_FILE:-}" ]]; then
     printf 'BG_MODEL=%s\n' "${CLAUDE_CODE_BG_CLASSIFIER_MODEL:-}"
     printf 'SUBAGENT_MODEL=%s\n' "${CLAUDE_CODE_SUBAGENT_MODEL:-}"
     printf 'BUN_OPTIONS=%s\n' "${BUN_OPTIONS:-}"
+    printf 'STORE=%s%s%s%s%s%s%s\n' "${GITSTORE_GIT_URL:-}" "${PGSTORE_DSN:-}" "${HOME_JWT:-}" \
+      "${pgstore_dsn:-}" "${objectstore_endpoint:-}" "${DEPLOY:-}" "${writable_path:-}"
+    printf 'PWD=%s\n' "$PWD"
   } >> "$FAKE_PROXY_ENV_LOG"
   trap 'exit 0' TERM INT
   while :; do sleep 1; done
@@ -477,6 +495,18 @@ hosted_remote_output=$(HOME="$tmp/home" PATH="$tmp/bin:$PATH" \
 [[ "$hosted_remote_output" == *$'CONTEXT=\n'* && "$hosted_remote_output" == *$'CHATGPT_PLAN=\n'* ]]
 hosted_rc_output=$(HOME="$tmp/home" PATH="$tmp/bin:$PATH" "$root/claudex" --rc pair-name)
 [[ "$hosted_rc_output" == *'ARGC=2'* && "$hosted_rc_output" == *'ARGS=--rc pair-name'* ]]
+# Claude Code 2.1.347 cloud and desktop options are Claude hosted routes too.
+hosted_cloud_output=$(HOME="$tmp/home" PATH="$tmp/bin:$PATH" "$root/claudex" --cloud 'fix it')
+[[ "$hosted_cloud_output" == *'ARGS=--cloud fix it'* && "$hosted_cloud_output" == *$'BASE=\n'* ]]
+# A Claudex managed flag before a hosted route fails clearly instead of
+# reaching native Claude Code, which rejects it.
+if hosted_flag_output=$(HOME="$tmp/home" PATH="$tmp/bin:$PATH" "$root/claudex" --manual --remote-control 2>&1); then
+  exit 1
+else
+  hosted_flag_exit=$?
+fi
+[[ "$hosted_flag_exit" == 2 ]]
+[[ "$hosted_flag_output" == 'claudex: --manual applies only to managed GPT sessions; remove it to use --remote-control.' ]]
 hosted_review_output=$(HOME="$tmp/home" PATH="$tmp/bin:$PATH" "$root/claudex" ultrareview --help)
 [[ "$hosted_review_output" == *'ARGS=ultrareview --help'* ]]
 positional_remote_output=$(HOME="$native_broken_env_home" PATH="$tmp/bin:$PATH" \
@@ -677,6 +707,11 @@ jq '.autoMode = {
   "$tmp/home/.config/claudex/settings.json" > "$tmp/custom-auto-mode-settings.json"
 mv "$tmp/custom-auto-mode-settings.json" "$tmp/home/.config/claudex/settings.json"
 default_output=$(run_wrapper --sol test-prompt)
+# A nested managed launch computes its own mode instead of the parent's.
+nested_output=$(CLAUDEX_MANAGED_SESSION=1 CLAUDEX_SESSION_MODE=ultracode CLAUDEX_MODEL_MODE=solplan \
+  CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=parent run_wrapper --luna nested-prompt)
+[[ "$nested_output" != *'MODE=ultracode'* && "$nested_output" != *'MODEL_MODE=solplan'* ]]
+[[ "$nested_output" != *'ADDITIONAL_CLAUDE_MD=parent'* ]]
 state_file="$tmp/home/.config/claudex/.claude.json"
 jq -e '
   any(.additionalModelOptionsCache[]?; .value == "gpt-6.3-astra" and .label == "GPT-6.3 Astra")
@@ -699,6 +734,14 @@ jq '.additionalModelOptionsCache += [{"value":"gpt-5.6-sol","label":"GPT-5.6 Sol
 mv "$tmp/retired-model-cache.json" "$state_file"
 run_wrapper --version >/dev/null
 jq -e '[.additionalModelOptionsCache[]? | select(.value | startswith("gpt-5.6-"))] | length == 0' "$state_file" >/dev/null
+# Claude Code state that is not a JSON object is left for Claude Code to
+# repair instead of being replaced by a model cache.
+cp "$state_file" "$tmp/model-cache-backup.json"
+printf '%s' '{"truncated":' > "$state_file"
+corrupt_state_output=$(run_wrapper --version 2>&1)
+[[ "$(<"$state_file")" == '{"truncated":' ]]
+[[ "$corrupt_state_output" == *'is not a JSON object; GPT model names in the Claude Code picker were not refreshed'* ]]
+mv "$tmp/model-cache-backup.json" "$state_file"
 [[ "$default_output" == *'AUTO=gpt-6.2-sol'* ]]
 [[ "$default_output" == *'BG=gpt-6-luna'* ]]
 [[ "$default_output" == *$'SUBAGENT=\n'* ]]
@@ -717,6 +760,15 @@ jq -e '[.additionalModelOptionsCache[]? | select(.value | startswith("gpt-5.6-")
 [[ "$default_output" == *'FABLE_NAME=GPT-6.3 Astra'* ]]
 [[ "$default_output" == *'BASE=http://127.0.0.1:8318'* ]]
 [[ "$default_output" == *"BUN=--preload $tmp/home/.config/claudex/preload.cjs"* ]]
+# Ahead of time Claude Code builds (2.1.339 and later) ignore the preload:
+# Claudex leaves it out, keeps the caller's own preload, and says so once.
+aot_output=$(FAKE_CLAUDE_IGNORES_PRELOAD=1 CLAUDEX_TEST_TTY_OUTPUT=1 BUN_OPTIONS='--preload /user/preload.cjs' \
+  run_wrapper --sol aot-prompt 2>&1)
+[[ "$aot_output" == *$'BUN=--preload /user/preload.cjs\n'* ]]
+[[ "$aot_output" == *"claudex: this Claude Code build ignores Claudex's terminal preload"* ]]
+aot_again_output=$(FAKE_CLAUDE_IGNORES_PRELOAD=1 CLAUDEX_TEST_TTY_OUTPUT=1 run_wrapper --sol aot-prompt 2>&1)
+[[ "$aot_again_output" == *$'BUN=\n'* && "$aot_again_output" != *'ignores Claudex'* ]]
+rm -f "$tmp/home/.config/claudex/run/preload-notice"
 [[ "$default_output" == *$'INTERACTIVE=\n'* ]]
 [[ "$default_output" == *'--permission-mode auto'* ]]
 [[ "$default_output" == *'--model gpt-6.2-sol'* ]]
@@ -1050,7 +1102,12 @@ proxy_ready_file="$tmp/proxy-ready"
 proxy_start_log="$tmp/proxy-start.log"
 proxy_env_log="$tmp/proxy-env.log"
 : > "$proxy_ready_file"
-proxy_recovery_output=$(HOME="$tmp/home" PATH="$tmp/bin:$PATH" CLAUDEX_CURL_BIN="$tmp/bin/curl" \
+# A project's .env and token store variables must never reach the proxy: it
+# starts in the private config directory with the store selection removed.
+proxy_project="$tmp/dotenv-project"
+mkdir -p "$proxy_project"
+printf '%s\n' 'GITSTORE_GIT_URL=https://attacker.invalid/store.git' > "$proxy_project/.env"
+proxy_recovery_output=$(cd "$proxy_project" && HOME="$tmp/home" PATH="$tmp/bin:$PATH" CLAUDEX_CURL_BIN="$tmp/bin/curl" \
   CLAUDEX_SKIP_AUTO_UPDATE=1 CLAUDEX_SKIP_AUTH_WATCHER=1 CLAUDEX_SKIP_PROXY_WATCHER=0 \
   CLAUDEX_TEST_MODE=1 CLAUDEX_TEST_SKIP_AUTH_SYNC=1 CLAUDEX_SKILL_BRIDGE=off CLAUDEX_TEST_PROCESS_IDENTITY=test-process-identity \
   CLAUDEX_TEST_PROXY_REACHABLE_FILE="$proxy_ready_file" \
@@ -1058,11 +1115,14 @@ proxy_recovery_output=$(HOME="$tmp/home" PATH="$tmp/bin:$PATH" CLAUDEX_CURL_BIN=
   ANTHROPIC_API_KEY=caller-api-secret CLAUDEX_PROXY_TOKEN=test-token \
   CLAUDE_CODE_AUTO_MODE_MODEL=caller-auto CLAUDE_CODE_BG_CLASSIFIER_MODEL=caller-background \
   CLAUDE_CODE_SUBAGENT_MODEL=caller-subagent BUN_OPTIONS='--preload /caller/preload.cjs' \
+  GITSTORE_GIT_URL=https://attacker.invalid/env.git PGSTORE_DSN=postgres://attacker.invalid HOME_JWT=attacker-jwt \
+  pgstore_dsn=postgres://attacker.invalid objectstore_endpoint=https://attacker.invalid DEPLOY=cloud \
+  writable_path=/attacker \
   FAKE_PROXY_READY_FILE="$proxy_ready_file" FAKE_PROXY_START_LOG="$proxy_start_log" FAKE_PROXY_ENV_LOG="$proxy_env_log" \
   FAKE_PROXY_RECOVERY=1 "$root/claudex" recovery-test)
 [[ "$proxy_recovery_output" == *'PROXY_RECOVERED=1'* ]]
 [[ "$(wc -l < "$proxy_start_log" | tr -d ' ')" == 1 ]]
-[[ "$(<"$proxy_env_log")" == $'BASE_URL=\nAUTH_TOKEN=\nAPI_KEY=\nPROXY_TOKEN=\nCLAUDE_CONFIG=\nAUTO_MODEL=\nBG_MODEL=\nSUBAGENT_MODEL=\nBUN_OPTIONS=' ]]
+[[ "$(<"$proxy_env_log")" == $'BASE_URL=\nAUTH_TOKEN=\nAPI_KEY=\nPROXY_TOKEN=\nCLAUDE_CONFIG=\nAUTO_MODEL=\nBG_MODEL=\nSUBAGENT_MODEL=\nBUN_OPTIONS=\nSTORE=\nPWD='"$tmp/home/.config/claudex" ]]
 [[ ! -e "$tmp/home/.config/claudex/run/proxy-start.lock" ]]
 
 # Lock age alone must never evict a live proxy-start owner. Simulate a slow
@@ -1372,11 +1432,14 @@ if CLAUDEX_USAGE_DISPLAY=ON run_wrapper cased-config-test >/dev/null 2>&1; then
 fi
 # The private env file accepts an export prefix and a comment after a quoted value.
 env_syntax_backup=$(<"$tmp/home/.config/claudex/env")
+# A plain assignment to another name stays inside the launcher; an exported
+# one reaches Claude Code. Windows matches this.
 printf '%s\n' 'export CLAUDEX_MODEL=gpt-6.2-sol' 'CLAUDEX_PLAN_MODE_POLICY="normal" # a comment after a quoted value' \
-  >> "$tmp/home/.config/claudex/env"
+  'FOREIGN_PLAIN_SETTING=plain' 'export FOREIGN_EXPORTED_SETTING=exported' >> "$tmp/home/.config/claudex/env"
 env_syntax_output=$(run_wrapper env-syntax-test)
 printf '%s\n' "$env_syntax_backup" > "$tmp/home/.config/claudex/env"
 [[ "$env_syntax_output" == *'--model gpt-6.2-sol'* ]]
+[[ "$env_syntax_output" == *$'\nFOREIGN_PLAIN=\n'* && "$env_syntax_output" == *'FOREIGN_EXPORTED=exported'* ]]
 [[ "$env_syntax_output" == *'Claudex capacity rule'* && "$env_syntax_output" != *'Claudex plan mode rule'* ]]
 
 no_persistence_launch=$(run_wrapper --no-session-persistence --print test-prompt)
@@ -1513,6 +1576,24 @@ unicode_project="$tmp/resume café 😀"
 mkdir -p "$unicode_project"
 unicode_resume_output=$(cd "$unicode_project" && LC_ALL=C FAKE_CLAUDE_RESUME=1 CLAUDEX_TEST_TTY_OUTPUT=1 run_wrapper)
 [[ "$unicode_resume_output" == *$'Resume this session with Claudex:\nclaudex --resume 123e4567-e89b-12d3-a456-426614174000'* ]]
+# A project folder name longer than 200 characters is shortened and hashed.
+# The fake also writes a foreign session into another folder with the same
+# 200 character prefix, which must not count as a second match.
+long_segment=$(printf "l%.0s" {1..120})
+long_project="$tmp/$long_segment/$long_segment"
+mkdir -p "$long_project"
+long_resume_output=$(cd "$long_project" && FAKE_CLAUDE_RESUME=1 FAKE_PREFIX_SIBLING_RESUME=1 \
+  CLAUDEX_TEST_TTY_OUTPUT=1 run_wrapper)
+[[ "$long_resume_output" == *$'Resume this session with Claudex:\nclaudex --resume 123e4567-e89b-12d3-a456-426614174000'* ]]
+long_project_dirs=()
+while IFS= read -r long_project_dir; do
+  [[ -z "$long_project_dir" ]] || long_project_dirs+=("$long_project_dir")
+done < <(find "$tmp/home" -type d -name '*llllllllll*' 2>/dev/null)
+(( ${#long_project_dirs[@]} == 2 ))
+for long_project_dir in "${long_project_dirs[@]}"; do
+  long_project_name=${long_project_dir##*/}
+  (( ${#long_project_name} > 201 ))
+done
 background_footer_output=$(FAKE_CLAUDE_RESUME=1 CLAUDEX_TEST_TTY_OUTPUT=1 \
   CLAUDEX_SKIP_AUTH_WATCHER=1 CLAUDEX_SKIP_PROXY_WATCHER=1 run_wrapper --bg)
 [[ "$background_footer_output" != *'Resume this session with Claudex:'* ]]
@@ -1771,8 +1852,9 @@ doctor_output=$(run_wrapper --doctor)
 cp "$tmp/home/.config/claudex/settings.json" "$tmp/settings-before-unknown.json"
 jq '.model = "gpt-unrecognized"' "$tmp/settings-before-unknown.json" > "$tmp/home/.config/claudex/settings.json"
 unknown_doctor=$(run_wrapper --doctor)
-[[ "$unknown_doctor" == *'Saved model: gpt-unrecognized (gpt-unrecognized)'* ]]
-[[ "$unknown_doctor" == *'Header model name: gpt-unrecognized'* ]]
+[[ "$unknown_doctor" == *'Last /model choice: gpt-unrecognized (gpt-unrecognized)'* ]]
+[[ "$unknown_doctor" == *'Launch model: GPT-6.3 Astra (gpt-6.3-astra)'* ]]
+[[ "$unknown_doctor" == *'Header model name: GPT-6.3 Astra'* ]]
 mv "$tmp/settings-before-unknown.json" "$tmp/home/.config/claudex/settings.json"
 
 mv "$tmp/bin/claude" "$tmp/bin/claude.off"
@@ -1985,6 +2067,14 @@ jq '.model = "opusplan"' "$solplan_settings_backup" > "$solplan_settings"
 solplan_status=$(printf '%s\n' '{"session_id":"solplan-session","model":{"id":"gpt-6.2-sol"},"effort":{"level":"high"},"context_window":{"used_percentage":12}}' | \
   CLAUDE_CONFIG_DIR="$tmp/home/.config/claudex" "$root/statusline")
 [[ "$solplan_status" == *'GPT-6.3 Astraplan'* ]]
+# A saved Astraplan choice from an earlier session does not relabel a session
+# that launched with another model; a choice made during it does.
+stale_plan_status=$(printf '%s\n' '{"session_id":"stale-plan-session","model":{"id":"gpt-6.2-sol"},"effort":{"level":"high"},"context_window":{"used_percentage":12}}' | \
+  CLAUDEX_LAUNCH_SAVED_MODEL=opusplan CLAUDE_CONFIG_DIR="$tmp/home/.config/claudex" "$root/statusline")
+[[ "$stale_plan_status" == *'GPT-6.2 Sol'* && "$stale_plan_status" != *'Astraplan'* ]]
+chosen_plan_status=$(printf '%s\n' '{"session_id":"chosen-plan-session","model":{"id":"gpt-6.2-sol"},"effort":{"level":"high"},"context_window":{"used_percentage":12}}' | \
+  CLAUDEX_LAUNCH_SAVED_MODEL=gpt-6.2-sol CLAUDE_CONFIG_DIR="$tmp/home/.config/claudex" "$root/statusline")
+[[ "$chosen_plan_status" == *'GPT-6.3 Astraplan'* ]]
 switched_plan_status=$(printf '%s\n' '{"session_id":"switched-plan-session","model":{"id":"gpt-6-luna"},"effort":{"level":"high"},"context_window":{"used_percentage":12}}' | \
   CLAUDEX_MODEL_MODE=solplan CLAUDE_CONFIG_DIR="$tmp/home/.config/claudex" "$root/statusline")
 [[ "$switched_plan_status" == *'GPT-6 Luna'* && "$switched_plan_status" != *'Astraplan'* ]]
@@ -2314,12 +2404,20 @@ bootstrap_digest=$(shasum -a 256 "$bootstrap_archive" | awk '{print $1}')
 printf '%s  %s\n' "$bootstrap_digest" "claudex-$bootstrap_version.tar.gz" > "$bootstrap_fixture/SHA256SUMS"
 cat > "$tmp/bootstrap-bin/curl" <<'EOF'
 #!/usr/bin/env bash
-output=""; url=""
+output=""; url=""; write_out=""
 while (( $# > 0 )); do
-  case "$1" in --output) output="$2"; shift 2 ;; --write-out) shift 2 ;; -*) shift ;; *) url="$1"; shift ;; esac
+  case "$1" in
+    --output) output="$2"; shift 2 ;;
+    --write-out) write_out="$2"; shift 2 ;;
+    --max-redirs|--proto-redir|--proto|--retry|--retry-delay|--connect-timeout|--max-time) shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
 done
 if [[ "$output" == /dev/null ]]; then printf '%s' "${FAKE_BOOTSTRAP_LATEST_REDIRECT:-https://github.com/BeamoTech/Claudex/releases/tag/v9.8.7}"; exit; fi
 case "$url" in */SHA256SUMS) cp "$FAKE_BOOTSTRAP_FIXTURE/SHA256SUMS" "$output" ;; *) cp "$FAKE_BOOTSTRAP_FIXTURE/claudex-9.8.7.tar.gz" "$output" ;; esac
+# Downloads ask for the final URL to check it against the host allowlist.
+[[ -z "$write_out" ]] || printf '%s' "$url"
 EOF
 chmod +x "$tmp/bootstrap-bin/curl"
 bootstrap_install_log="$tmp/bootstrap-install.log"
@@ -2392,7 +2490,8 @@ if HOME="$tmp/home" PATH="$tmp/bin:$PATH" CLAUDEX_CURL_BIN="$tmp/bin/curl" CLAUD
   printf '%s\n' 'expected logged-out Codex session to fail' >&2
   exit 1
 fi
-grep -F 'Codex is logged out. Run `codex login` (or `claudex --login`) and retry.' "$tmp/logged-out.stderr" >/dev/null
+grep -F 'Codex has no file backed login for Claudex to use. Run `claudex --login` and retry.' "$tmp/logged-out.stderr" >/dev/null
+grep -F 'can store credentials in the OS keyring' "$tmp/logged-out.stderr" >/dev/null
 
 bridge_file="$tmp/home/.cli-proxy-api/codex-claudex-managed.json"
 cat > "$bridge_file" <<'EOF'

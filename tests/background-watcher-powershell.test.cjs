@@ -13,8 +13,13 @@ const suite = fs.readFileSync(path.join(root, 'test.ps1'), 'utf8');
 assert.match(launcher, /ClaudexInternalProxyWatchParentIdentity/, 'proxy watcher receives launcher start identity');
 assert.match(launcher, /Get-ManagedBackgroundRegistryState/, 'proxy watcher reads managed agent registry');
 assert.match(launcher, /Test-WatchParentCurrent/, 'proxy watcher rejects reused parent PID');
-assert.match(launcher, /-not \$backgroundLaunch -and \$authWatcher/, 'background launch does not stop auth watcher');
-assert.match(launcher, /-not \$backgroundLaunch -and \$proxyWatcher/, 'background launch does not stop proxy watcher');
+{
+  const stopStart = launcher.indexOf('function Stop-ClaudexLaunchResources');
+  assert.notEqual(stopStart, -1, 'launch resource cleanup exists');
+  const stop = launcher.slice(stopStart, launcher.indexOf('\n}', stopStart) + 2);
+  assert.match(stop, /foreach \(\$watcher in @\(\$script:authWatcher, \$script:proxyWatcher\)\)/, 'cleanup covers the auth and proxy watchers');
+  assert.match(stop, /if \(\$null -eq \$watcher -or \$script:backgroundLaunch\) \{ continue \}/, 'background launch stops neither watcher');
+}
 assert.match(auth, /\[string\] \$ParentProcessIdentity/, 'auth watcher receives launcher start identity');
 assert.match(auth, /\[switch\] \$BackgroundWatch/, 'auth watcher receives background lifecycle mode');
 assert.match(suite, /ParentProcessIdentity', '0'/, 'Windows behavior test forces auth parent identity mismatch');

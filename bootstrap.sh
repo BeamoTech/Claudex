@@ -18,10 +18,22 @@ trap cleanup EXIT
 command -v curl >/dev/null 2>&1 || fail 'curl is required to download Claudex'
 command -v tar >/dev/null 2>&1 || fail 'tar is required to extract Claudex'
 
-effective_url=$(curl --fail --silent --show-error --location \
-  --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 60 \
+# Release assets are served from GitHub and its release asset hosts only.
+# Every request and redirect stays on HTTPS, and the final URL must be one of
+# these hosts.
+is_allowed_url() {
+  case "$1" in
+    https://github.com/* | \
+    https://objects.githubusercontent.com/* | \
+    https://release-assets.githubusercontent.com/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+effective_url=$(curl --fail --silent --show-error --location --max-redirs 5 \
+  --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 10 --max-time 60 \
   --retry 3 --retry-delay 1 --retry-connrefused --output /dev/null \
-  --write-out '%{url_effective}' "$latest_url")
+  --write-out '%{url_effective}' "$latest_url") || fail "could not resolve the latest release: $latest_url"
 tag=${effective_url##*/}
 [[ "$effective_url" == "$repository_url/releases/tag/$tag" ]] || fail 'the latest-release redirect did not stay on the expected GitHub repository'
 [[ "$tag" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || fail "the latest release tag is invalid: $tag"
@@ -35,9 +47,14 @@ checksums="$temporary/SHA256SUMS"
 
 for item in "$archive_name" SHA256SUMS; do
   destination="$temporary/$item"
-  curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+  download_url="$download_base/$item"
+  is_allowed_url "$download_url" || fail "refusing non-allowlisted URL: $download_url"
+  final_url=$(curl --fail --silent --show-error --location --max-redirs 5 \
+    --proto '=https' --proto-redir '=https' --tlsv1.2 \
     --connect-timeout 10 --max-time 180 --retry 3 --retry-delay 1 \
-    --retry-connrefused --output "$destination" "$download_base/$item"
+    --retry-connrefused --output "$destination" --write-out '%{url_effective}' \
+    "$download_url") || fail "download failed: $download_url"
+  is_allowed_url "$final_url" || fail "refusing redirect to non-allowlisted URL: $final_url"
 done
 
 expected=$(awk -v name="$archive_name" '$2 == name && $1 ~ /^[0-9A-Fa-f]+$/ { print tolower($1) }' "$checksums")

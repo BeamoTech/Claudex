@@ -11,6 +11,7 @@ model endpoints.
 | --- | --- |
 | Codex CLI | Supplies the user's ChatGPT/Codex sign in; installed automatically when missing |
 | Claude Code | Supplies the terminal UI and tool protocol; installed automatically when missing |
+| Node.js 18 or newer | Runs the skill bridge and helper scripts; installed automatically when missing or older |
 | Internet connection during installation | Downloads or updates dependencies and verifies the model endpoint |
 | Supported Codex account access | The signed in Codex account must advertise the configured managed GPT models |
 | Supported Anthropic account access | Required only for native Claude selectors, Fableplan, and other first party Claude routes; available models remain account controlled |
@@ -68,9 +69,10 @@ Invoke-WebRequest -UseBasicParsing https://raw.githubusercontent.com/BeamoTech/C
 powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\claudex-bootstrap.ps1"
 ```
 
-The bootstrap resolves the latest GitHub release, verifies its SHA-256 entry,
-rejects unsafe archive paths, confirms the embedded package version, and only
-then runs the platform installer. To inspect the installable runtime or obtain
+The bootstrap resolves the latest GitHub release, downloads only over HTTPS
+from GitHub and its release asset hosts with at most five redirects, verifies
+its SHA-256 entry, rejects unsafe archive paths, confirms the embedded package
+version, and only then runs the platform installer. To inspect the installable runtime or obtain
 a complete contributor checkout, choose the appropriate method:
 
 1. Download the platform release archive from the
@@ -174,6 +176,10 @@ the native PowerShell launcher plus a Command Prompt shim. Git Bash is not
 required. Open a new terminal after the first installation so the updated user
 `PATH` is visible.
 
+If the PowerShell execution policy would block `claudex.ps1` in a new
+terminal, the installer prints a notice. Run `claudex.cmd` in that case, or see
+[Windows script execution is blocked](troubleshooting.md#windows-script-execution-is-blocked).
+
 ## Verify the installation
 
 Run:
@@ -211,8 +217,9 @@ Package installations delegate to their recorded package manager without
 requesting `sudo`. Release archive and source installs use an exact stable
 GitHub release asset only after its version, checksum, and archive paths pass
 validation. A failed or offline update keeps the installed release intact and
-retries later with backoff. The next `claudex` launch prints one line when a
-background update was applied or failed. Sessions that are already running keep
+retries later with backoff; each update step has a time limit, described in
+the [configuration guide](configuration.md#updates). The next `claudex` launch
+prints one line when a background update was applied or failed. Sessions that are already running keep
 working while an update replaces their files; new sessions use the new release.
 See the [package manager guide](package-managers.md) and
 [update troubleshooting](troubleshooting.md#automatic-updates).
@@ -250,10 +257,13 @@ machines. Re authentication is safer and keeps each installation independent.
 ## Remove Claudex
 
 Claudex does not modify the normal Claude Code profile. To remove it, first
-close active Claudex sessions. Back up any intentional custom settings, then
-remove the Claudex launcher and its private config directory:
+close active Claudex sessions. The local compatibility service keeps running
+in the background after the last session ends, so stop the copy Claudex
+installed before deleting its files. Back up any intentional custom settings,
+then remove the Claudex launcher and its private config directory:
 
 ```bash
+pkill -f "$HOME/.config/claudex/bin/cliproxyapi" || true
 rm "$HOME/.local/bin/claudex"
 rm -rf "$HOME/.config/claudex"
 ```
@@ -261,10 +271,19 @@ rm -rf "$HOME/.config/claudex"
 Windows PowerShell:
 
 ```powershell
+Get-Process -Name 'cliproxyapi*' -ErrorAction SilentlyContinue |
+  Where-Object { $_.Path -like "$env:USERPROFILE\.config\claudex\*" } |
+  Stop-Process -Force
 Remove-Item "$env:USERPROFILE\.local\bin\claudex.cmd" -Force -ErrorAction SilentlyContinue
 Remove-Item "$env:USERPROFILE\.local\bin\claudex.ps1" -Force -ErrorAction SilentlyContinue
 Remove-Item "$env:USERPROFILE\.config\claudex" -Recurse -Force
 ```
+
+If you installed with a custom `CLAUDEX_BIN_DIR` or `CLAUDEX_CONFIG_DIR`, use
+those paths instead. For a Homebrew or Scoop installation, stop the service
+the same way, run `brew uninstall claudex` or `scoop uninstall claudex`, and
+then remove `~/.config/claudex`; see
+the [package manager guide](package-managers.md#uninstall).
 
 Removing Claudex does not uninstall Codex or Claude Code and does not delete
 their normal profiles.

@@ -1,7 +1,7 @@
 # Claude Code and Codex compatibility
 
 This matrix was rechecked with live safe `--help` and `--version` probes against
-Claude Code 2.1.211 and Codex CLI 0.144.4 in July 2026. The default Claudex mode
+Claude Code 2.1.347 and Codex CLI 0.172.0 in December 2026. The default Claudex mode
 is a Claude Code harness
 backed by Codex GPT models, not a fork of either coding harness. Its interactive
 UI, tools, transcripts, and machine output protocol remain Claude Code's. Codex
@@ -105,7 +105,7 @@ and account state remain separate.
 | --- | --- | --- |
 | Interactive and print sessions | GPT-6 model aliases, status line, auto permissions, context controls, bounded retries, and leader guard are injected | Isolated argument tests and manual live Astra prompts |
 | Astra, Sol, Terra, and Luna | Friendly names and one picker entry per real model; retired GPT-5.6 picker rows are removed and retired GPT-5.6 configuration moves to its successor with a notice | Proxy model inventory, launcher tests, and manual live Astra calls |
-| Astraplan | Friendly `/model astraplan` entry (and the earlier `/model solplan`) backed by Claude Code's `opusplan` selector; Astra plans and Sol implements | Model cache, alias environment, and launcher regressions |
+| Astraplan | `GPT-6.3 Astraplan` menu row and `--astraplan`, backed by Claude Code's `opusplan` selector; Astra plans and Sol implements. The typed `/model astraplan` and `/model solplan` aliases need the preload, which Claude Code 2.1.339 and later ignore | Model cache, alias environment, and launcher regressions |
 | Native Claude models | Fable, Opus, Sonnet, and Haiku shortcuts plus exact alias or full ID forwarding through `--claude-model` and `claudex claude --model` | Isolated argument and provider environment regressions on Unix and Windows |
 | Concurrent providers | Native Claude and managed GPT processes may overlap without sharing provider routing, credentials, profiles, or session state | Environment isolation and concurrent process regressions |
 | Fableplan | Read only native Fable planning followed by isolated managed Sol implementation; only bounded validated plan text crosses through a private temporary file | Success, planner failure, invalid output, size limit, cleanup, argument, and environment isolation regressions on Unix and Windows |
@@ -116,7 +116,7 @@ and account state remain separate.
 | Claude and Codex skills | Existing personal/project skills, legacy Claude commands, admin skills, and enabled plugin skills are exposed through a non destructive private overlay; compatible files and frontmatter are preserved for Claude Code's native skill runtime, while Codex manual only policy and Claude model family pins are adapted | Shared helper fixtures, launcher arguments, and cross platform installer regressions; upstream skill runtime behavior is not emulated by Claudex |
 | Context and compaction | 272k accounting (GPT-6.3 Astra's window), 200k automatic compaction, Anthropic only 1M selector suppression, and session cache suppression of transient false zero values | Launcher and status line regressions |
 | Usage limits | Direct web response, cached outage behavior, low quota alert, account selection, and app server recovery | Fake service regressions and manual live app server query |
-| Model picker and banner | Stable friendly model metadata, no unsupported Anthropic 1M row, an account bound ChatGPT plan label in the welcome banner, and a width aware status line | JSON/state, one shot welcome write, narrow width, and output immutability regressions |
+| Model picker and banner | Stable friendly model metadata, no unsupported Anthropic 1M row, an account bound ChatGPT plan label in the welcome banner on builds that still load the preload (before 2.1.339), and a width aware status line | JSON/state, one shot welcome write, narrow width, and output immutability regressions |
 | Cursor and mouse | Native terminal cursor plus application pointer OSC with cleanup | Pseudo terminal regression on macOS |
 | macOS/Linux install | Bash installer, dependency selection, service startup, backups, and private permissions | Isolated installer regression and hosted OS matrix |
 | Native Windows install | PowerShell tool mode, CMD shim, native installer, backups, and private config | PowerShell isolated suite and hosted Windows runner |
@@ -148,9 +148,11 @@ prefix are the narrow exception: Claudex recognizes them so it can select the
 clean first party profile before handing the remaining arguments to Claude
 Code.
 
-Claude maintenance and management subcommands (`agents`, `auth`, `auto-mode`,
-`doctor`, `gateway`, `install`, `mcp`, `plugin`, `plugins`, `project`,
-`setup-token`, `ultrareview`, `update`, and `upgrade`) bypass the GPT proxy and
+Claude maintenance and management subcommands (`accept-program`, `agents`,
+`attach`, `auth`, `auto-mode`, `doctor`, `gateway`, `import`, `install`,
+`kill`, `logs`, `mcp`, `plugin`, `plugins`, `project`, `purge`,
+`remote-control`, `respawn`, `rm`, `self-update`, `setup-token`, `skills`,
+`stop`, `ultrareview`, `update`, and `upgrade`) bypass the GPT proxy and
 Claudex session injection. This preserves the upstream command's
 authentication, output, and configuration semantics. `--bare` and `--safe-mode`
 likewise suppress custom agents, leader prompts, and the default permission

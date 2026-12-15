@@ -5,6 +5,204 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-15
+
+### Security
+
+- Started the compatibility service from the private Claudex configuration
+  folder with its token store, cloud deploy, and writable path variables
+  removed in either letter case, so a `.env` file or shell setting in the
+  project folder can no longer redirect where it stores credentials. A missing or unreadable service configuration now fails with a
+  repair hint instead of starting with defaults.
+- Enabled GitHub immutable releases, so the tag and assets of a published
+  release can no longer be replaced.
+
+### Added
+
+- Added a PowerShell package entry point, `bin\claudex-package.ps1`, that
+  passes every argument to Node exactly and returns its exit code. Scoop runs
+  a `.cmd` target through `cmd.exe`, which expands `%NAME%` and runs text
+  after `&` as a command; the Scoop manifest should point at the new entry.
+
+### Changed
+
+- The welcome screen plan label now covers Pro Lite, Pro Max and Academic
+  plans, and shows a neutral `ChatGPT` label for an unknown plan.
+- Aligned the update schedule on both platforms: a check is due one interval
+  after the last successful check, so a shorter interval takes effect at the
+  next launch; failures retry after one hour, doubling up to one day, plus up
+  to five minutes of random delay; and with automatic updates on, a newer
+  release found earlier (in `notify` mode or by an interrupted update) is
+  applied at the next launch.
+- Counted a package manager that does not offer the new release yet as
+  pending rather than failed, so the update is retried at the normal interval
+  and `--status` shows the release as waiting. Package manager errors are
+  still failures.
+- Sent `GITHUB_TOKEN` on macOS and Linux as on Windows: only to
+  `api.github.com`, through curl's standard input instead of its command line,
+  and never along a redirect. A token containing a quote, backslash, or line
+  break is ignored with a warning on both platforms.
+- Downloaded Windows update assets through their `releases/download` URLs,
+  keeping the asset name allowlist and the `SHA256SUMS` check.
+- Removed earlier managed compatibility service copies on Windows after a
+  successful install, leaving any copy a running service still uses.
+- Kept the permissions of an existing custom `CLAUDEX_BIN_DIR`. The installers
+  now restrict only the default launcher directory or one they create, and
+  refuse an existing directory that another account owns or can write.
+- The Windows installer prints a notice when the PowerShell execution policy
+  would block `claudex.ps1` in a new terminal, naming `claudex.cmd` and the per
+  user policy change.
+
+### Fixed
+
+- Recognized the newer Claude Code options `--autocompact`,
+  `--permission-prompts`, `--system-prompt-snapshot`, `--environment`,
+  `--cloud`, `--teleport`, `--desktop`, `--allow-account-switch` and
+  `--restricted`, so their values are never mistaken for a prompt and hosted
+  session commands reach Claude Code unchanged.
+- A Claudex model shortcut combined with a native Claude Code command such as
+  `--remote-control` now stops with a clear message instead of silently
+  dropping the shortcut.
+- A Claudex session started from inside another managed session no longer
+  inherits its model mode, effort, or extra instruction folders.
+- The status line no longer shows Astraplan for a session started with another
+  model just because an earlier session saved Astraplan as the default.
+- The `/model astraplan` input alias stops rewriting after editing keys it
+  cannot follow (such as `Ctrl-W`, `Ctrl-K`, Alt word keys and modified
+  arrows), so a changed prompt is never replaced with a stray `opusplan`
+  message.
+- Lock and status line timestamps use GNU `stat` first in every helper, and
+  lock files that disappear mid read no longer print shell errors.
+- Started Codex for a token refresh or usage fallback without a byte order
+  mark on Windows PowerShell 5.1 with a UTF-8 console, which Codex could not
+  read.
+- Kept error output from a bounded update step on macOS, where no `timeout`
+  command exists, and stopped the step when the update is interrupted.
+- Judged a symbolic link `CLAUDEX_BIN_DIR` by the directory it points to.
+- Corrected the documented Windows command that stops the compatibility
+  service before removal or after an update. It named `cliproxyapi` exactly,
+  which matches no versioned `cliproxyapi-<version>.exe` process, so removing
+  the private config directory failed on the running binary. The documented
+  Unix and Windows commands now stop only the copy Claudex installed.
+- `claudex doctor` shows the launch model and the last `/model` choice
+  separately.
+- Claude Code 2.1.339 and later ignore Claudex's terminal preload. Claudex now
+  detects this, restores your own `BUN_OPTIONS`, and says once that typed
+  `/model astraplan` and the welcome banner plan label are unavailable on that
+  build; GPT-6.3 Astraplan remains in the `/model` menu and `--astraplan`.
+- Release publication only marks a release as latest when its version is not
+  older than the current latest release.
+- Stopped Codex and the proxy from racing over one refresh token. The bridge
+  credential no longer carries a refresh token, so the proxy never spends it,
+  and an older bridge that still holds one is rewritten. Codex is now the only
+  refresher: when the access token expires within 48 hours, Claudex asks
+  `codex app-server` to refresh it through `account/read`, at launch and from
+  the session watcher, at most once every 30 minutes and with a timeout. An
+  expired token that Codex cannot refresh now stops the launch with a pointer
+  to `claudex --login`; a token that is still valid continues.
+- Read a time string in the bridge `expired` field as a timestamp on Windows,
+  not as an expired credential, in the usage helper and the auth bridge.
+- Kept the per model limit reached state from the Codex app server on
+  Windows, so a model at its limit no longer shows as available.
+- Recognized every current ChatGPT plan type, so an unfamiliar plan no longer
+  forces a foreground usage refresh on every launch, and showed readable plan
+  names in the detailed usage view instead of raw values such as
+  `Hc_consumption`.
+- Pointed users whose Codex login lives in the OS keyring at
+  `claudex --login` instead of reporting them as logged out.
+- Preserved `allowed: false` in the Unix usage helper JSON output.
+- Failed promptly when the Codex app server answers a usage request with an
+  error on Unix, instead of waiting for the full timeout.
+- Cleared the bridge credential and account state on logout even when the
+  synchronization lock cannot be taken.
+- Restored error messages from the Unix usage helper after it releases its
+  refresh lock; closing that descriptor had silenced every later message.
+- Kept Claudex launching when all bridged skills together exceed one skill's
+  limits. A snapshot now has its own bounds of 32,768 files and 512 MiB, and
+  any skill beyond them is left out in precedence order with a warning instead
+  of stopping the launch with "skill discovery failed".
+- Treated a repository with no Codex trust entry as untrusted, as Codex does,
+  so a cloned repository's `.codex/config.toml` no longer changes bridged
+  instructions. Trust is matched on the folder, the repository root, or the
+  main repository of a linked worktree. An explicitly untrusted project no
+  longer contributes `AGENTS.md`, and an instruction file that looks like a
+  credential store, such as a `.env` fallback name, is never copied.
+- Applied Codex `[[skills.config]]` rules only from the Codex user config, as
+  Codex does; system and project config files no longer enable or disable
+  bridged skills.
+- Bridged Codex plugin skills on every platform without running the Codex
+  CLI. Claudex reads enabled plugins from Codex config and the plugin cache,
+  picking the version folder Codex loads, so launches no longer wait about
+  five seconds and Windows npm installs no longer lose every plugin skill.
+- Reserved Claude Code administrator skill names on Windows. The managed
+  folder is `C:\Program Files\ClaudeCode`, and managed skills and commands are
+  read from its `.claude` folder on every platform.
+- Stopped an imported skill from claiming the name of a native project skill
+  or command. Claude Code keeps the project skill on its short name, so the
+  imported skill now receives only its qualified alias, which matches what
+  `claudex skills` reports.
+- Named Claude skills by their frontmatter `name`, as Claude Code does.
+- Found Codex skills in nested category folders up to six levels deep and
+  skipped hidden folders, matching Codex.
+- Kept the frontmatter valid when a `name-only` override removes a
+  description that continues over several lines.
+- Ignored a stray `SKILL.md` placed directly in a skill discovery root with a
+  warning instead of hiding every skill beside it, and never bridged the
+  Claude `skills/synced` account folder.
+- Accepted a plugin `commands` object map and a `skills` path of `.` instead
+  of rejecting the whole plugin.
+- Read the Codex system config and admin skills on Windows from
+  `%ProgramData%\OpenAI\Codex`, where Codex keeps them.
+- Stopped cleanup from reading and hashing every snapshot of every project on
+  each launch; only the snapshots a launch can use are verified in full.
+- Stopped a hung Homebrew or Scoop upgrade (900 seconds), package setup
+  (600 seconds), or archive install (1200 seconds) from blocking Unix updates
+  forever. The step and its child processes are stopped and the update is
+  retried with backoff, as on Windows.
+- Refused to update through a Homebrew tap or Scoop bucket whose Git origin
+  still names the former BeamoINT owner, with the command that repairs it,
+  instead of fetching from a name anyone could claim.
+- Skipped the live service check during package setup after an update, so a
+  package upgrade no longer starts the compatibility service.
+- Removed only the user PATH entries a failed Windows install added, instead
+  of restoring the whole earlier PATH and losing changes another program made
+  meanwhile.
+- Read process start times with a fixed locale and time zone on Unix, so a
+  lock or watcher owner is still recognized when the caller's locale or time
+  zone differs. Owners recorded in the earlier format are still accepted.
+- Checked out `self-update` and `env.example` with LF line endings on every
+  platform, and made the documentation check require that for every script
+  with a `#!` line.
+- Limited bootstrap redirects to five HTTPS hops and refused a download whose
+  final URL is not on GitHub or its release asset hosts. On Windows, a rate
+  limited GitHub API now falls back to the public latest release redirect
+  instead of stopping the bootstrap.
+- Windows launches start Claude Code, Codex, and the Fableplan planner and
+  implementer in the current PowerShell folder, including provider qualified
+  paths, instead of the folder the PowerShell process started in.
+- `claudex claude ...`, `claudex codex ...`, and managed sessions on Windows
+  start npm installed Claude Code and Codex through Node.js directly, so
+  quotes, empty arguments, JSON, and a trailing backslash arrive unchanged on
+  Windows PowerShell 5.1.
+- A Claude Code batch file that is not an npm shim receives the leader
+  instructions as a file, and an argument with a line break fails clearly
+  instead of silently dropping every later argument. The proxy health check
+  no longer passes a line break to a `curl.cmd` wrapper.
+- A Windows launch that fails or is interrupted with Ctrl+C restores the
+  caller's environment, stops its watchers, and resets the mouse pointer.
+- Refreshing the GPT model names in the managed `.claude.json` no longer
+  replaces a file that is not a JSON object on any platform; it warns and
+  leaves the file unchanged. On Windows it also keeps keys that differ only by
+  case and rewrites the file only when the names are stale.
+- The resume footer after `--fork-session` names the new forked session, and
+  the Windows footer uses the same wording as Unix.
+- `CLAUDEX_SETTINGS_FILE` set in the private env file is honored on Windows,
+  and an invalid `CLAUDEX_ALLOW_REMOTE_PROXY` exits with status 2 as on Unix.
+- The Fableplan implementer prompt uses LF line breaks on Windows, as on Unix.
+- Fableplan cleanup on Windows never asks for confirmation, and stopping an
+  oversized planner also stops the processes it started.
+
+
 ## [1.7.0] - 2026-12-14
 
 ### Changed
@@ -701,7 +899,8 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
 - Claude in Chrome first party profile support.
 - Cross platform regression coverage in GitHub Actions.
 
-[Unreleased]: https://github.com/BeamoTech/Claudex/compare/v1.7.0...HEAD
+[Unreleased]: https://github.com/BeamoTech/Claudex/compare/v1.7.1...HEAD
+[1.7.1]: https://github.com/BeamoTech/Claudex/compare/v1.7.0...v1.7.1
 [1.7.0]: https://github.com/BeamoTech/Claudex/compare/v1.6.4...v1.7.0
 [1.6.4]: https://github.com/BeamoTech/Claudex/compare/v1.6.3...v1.6.4
 [1.6.3]: https://github.com/BeamoTech/Claudex/compare/v1.6.2...v1.6.3

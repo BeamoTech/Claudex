@@ -7,6 +7,9 @@ Set-StrictMode -Version 2.0
 
 $repositoryUrl = 'https://github.com/BeamoTech/Claudex'
 $apiUrl = 'https://api.github.com/repos/BeamoTech/Claudex/releases/latest'
+$latestUrl = "$repositoryUrl/releases/latest"
+# Release assets are served from GitHub and its release asset hosts only.
+$allowedHosts = @('github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com')
 $temporary = Join-Path ([IO.Path]::GetTempPath()) ('claudex-bootstrap-' + [guid]::NewGuid().ToString('N'))
 
 function Fail([string] $Message) {
@@ -14,11 +17,63 @@ function Fail([string] $Message) {
     exit 1
 }
 
+# Invoke-WebRequest follows redirects. Windows PowerShell reports the final
+# URL as HttpWebResponse.ResponseUri and PowerShell 7 as the request of the
+# HttpResponseMessage.
+function Get-ResponseUri($Response) {
+    if ($null -eq $Response) { return $null }
+    $base = $Response.PSObject.Properties['BaseResponse']
+    if ($null -eq $base -or $null -eq $base.Value) { return $null }
+    $responseUri = $base.Value.PSObject.Properties['ResponseUri']
+    if ($null -ne $responseUri -and $null -ne $responseUri.Value) { return [Uri] $responseUri.Value }
+    $requestMessage = $base.Value.PSObject.Properties['RequestMessage']
+    if ($null -ne $requestMessage -and $null -ne $requestMessage.Value) {
+        $requestUri = $requestMessage.Value.PSObject.Properties['RequestUri']
+        if ($null -ne $requestUri -and $null -ne $requestUri.Value) { return [Uri] $requestUri.Value }
+    }
+    return $null
+}
+
+function Test-AllowedUri($Uri) {
+    return $null -ne $Uri -and $Uri.IsAbsoluteUri -and $Uri.Scheme -ceq 'https' -and $Uri.Port -eq 443 -and
+        -not $Uri.UserInfo -and $allowedHosts -contains $Uri.DnsSafeHost
+}
+
+# Downloads one release asset with at most five redirects, then refuses it
+# unless the final URL is HTTPS on an allowlisted host.
+function Receive-ReleaseAsset([string] $Uri, [string] $Destination, [int] $TimeoutSec) {
+    if (-not (Test-AllowedUri ([Uri] $Uri))) { Fail "refusing non-allowlisted URL: $Uri" }
+    $response = Invoke-WebRequest -UseBasicParsing -Headers $headers -Uri $Uri -OutFile $Destination -TimeoutSec $TimeoutSec -MaximumRedirection 5 -PassThru
+    $final = Get-ResponseUri $response
+    if (-not (Test-AllowedUri $final)) {
+        Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
+        Fail "refusing redirect to non-allowlisted URL: $(if ($final) { $final.AbsoluteUri } else { "unknown final URL for $Uri" })"
+    }
+}
+
+# The anonymous GitHub API allows 60 requests an hour per address. When it is
+# unavailable or rate limited, the public latest release redirect names the
+# same tag.
+function Resolve-LatestTag {
+    try {
+        $release = Invoke-RestMethod -UseBasicParsing -Headers $headers -Uri $apiUrl -TimeoutSec 60
+        return [string] $release.tag_name
+    } catch { $apiError = $_.Exception.Message }
+    try { $response = Invoke-WebRequest -UseBasicParsing -Headers $headers -Uri $latestUrl -Method Head -TimeoutSec 60 -MaximumRedirection 5 }
+    catch { Fail "could not resolve the latest release through the GitHub API ($apiError) or $latestUrl ($($_.Exception.Message))" }
+    $final = Get-ResponseUri $response
+    $prefix = "$repositoryUrl/releases/tag/"
+    $finalText = if ($null -ne $final -and (Test-AllowedUri $final)) { $final.AbsoluteUri.TrimEnd('/') } else { '' }
+    if (-not $finalText.StartsWith($prefix, [StringComparison]::Ordinal)) {
+        Fail 'the latest-release redirect did not stay on the expected GitHub repository'
+    }
+    return $finalText.Substring($prefix.Length)
+}
+
 try {
     [IO.Directory]::CreateDirectory($temporary) | Out-Null
     $headers = @{ 'User-Agent' = 'Claudex-Installer' }
-    $release = Invoke-RestMethod -UseBasicParsing -Headers $headers -Uri $apiUrl -TimeoutSec 60
-    $tag = [string] $release.tag_name
+    $tag = Resolve-LatestTag
     if ($tag -notmatch '^v(\d+)\.(\d+)\.(\d+)$') { Fail "the latest release tag is invalid: $tag" }
     $version = $tag.Substring(1)
     $archiveName = "claudex-$version-windows.zip"
@@ -26,8 +81,8 @@ try {
     $archive = Join-Path $temporary $archiveName
     $checksums = Join-Path $temporary 'SHA256SUMS'
 
-    Invoke-WebRequest -UseBasicParsing -Headers $headers -Uri "$downloadBase/$archiveName" -OutFile $archive -TimeoutSec 180
-    Invoke-WebRequest -UseBasicParsing -Headers $headers -Uri "$downloadBase/SHA256SUMS" -OutFile $checksums -TimeoutSec 60
+    Receive-ReleaseAsset "$downloadBase/$archiveName" $archive 180
+    Receive-ReleaseAsset "$downloadBase/SHA256SUMS" $checksums 60
 
     $matches = @([IO.File]::ReadAllLines($checksums) | ForEach-Object {
         if ($_ -match '^([0-9A-Fa-f]{64})\s+(.+)$' -and $Matches[2] -eq $archiveName) { $Matches[1].ToLowerInvariant() }

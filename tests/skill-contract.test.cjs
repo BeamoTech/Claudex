@@ -323,8 +323,10 @@ try {
       'skills-directory plugin bypassed the global plugin opt-out');
   });
 
-  check('project Codex config disables relative skill paths', () => {
-    expect(!aliases(first).has('project-disabled'), 'project .codex/config.toml disable was ignored');
+  // Codex reads [[skills.config]] only from the user config layer, so a
+  // project .codex/config.toml can neither disable nor re-enable a skill.
+  check('project Codex config does not change skill enablement', () => {
+    expect(aliases(first).has('project-disabled'), 'a project .codex/config.toml skills.config entry was applied');
   });
 
   check('CRLF manual-only adaptation keeps valid YAML frontmatter', () => {

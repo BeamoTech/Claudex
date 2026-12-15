@@ -28,7 +28,9 @@ $script:managedVariables = @(
     'FAKE_CODEX_STATUS_LOG', 'CLAUDEX_CURL_BIN', 'CLAUDEX_USAGE_SOURCE', 'CLAUDEX_INSECURE_TEST_ALLOW_USAGE_URL',
     'CLAUDEX_USAGE_URL', 'FAKE_CURL_RESPONSE', 'CLAUDEX_USAGE_DISPLAY', 'CLAUDEX_STATUSLINE_COLUMNS', 'CLAUDEX_CODEX_AUTH_FILE',
     'FAKE_APPSERVER_RESPONSE', 'CLAUDEX_TEST_REFRESH_LOCK_AFTER_RENAME_READY_FILE',
-    'CLAUDEX_TEST_REFRESH_LOCK_AFTER_RENAME_CONTINUE_FILE', 'CLAUDEX_TEST_REFRESH_LOCK_CONTENDED_READY_FILE'
+    'CLAUDEX_TEST_REFRESH_LOCK_AFTER_RENAME_CONTINUE_FILE', 'CLAUDEX_TEST_REFRESH_LOCK_CONTENDED_READY_FILE',
+    'FAKE_CODEX_LOGGED_OUT', 'FAKE_CODEX_LOGOUT_LOG', 'FAKE_REFRESH_LOG', 'FAKE_REFRESH_AUTH', 'FAKE_APPSERVER_ERROR',
+    'CLAUDEX_TEST_TOKEN_CHECK_SECONDS', 'CLAUDEX_USAGE_TIMEOUT_SECONDS'
 )
 $savedEnvironment = @{}
 foreach ($name in $script:managedVariables + @('PATH')) { $savedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
@@ -38,6 +40,34 @@ $env:PATH = $fakeBin + [IO.Path]::PathSeparator + $env:PATH
 $arguments = @($args)
 if ($arguments.Count -ge 4 -and $arguments[0] -eq '-c' -and $arguments[2] -eq 'login' -and $arguments[3] -eq 'status') {
     if ($env:FAKE_CODEX_STATUS_LOG) { [IO.File]::AppendAllText($env:FAKE_CODEX_STATUS_LOG, "status`n") }
+    if ($env:FAKE_CODEX_LOGGED_OUT -eq '1') { exit 1 }
+    exit 0
+}
+if ($arguments -contains 'logout') {
+    if ($env:FAKE_CODEX_LOGOUT_LOG) { [IO.File]::AppendAllText($env:FAKE_CODEX_LOGOUT_LOG, "logout`n") }
+    exit 0
+}
+if ($arguments -contains 'app-server' -and $env:FAKE_REFRESH_LOG) {
+    # Credential refresh: record the request, then act like Codex refreshing
+    # its own login by replacing auth.json when FAKE_REFRESH_AUTH is set.
+    [IO.File]::AppendAllText($env:FAKE_REFRESH_LOG, ('argv:' + ($arguments -join ' ') + "`n"))
+    [void] [Console]::In.ReadLine()
+    [Console]::Out.WriteLine('{"id":1,"result":{}}')
+    [Console]::Out.Flush()
+    [void] [Console]::In.ReadLine()
+    $request = [Console]::In.ReadLine()
+    [IO.File]::AppendAllText($env:FAKE_REFRESH_LOG, "request:$request`n")
+    $parsed = $request | ConvertFrom-Json
+    if ($env:FAKE_REFRESH_AUTH -and $parsed.method -eq 'account/read' -and $parsed.params.refreshToken -eq $true) {
+        Copy-Item -LiteralPath $env:FAKE_REFRESH_AUTH -Destination (Join-Path $env:CODEX_HOME 'auth.json') -Force
+    }
+    [Console]::Out.WriteLine('{"id":2,"result":{"account":null,"requiresOpenaiAuth":true}}')
+    [Console]::Out.Flush()
+    exit 0
+}
+if ($arguments.Count -ge 1 -and $arguments[0] -eq 'app-server' -and $env:FAKE_APPSERVER_ERROR -eq '1') {
+    Write-Output '{"id":1,"result":{}}'
+    Write-Output '{"id":2,"error":{"code":-32600,"message":"rate limits unavailable"}}'
     exit 0
 }
 if ($arguments.Count -ge 1 -and $arguments[0] -eq 'app-server' -and $env:FAKE_APPSERVER_RESPONSE) {
@@ -424,10 +454,283 @@ function Test-StatuslineCurrentUsage {
     Write-Pass $name
 }
 
+function New-AccessToken([long] $Seconds, [string] $Marker) {
+    # Unsigned test access token that expires the given number of seconds from now.
+    $expiry = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + $Seconds
+    return (ConvertTo-Base64Url '{"alg":"none"}') + '.' + (ConvertTo-Base64Url ('{"exp":' + $expiry + ',"marker":"' + $Marker + '"}')) + '.sig'
+}
+
+function New-JwtAuth([long] $Seconds, [string] $Marker) {
+    $idToken = New-IdToken 'workspace-1' 'user-1' 'one@example.com'
+    return '{"auth_mode":"chatgpt","tokens":{"id_token":"' + $idToken + '","access_token":"' + (New-AccessToken $Seconds $Marker) + '","refresh_token":"refresh-' + $Marker + '","account_id":"workspace-1"}}'
+}
+
+function Get-BridgePath { return (Join-Path $env:CLAUDEX_CODEX_AUTH_DIR 'codex-claudex-managed.json') }
+
+function Read-Bridge {
+    $path = Get-BridgePath
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+    return ([IO.File]::ReadAllText($path) | ConvertFrom-Json)
+}
+
+function Get-RefreshRequests([string] $Log) {
+    if (-not (Test-Path -LiteralPath $Log -PathType Leaf)) { return @() }
+    return @([IO.File]::ReadAllLines($Log) | Where-Object { $_.StartsWith('request:') } | ForEach-Object { $_.Substring(8) })
+}
+
+# R1. The bridge never carries the Codex refresh token, so CLIProxyAPI never
+# rotates it behind Codex. An older bridge that still has one is rewritten.
+function Test-BridgeHasNoRefreshToken {
+    $name = 'bridge-has-no-refresh-token'
+    [void] (Use-TestHome $name)
+    Write-SourceAuth '{"auth_mode":"chatgpt","tokens":{"access_token":"access","refresh_token":"refresh-secret","account_id":"account"}}'
+    $result = Invoke-Helper $sessionHelper @('sync')
+    if ($result.ExitCode -ne 0) { Write-Fail $name "sync failed: $($result.Output)"; return }
+    $bridge = Read-Bridge
+    if ($null -ne $bridge.PSObject.Properties['refresh_token']) { Write-Fail $name 'the bridge was published with a refresh_token'; return }
+    $bridge | Add-Member -NotePropertyName refresh_token -NotePropertyValue 'refresh-secret'
+    [IO.File]::WriteAllText((Get-BridgePath), ($bridge | ConvertTo-Json -Compress), $utf8)
+    $result = Invoke-Helper $sessionHelper @('sync')
+    if ($result.ExitCode -ne 0) { Write-Fail $name "second sync failed: $($result.Output)"; return }
+    $bridge = Read-Bridge
+    if ($null -ne $bridge.PSObject.Properties['refresh_token'] -or $bridge.access_token -ne 'access') { Write-Fail $name 'an older bridge with a refresh_token was not rewritten'; return }
+    Write-Pass $name
+}
+
+# R2. A near expiry access token makes Codex refresh its own login exactly once
+# through its app server; the refreshed auth.json is then synchronized.
+function Test-NearExpiryRefreshThroughCodex {
+    $name = 'near-expiry-refresh-through-codex'
+    $caseRoot = Use-TestHome $name
+    $log = Join-Path $caseRoot 'refresh.log'
+    $refreshed = Join-Path $caseRoot 'refreshed.json'
+    Write-SourceAuth (New-JwtAuth 3600 'old')
+    [IO.File]::WriteAllText($refreshed, (New-JwtAuth 864000 'new'), $utf8)
+    $fresh = ([IO.File]::ReadAllText($refreshed) | ConvertFrom-Json).tokens.access_token
+    $env:FAKE_REFRESH_LOG = $log
+    $env:FAKE_REFRESH_AUTH = $refreshed
+    $result = Invoke-Helper $sessionHelper @('sync')
+    if ($result.ExitCode -ne 0) { Write-Fail $name "sync failed ($($result.ExitCode)): $($result.Output)"; return }
+    $requests = @(Get-RefreshRequests $log)
+    if ($requests.Count -ne 1) { Write-Fail $name "expected one refresh request, got $($requests.Count)"; return }
+    $request = $requests[0] | ConvertFrom-Json
+    if ($request.method -ne 'account/read' -or $request.params.refreshToken -ne $true) { Write-Fail $name "unexpected refresh request: $($requests[0])"; return }
+    $logText = [IO.File]::ReadAllText($log)
+    if (-not $logText.Contains("argv:-c cli_auth_credentials_store='file' app-server") -or $logText.Contains('refresh-old')) { Write-Fail $name "unexpected app server arguments: $logText"; return }
+    $bridge = Read-Bridge
+    if ($bridge.access_token -ne $fresh -or $null -ne $bridge.PSObject.Properties['refresh_token']) { Write-Fail $name 'the refreshed Codex token was not synchronized'; return }
+    $result = Invoke-Helper $sessionHelper @('sync')
+    if ($result.ExitCode -ne 0 -or @(Get-RefreshRequests $log).Count -ne 1) { Write-Fail $name 'a fresh token was refreshed again'; return }
+    Write-Pass $name
+}
+
+# R3. A refresh attempt that did not help is not retried within 30 minutes; a
+# still valid token keeps working meanwhile.
+function Test-RecentRefreshAttemptNotRetried {
+    $name = 'recent-refresh-attempt-not-retried'
+    $caseRoot = Use-TestHome $name
+    $log = Join-Path $caseRoot 'refresh.log'
+    Write-SourceAuth (New-JwtAuth 3600 'old')
+    [IO.File]::WriteAllText((Join-Path $env:CLAUDEX_CONFIG_DIR 'codex-token-refresh-attempt'), ([string] ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - 60) + "`n"), $utf8)
+    $env:FAKE_REFRESH_LOG = $log
+    $result = Invoke-Helper $sessionHelper @('sync')
+    if ($result.ExitCode -ne 0) { Write-Fail $name "sync failed ($($result.ExitCode)): $($result.Output)" }
+    elseif (@(Get-RefreshRequests $log).Count -ne 0) { Write-Fail $name 'a recent failed refresh was retried' }
+    elseif ($null -eq (Read-Bridge)) { Write-Fail $name 'the valid token was not synchronized' }
+    else { Write-Pass $name }
+}
+
+# R4. An expired token that Codex cannot refresh fails clearly and is never
+# published; the failed attempt is not repeated at once.
+function Test-ExpiredTokenRefreshFailure {
+    $name = 'expired-token-refresh-failure'
+    $caseRoot = Use-TestHome $name
+    $log = Join-Path $caseRoot 'refresh.log'
+    Write-SourceAuth (New-JwtAuth -60 'old')
+    $env:FAKE_REFRESH_LOG = $log
+    $result = Invoke-Helper $sessionHelper @('sync')
+    if ($result.ExitCode -ne 16) { Write-Fail $name "expected exit 16, got $($result.ExitCode): $($result.Output)"; return }
+    if (-not $result.Output.Contains('claudex --login')) { Write-Fail $name "message lacks the repair command: $($result.Output)"; return }
+    if (Test-Path -LiteralPath (Get-BridgePath)) { Write-Fail $name 'an expired credential was published'; return }
+    if (@(Get-RefreshRequests $log).Count -ne 1) { Write-Fail $name 'the expired token was not refreshed once'; return }
+    $result = Invoke-Helper $sessionHelper @('sync')
+    if ($result.ExitCode -ne 16 -or @(Get-RefreshRequests $log).Count -ne 1) { Write-Fail $name "the failed refresh was retried at once or the failure changed ($($result.ExitCode))"; return }
+    Write-Pass $name
+}
+
+# R5. The session watcher refreshes a near expiry token during a long session,
+# not only at launch.
+function Test-WatcherRefreshesNearExpiry {
+    $name = 'watcher-refreshes-near-expiry'
+    $caseRoot = Use-TestHome $name
+    $log = Join-Path $caseRoot 'refresh.log'
+    $refreshed = Join-Path $caseRoot 'refreshed.json'
+    $attemptFile = Join-Path $env:CLAUDEX_CONFIG_DIR 'codex-token-refresh-attempt'
+    Write-SourceAuth (New-JwtAuth 3600 'old')
+    [IO.File]::WriteAllText($refreshed, (New-JwtAuth 864000 'new'), $utf8)
+    $fresh = ([IO.File]::ReadAllText($refreshed) | ConvertFrom-Json).tokens.access_token
+    # A recent attempt keeps the initial synchronization from refreshing.
+    [IO.File]::WriteAllText($attemptFile, ([string] [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + "`n"), $utf8)
+    $env:CLAUDEX_TEST_MODE = '1'
+    $env:CLAUDEX_TEST_TOKEN_CHECK_SECONDS = '1'
+    $env:CLAUDEX_AUTH_WATCH_SECONDS = '1'
+    $env:CLAUDEX_AUTH_WATCH_READY_FILE = Join-Path $caseRoot 'ready'
+    $env:FAKE_REFRESH_LOG = $log
+    $env:FAKE_REFRESH_AUTH = $refreshed
+    $watcher = Start-Helper $sessionHelper @('watch', '-ParentProcessId', [string] $PID) (Join-Path $caseRoot 'watcher')
+    try {
+        if (-not (Wait-TestPath $env:CLAUDEX_AUTH_WATCH_READY_FILE 60)) { Write-Fail $name 'watcher never became ready'; return }
+        if (@(Get-RefreshRequests $log).Count -ne 0) { Write-Fail $name 'the initial sync ignored the recent attempt'; return }
+        Remove-Item -LiteralPath $attemptFile -Force
+        $deadline = [DateTime]::UtcNow.AddSeconds(60)
+        $synchronized = $false
+        while ([DateTime]::UtcNow -lt $deadline) {
+            try { $bridge = Read-Bridge } catch { $bridge = $null }
+            if ($null -ne $bridge -and $bridge.access_token -eq $fresh) { $synchronized = $true; break }
+            Start-Sleep -Milliseconds 200
+        }
+        if (-not $synchronized) { Write-Fail $name 'the watcher did not refresh and synchronize' }
+        elseif (@(Get-RefreshRequests $log).Count -ne 1) { Write-Fail $name "expected one refresh request, got $(@(Get-RefreshRequests $log).Count)" }
+        else { Write-Pass $name }
+    } finally { Stop-Helper $watcher }
+}
+
+# R6. A missing file backed login points at `claudex --login`: a plain
+# `codex login` may store the credentials in the OS keyring again.
+function Test-LoggedOutMessage {
+    $name = 'logged-out-message'
+    [void] (Use-TestHome $name)
+    Write-SourceAuth $validAuth
+    $env:FAKE_CODEX_LOGGED_OUT = '1'
+    $result = Invoke-Helper $sessionHelper @('sync')
+    if ($result.ExitCode -ne 11) { Write-Fail $name "expected exit 11, got $($result.ExitCode)" }
+    elseif (-not $result.Output.Contains('claudex --login') -or -not $result.Output.Contains('keyring')) { Write-Fail $name "message does not explain the file backed login: $($result.Output)" }
+    elseif ($result.Output.Contains('Run `codex login`')) { Write-Fail $name "message still recommends a plain codex login: $($result.Output)" }
+    else { Write-Pass $name }
+}
+
+# R7. Logout clears the bridge and account scoped state even when another
+# synchronization holds the lock past the timeout.
+function Test-LogoutWithoutLock {
+    $name = 'logout-without-lock'
+    $caseRoot = Use-TestHome $name
+    Write-SourceAuth $validAuth
+    if ((Invoke-Helper $sessionHelper @('sync')).ExitCode -ne 0) { Write-Fail $name 'initial sync failed'; return }
+    $usageCache = Join-Path $env:CLAUDEX_CONFIG_DIR 'usage-cache'
+    $summary = Join-Path $usageCache 'summary'
+    $selection = Join-Path $env:CLAUDEX_CONFIG_DIR 'codex-usage-account'
+    [IO.Directory]::CreateDirectory($usageCache) | Out-Null
+    [IO.File]::WriteAllText($summary, "Codex 5h 10% left`n", $utf8)
+    [IO.File]::WriteAllText($selection, "codex-claudex-managed.json`n", $utf8)
+    $lock = Join-Path $env:CLAUDEX_CODEX_AUTH_DIR '.codex-session-sync.lock'
+    [IO.Directory]::CreateDirectory($lock) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $lock 'generation'), "held`n", $utf8)
+    [IO.File]::WriteAllText((Join-Path $lock 'owner'), "pid=$PID`nidentity=`nnonce=held`n", $utf8)
+    $logoutLog = Join-Path $caseRoot 'logout.log'
+    $env:FAKE_CODEX_LOGOUT_LOG = $logoutLog
+    try { $result = Invoke-Helper $sessionHelper @('logout') }
+    finally { Remove-Item -LiteralPath $lock -Recurse -Force -ErrorAction SilentlyContinue }
+    if ($result.ExitCode -ne 0) { Write-Fail $name "logout failed ($($result.ExitCode)): $($result.Output)" }
+    elseif (Test-Path -LiteralPath (Get-BridgePath)) { Write-Fail $name 'the bridge survived logout' }
+    elseif ((Test-Path -LiteralPath $summary) -or (Test-Path -LiteralPath $selection)) { Write-Fail $name 'account scoped state survived logout' }
+    elseif (-not (Test-Path -LiteralPath $logoutLog) -or [IO.File]::ReadAllText($logoutLog).Trim() -ne 'logout') { Write-Fail $name 'Codex logout was not run' }
+    else { Write-Pass $name }
+}
+
+# R8. CLIProxyAPI writes expired as an RFC3339 time. Only a JSON true marks a
+# credential expired; PowerShell treated any string as expired.
+function Test-ExpiredTimeStringUsable {
+    $name = 'expired-time-string-usable'
+    [void] (Use-TestHome $name)
+    [IO.File]::WriteAllText((Join-Path $env:CLAUDEX_CODEX_AUTH_DIR 'codex-one.json'),
+        '{"type":"codex","access_token":"secret-usage-token","account_id":"workspace-1","email":"one@example.com","expired":"2026-12-25T00:00:00Z","disabled":false}', $utf8)
+    $result = Invoke-SplattedHelper $usageHelper @('--accounts')
+    if ($result.ExitCode -ne 0 -or -not $result.Output.Contains('[*] 1. one@example.com') -or $result.Output.Contains('(expired)')) {
+        Write-Fail $name "an expiry time marked the account expired ($($result.ExitCode)): $($result.Output)"; return
+    }
+    Remove-Item -LiteralPath (Join-Path $env:CLAUDEX_CODEX_AUTH_DIR 'codex-one.json') -Force
+    # A bridge that CLIProxyAPI stamped with an expiry time is current, not
+    # expired, so the credential helper keeps it instead of rewriting it.
+    Write-SourceAuth $validAuth
+    if ((Invoke-Helper $sessionHelper @('sync')).ExitCode -ne 0) { Write-Fail $name 'initial sync failed'; return }
+    $bridge = Read-Bridge
+    $bridge.expired = '2026-12-25T00:00:00Z'
+    [IO.File]::WriteAllText((Get-BridgePath), ($bridge | ConvertTo-Json -Compress), $utf8)
+    if ((Invoke-Helper $sessionHelper @('sync')).ExitCode -ne 0) { Write-Fail $name 'second sync failed'; return }
+    if (-not [IO.File]::ReadAllText((Get-BridgePath)).Contains('"expired":"2026-12-25T00:00:00Z"')) { Write-Fail $name 'an expiry time made the bridge look expired'; return }
+    Write-Pass $name
+}
+
+# R9. The app server reports a reached per model limit only through
+# rateLimitReachedType; Windows read allowed and limit_reached instead.
+function Test-AppServerPerLimitReached {
+    $name = 'app-server-per-limit-reached'
+    $caseRoot = Use-TestHome $name
+    $responseFile = Join-Path $caseRoot 'appserver.json'
+    [IO.File]::WriteAllText($responseFile, '{"rateLimits":{"limitId":"codex","planType":"plus","rateLimitReachedType":null,"primary":{"usedPercent":25,"windowDurationMins":300,"resetsAt":0}},"rateLimitsByLimitId":{"spark":{"limitId":"spark","limitName":"Spark","rateLimitReachedType":"rate_limit_reached","primary":{"usedPercent":100,"windowDurationMins":300,"resetsAt":0}}}}', $utf8)
+    $env:FAKE_APPSERVER_RESPONSE = $responseFile
+    $env:CLAUDEX_USAGE_SOURCE = 'app-server'
+    $result = Invoke-SplattedHelper $usageHelper @('--json')
+    $parsed = $null
+    try { $parsed = $result.Output | ConvertFrom-Json } catch { }
+    if ($result.ExitCode -ne 0 -or $null -eq $parsed) { Write-Fail $name "refresh failed ($($result.ExitCode)): $($result.Output)"; return }
+    $spark = @($parsed.additional_rate_limits)[0].rate_limit
+    if ($parsed.rate_limit.allowed -ne $true -or $parsed.rate_limit.limit_reached -ne $false -or
+        $spark.allowed -ne $false -or $spark.limit_reached -ne $true) {
+        Write-Fail $name "per model reached limit lost: $($result.Output)"; return
+    }
+    # The web response keeps an explicit allowed false, as on Unix.
+    Remove-Item Env:FAKE_APPSERVER_RESPONSE
+    Write-UsageFixture $caseRoot '{"plan_type":"plus","rate_limit":{"allowed":false,"limit_reached":true,"primary_window":{"used_percent":100,"limit_window_seconds":18000,"reset_at":0}}}'
+    $result = Invoke-SplattedHelper $usageHelper @('--json')
+    $parsed = $null
+    try { $parsed = $result.Output | ConvertFrom-Json } catch { }
+    if ($result.ExitCode -ne 0 -or $null -eq $parsed -or $parsed.rate_limit.allowed -ne $false -or $parsed.rate_limit.limit_reached -ne $true) {
+        Write-Fail $name "web allowed false was not kept ($($result.ExitCode)): $($result.Output)"; return
+    }
+    Write-Pass $name
+}
+
+# R10. A JSON-RPC error from the app server fails at once on both platforms,
+# well before the configured timeout.
+function Test-AppServerErrorFailsPromptly {
+    $name = 'app-server-error-fails-promptly'
+    [void] (Use-TestHome $name)
+    $env:FAKE_APPSERVER_ERROR = '1'
+    $env:CLAUDEX_USAGE_SOURCE = 'app-server'
+    $env:CLAUDEX_USAGE_TIMEOUT_SECONDS = '30'
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    # -File keeps stderr as text; an encoded command would wrap it in CLIXML.
+    $result = Invoke-Helper $usageHelper @('-Json')
+    $timer.Stop()
+    if ($result.ExitCode -eq 0) { Write-Fail $name 'an app server error was accepted' }
+    elseif ($timer.Elapsed.TotalSeconds -ge 25) { Write-Fail $name "an app server error took $([int] $timer.Elapsed.TotalSeconds)s to fail" }
+    elseif (-not $result.Output.Contains('live refresh failed')) { Write-Fail $name "unexpected message: $($result.Output)" }
+    else { Write-Pass $name }
+}
+
+# R11. The detail view names the plan instead of printing a raw value such as
+# "Hc_consumption"; an unknown plan shows the neutral ChatGPT name.
+function Test-PlanDetailNames {
+    $name = 'plan-detail-names'
+    $caseRoot = Use-TestHome $name
+    foreach ($entry in @(@('hc_consumption', 'Enterprise'), @('prolite', 'Pro Lite'), @('self_serve_business_usage_based', 'Business'), @('quorum', 'ChatGPT'))) {
+        Write-UsageFixture $caseRoot ('{"plan_type":"' + $entry[0] + '","rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":10,"limit_window_seconds":18000,"reset_at":0}}}')
+        $result = Invoke-Helper $usageHelper @()
+        if ($result.ExitCode -ne 0 -or -not $result.Output.Contains("Codex usage limits ($($entry[1]) plan)")) {
+            Write-Fail $name "plan $($entry[0]) rendered as ($($result.ExitCode)): $($result.Output)"; return
+        }
+    }
+    Write-Pass $name
+}
+
 $cases = @(
     'Test-LockReleaseRace', 'Test-UsageRefreshLockReleaseRace', 'Test-RelaxedAuthValidation', 'Test-SameWorkspaceMemberSwitch', 'Test-UnknownIdentitySwitch', 'Test-WatcherInvalidBackoff',
     'Test-LastRefreshPreserved', 'Test-UsageLimitArgumentBinding', 'Test-NullWindowsAccepted', 'Test-AppServerWindowWithoutDuration', 'Test-MissingUsedPercentUnknown',
-    'Test-StatuslineCurrentUsage'
+    'Test-StatuslineCurrentUsage', 'Test-BridgeHasNoRefreshToken', 'Test-NearExpiryRefreshThroughCodex',
+    'Test-RecentRefreshAttemptNotRetried', 'Test-ExpiredTokenRefreshFailure', 'Test-WatcherRefreshesNearExpiry',
+    'Test-LoggedOutMessage', 'Test-LogoutWithoutLock', 'Test-ExpiredTimeStringUsable', 'Test-AppServerPerLimitReached',
+    'Test-AppServerErrorFailsPromptly', 'Test-PlanDetailNames'
 )
 try {
     foreach ($case in $cases) {

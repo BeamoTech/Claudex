@@ -21,8 +21,10 @@ const fields = [
   'MaintenanceCommand', 'FirstPartyRoute', 'AgentOption', 'AgentsOption', 'LifecycleToolsRestricted',
   'PermissionOption', 'EffortOption', 'SettingsOption', 'ModelOption', 'ModelValue',
   'FallbackModelOption', 'FallbackModelValue', 'NoSessionPersistence', 'SafeMode', 'Background', 'Worktree',
+  'FirstPartyToken', 'ManagedOnlyOption',
 ];
-const defaults = Object.fromEntries(fields.map((field) => [field, field.endsWith('Value') || field === 'MaintenanceCommand' ? '' : false]));
+const textFields = new Set(['MaintenanceCommand', 'FirstPartyToken', 'ManagedOnlyOption']);
+const defaults = Object.fromEntries(fields.map((field) => [field, field.endsWith('Value') || textFields.has(field) ? '' : false]));
 
 // [description, argv, expected fields that differ from the defaults]
 const cases = [
@@ -31,9 +33,29 @@ const cases = [
   ['help after a flag', ['--verbose', '-h'], { MaintenanceCommand: '-h' }],
   ['subcommand after a global option', ['--verbose', 'doctor'], { MaintenanceCommand: 'doctor' }],
   ['subcommand only as the first positional', ['prompt', 'doctor'], {}],
-  ['hosted subcommand', ['remote-control'], { MaintenanceCommand: 'remote-control', FirstPartyRoute: true }],
-  ['hosted option', ['--rc'], { FirstPartyRoute: true }],
-  ['hosted option with an inline value', ['--remote-control=name'], { FirstPartyRoute: true }],
+  ['hosted subcommand', ['remote-control'], { MaintenanceCommand: 'remote-control', FirstPartyRoute: true, FirstPartyToken: 'remote-control' }],
+  ['hosted option', ['--rc'], { FirstPartyRoute: true, FirstPartyToken: '--rc' }],
+  ['hosted option with an inline value', ['--remote-control=name'], { FirstPartyRoute: true, FirstPartyToken: '--remote-control' }],
+  // A managed only Claudex option conflicts with a hosted route in either order.
+  ['managed option before a hosted option', ['--sol', '--rc'], { FirstPartyRoute: true, FirstPartyToken: '--rc', ManagedOnlyOption: '--sol' }],
+  ['managed option after a hosted option', ['--rc', '--sol'], { FirstPartyRoute: true, FirstPartyToken: '--rc', ManagedOnlyOption: '--sol' }],
+  ['managed option after an inline hosted value', ['--rc=abc', '--manual'], { FirstPartyRoute: true, FirstPartyToken: '--rc', ManagedOnlyOption: '--manual' }],
+  ['managed option without a hosted route', ['--luna', 'prompt'], { ManagedOnlyOption: '--luna' }],
+  ['Chrome option is not managed only', ['--claude-chrome', 'prompt'], {}],
+  // Options added in Claude Code 2.1.347 keep later flags inspected.
+  ['autocompact value keeps inspection', ['--autocompact', '150000', '--model', 'haiku'], { ModelOption: true, ModelValue: 'haiku' }],
+  ['inline autocompact value', ['--autocompact=auto', '--model=haiku'], { ModelOption: true, ModelValue: 'haiku' }],
+  ['permission prompts value', ['--permission-prompts', '--model', '--model', 'x'], { ModelOption: true, ModelValue: 'x' }],
+  ['system prompt snapshot value', ['--system-prompt-snapshot', 'on', '--effort', 'max'], { EffortOption: true }],
+  ['restricted and account switch flags', ['--restricted', '--allow-account-switch', '--model', 'haiku'], { ModelOption: true, ModelValue: 'haiku' }],
+  ['cloud session is hosted', ['--cloud'], { FirstPartyRoute: true, FirstPartyToken: '--cloud' }],
+  ['cloud description is hosted', ['--cloud', 'fix the bug'], { FirstPartyRoute: true, FirstPartyToken: '--cloud' }],
+  ['teleport is hosted', ['--teleport=abc'], { FirstPartyRoute: true, FirstPartyToken: '--teleport' }],
+  ['desktop is hosted', ['--desktop'], { FirstPartyRoute: true, FirstPartyToken: '--desktop' }],
+  ['cloud environment is hosted', ['--environment', 'env_1'], { FirstPartyRoute: true, FirstPartyToken: '--environment' }],
+  ['purge is maintenance', ['purge'], { MaintenanceCommand: 'purge' }],
+  ['import is maintenance', ['import'], { MaintenanceCommand: 'import' }],
+  ['accept program is maintenance', ['accept-program'], { MaintenanceCommand: 'accept-program' }],
   // Claude Code matches option and subcommand names case sensitively.
   ['uppercase Claudex shortcut is a Claude argument', ['--SOL', '--model', 'x'], {}],
   ['mixed case model option is unknown', ['--Model', 'gpt-6.2-sol'], {}],
@@ -51,7 +73,7 @@ const cases = [
   ['inline permission mode', ['--permission-mode=plan'], { PermissionOption: true }],
   ['skip permissions', ['--dangerously-skip-permissions'], { PermissionOption: true }],
   ['agents definition', ['--agents', '{}'], { AgentsOption: true }],
-  ['Claudex shortcuts are skipped', ['--sol', '--ultracode', 'doctor'], { MaintenanceCommand: 'doctor' }],
+  ['Claudex shortcuts are skipped', ['--sol', '--ultracode', 'doctor'], { MaintenanceCommand: 'doctor', ManagedOnlyOption: '--sol' }],
   // Variadic options consume every following token that does not start with "-".
   ['variadic directories swallow a subcommand name', ['--add-dir', 'a', 'b', 'update'], {}],
   ['variadic stops at the next option', ['--add-dir', 'a', '--model', 'haiku'], { ModelOption: true, ModelValue: 'haiku' }],
@@ -78,6 +100,20 @@ const cases = [
   ['background', ['--bg'], { Background: true }],
   ['no session persistence', ['--no-session-persistence'], { NoSessionPersistence: true }],
   ['print flag then subcommand name', ['-p', 'doctor'], { MaintenanceCommand: 'doctor' }],
+  // Claude Code 2.1.347 options.
+  ['autocompact value', ['--autocompact', '150000', '--model', 'haiku'], { ModelOption: true, ModelValue: 'haiku' }],
+  ['inline autocompact value', ['--autocompact=auto', '--model=haiku'], { ModelOption: true, ModelValue: 'haiku' }],
+  ['permission prompts value', ['--permission-prompts', '--model', '--model', 'x'], { ModelOption: true, ModelValue: 'x' }],
+  ['system prompt snapshot value', ['--system-prompt-snapshot', 'on', '--effort', 'max'], { EffortOption: true }],
+  ['restricted and account switch flags', ['--restricted', '--allow-account-switch', '--model', 'haiku'], { ModelOption: true, ModelValue: 'haiku' }],
+  ['cloud session', ['--cloud'], { FirstPartyRoute: true, FirstPartyToken: '--cloud' }],
+  ['cloud session with a description', ['--cloud', 'fix the bug'], { FirstPartyRoute: true, FirstPartyToken: '--cloud' }],
+  ['teleport with an inline value', ['--teleport=abc'], { FirstPartyRoute: true, FirstPartyToken: '--teleport' }],
+  ['desktop handoff', ['--desktop'], { FirstPartyRoute: true, FirstPartyToken: '--desktop' }],
+  ['cloud environment', ['--environment', 'env_1'], { FirstPartyRoute: true, FirstPartyToken: '--environment' }],
+  ['purge subcommand', ['purge'], { MaintenanceCommand: 'purge' }],
+  ['import subcommand', ['import'], { MaintenanceCommand: 'import' }],
+  ['accept-program subcommand', ['accept-program'], { MaintenanceCommand: 'accept-program' }],
   // An unknown option stops inspection; the delimiter ends it.
   ['unknown option stops inspection', ['--future-flag', '--model', 'x'], {}],
   ['short name is not an inline option', ['-n=name', '--model', 'x'], {}],
@@ -125,13 +161,13 @@ while IFS= read -r -d '' count; do
   argv=()
   while (( count > 0 )); do IFS= read -r -d '' value; argv+=("$value"); count=$((count - 1)); done
   classify_claude_argv \${argv[@]+"\${argv[@]}"}
-  printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \\
+  printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \\
     "$claude_maintenance_command" "$(bool "$claude_first_party_route")" "$(bool "$parsed_agent_option")" \\
     "$(bool "$parsed_agents_option")" "$(bool "$parsed_lifecycle_tools_restricted")" "$(bool "$parsed_permission_option")" \\
     "$(bool "$parsed_effort_option")" "$(bool "$parsed_settings_option")" "$(bool "$parsed_model_option")" \\
     "$parsed_model_value" "$(bool "$parsed_fallback_model_option")" "$parsed_fallback_model_value" \\
     "$(bool "$parsed_no_session_persistence")" "$(bool "$parsed_safe_mode")" "$(bool "$parsed_background")" \\
-    "$(bool "$parsed_worktree")"
+    "$(bool "$parsed_worktree")" "$claude_first_party_token" "$parsed_claudex_managed_flag"
 done < "$1"
 `);
   const result = spawnSync(command, [script, casesNul], { encoding: 'utf8' });

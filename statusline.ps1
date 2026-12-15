@@ -243,7 +243,13 @@ if (-not $selectedModelMode) {
     if (Test-Path -LiteralPath $settingsPath -PathType Leaf) {
         try {
             $savedModel = [string] ((Get-Content -LiteralPath $settingsPath -Raw | ConvertFrom-Json).model)
-            if ($savedModel -eq 'opusplan') { $selectedModelMode = 'solplan' }
+            # The launcher records the saved model it started with. If that was
+            # already opusplan, this session was started on another model and
+            # the saved value is stale. A different value means the user picked
+            # Astraplan with /model during this session. No record means an
+            # older launcher, which keeps the previous behavior.
+            $launchSavedModel = [Environment]::GetEnvironmentVariable('CLAUDEX_LAUNCH_SAVED_MODEL', 'Process')
+            if ($savedModel -ceq 'opusplan' -and ($null -eq $launchSavedModel -or $launchSavedModel -cne 'opusplan')) { $selectedModelMode = 'solplan' }
         } catch { }
     }
 }

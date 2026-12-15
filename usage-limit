@@ -78,7 +78,9 @@ process_start_identity() {
     printf '%s\n' "$CLAUDEX_TEST_REFRESH_PROCESS_IDENTITY"
     return 0
   fi
-  started=$(/bin/ps -p "$pid" -o lstart= 2>/dev/null | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]][[:space:]]*/ /g') || return 1
+  # A fixed C locale and UTC keep one process's identity stable across
+  # sessions with different locales or time zones.
+  started=$(LC_ALL=C TZ=UTC0 /bin/ps -p "$pid" -o lstart= 2>/dev/null | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]][[:space:]]*/ /g') || return 1
   [[ -n "$started" ]] || return 1
   checksum=$(printf '%s' "$started" | cksum) || return 1
   printf '%s-%s\n' "${checksum%% *}" "${checksum##* }"
@@ -87,11 +89,8 @@ process_start_identity() {
 refresh_lock_age_seconds() {
   local path="${1:-$refresh_lock}" now mtime=0
   now=$(date +%s)
-  if stat -f '%m' "$path" >/dev/null 2>&1; then
-    mtime=$(stat -f '%m' "$path" 2>/dev/null || printf 0)
-  else
-    mtime=$(stat -c '%Y' "$path" 2>/dev/null || printf 0)
-  fi
+  # GNU stat first: its -f mode reads a BSD format operand as another path.
+  mtime=$(stat -c '%Y' -- "$path" 2>/dev/null) || mtime=$(stat -f '%m' "$path" 2>/dev/null) || mtime=0
   if [[ "$now" =~ ^[0-9]+$ && "$mtime" =~ ^[0-9]+$ ]] && (( now >= mtime )); then
     printf '%s\n' "$(( now - mtime ))"
   else
@@ -163,7 +162,18 @@ refresh_owner_is_current() {
   [[ "$pid" =~ ^[0-9]+$ ]] || return 1
   kill -0 "$pid" 2>/dev/null || return 1
   current=$(process_start_identity "$pid" 2>/dev/null || true)
-  [[ -z "$identity" || -z "$current" || "$current" == "$identity" ]]
+  [[ -z "$identity" || -z "$current" || "$current" == "$identity" ]] && return 0
+  # Owners from releases before the fixed locale hashed lstart in their own
+  # locale and time zone.
+  [[ "$(legacy_process_start_identity "$pid" 2>/dev/null || true)" == "$identity" ]]
+}
+
+legacy_process_start_identity() {
+  local started checksum
+  started=$(/bin/ps -p "$1" -o lstart= 2>/dev/null | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]][[:space:]]*/ /g') || return 1
+  [[ -n "$started" ]] || return 1
+  checksum=$(printf '%s' "$started" | cksum) || return 1
+  printf '%s-%s\n' "${checksum%% *}" "${checksum##* }"
 }
 
 legacy_refresh_owner_is_current() {
@@ -548,7 +558,9 @@ drain_capped_stream() {
 
 terminate_appserver() {
   local attempt
-  [[ "$appserver_input_open" == 0 ]] || { exec 9>&- 2>/dev/null || true; appserver_input_open=0; }
+  # A bare `exec 9>&- 2>/dev/null` would also send every later message to
+  # /dev/null, so only the group's own stderr is discarded.
+  [[ "$appserver_input_open" == 0 ]] || { { exec 9>&-; } 2>/dev/null || true; appserver_input_open=0; }
   if [[ -n "$appserver_timeout_pid" ]]; then
     kill -TERM "$appserver_timeout_pid" 2>/dev/null || true
     wait "$appserver_timeout_pid" 2>/dev/null || true
@@ -935,6 +947,13 @@ fetch_appserver_usage() {
       initialized=1
       break
     fi
+    # A JSON-RPC error (or a response without a result) is final; waiting for
+    # the timeout would only delay the failure, as on Windows.
+    if jq -e 'select(.id == 1 and .result == null)' "$output_file" >/dev/null 2>&1; then
+      finish_appserver
+      fail 'Codex app-server request 1 failed.'
+      return 1
+    fi
     kill -0 "$appserver_pid" 2>/dev/null || break
     attempts=$(( attempts - 1 ))
     sleep 0.05
@@ -953,6 +972,11 @@ fetch_appserver_usage() {
   while (( attempts > 0 )); do
     response=$(jq -c 'select(.id == 2 and .result) | .result' "$output_file" 2>/dev/null | tail -1)
     [[ -z "$response" ]] || break
+    if jq -e 'select(.id == 2 and .result == null)' "$output_file" >/dev/null 2>&1; then
+      finish_appserver
+      fail 'Codex app-server request 2 failed.'
+      return 1
+    fi
     kill -0 "$appserver_pid" 2>/dev/null || break
     attempts=$(( attempts - 1 ))
     sleep 0.05
@@ -1174,8 +1198,10 @@ refresh_cache() {
       } else null end;
     def limit:
       if type == "object" then {
-        allowed: (.allowed // true),
-        limit_reached: (.limit_reached // false),
+        # jq treats false as missing in `//`, which would turn a reported
+        # allowed: false into true. Only an explicit false is kept.
+        allowed: (if .allowed == false then false else true end),
+        limit_reached: (.limit_reached == true),
         primary_window: ((.primary_window // .primary) | window),
         secondary_window: ((.secondary_window // .secondary) | window)
       } else null end;
@@ -1266,10 +1292,34 @@ refresh_cache() {
   chmod 600 "$last_success_file" 2>/dev/null || true
 }
 
+# A readable name for a Codex PlanType value. Raw values such as
+# hc_consumption are never printed; an unknown plan shows the neutral ChatGPT.
+plan_display_name() {
+  local normalized
+  normalized=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -cd '[:alnum:]')
+  case "$normalized" in
+    free|chatgptfree|freeworkspace) printf '%s\n' 'Free' ;;
+    go|chatgptgo) printf '%s\n' 'Go' ;;
+    plus|chatgptplus) printf '%s\n' 'Plus' ;;
+    pro|chatgptpro) printf '%s\n' 'Pro' ;;
+    prolite) printf '%s\n' 'Pro Lite' ;;
+    promax) printf '%s\n' 'Pro Max' ;;
+    team|chatgptteam|business|chatgptbusiness|selfservebusinessprolite|selfservebusinessusagebased) printf '%s\n' 'Business' ;;
+    enterprise|chatgptenterprise|ent26|hc|hcconsumption|law|finserv|enterprisecbpautomation|enterprisecbpusagebased)
+      printf '%s\n' 'Enterprise' ;;
+    edu|education|chatgptedu|chatgpteducation|eduplus|edupro) printf '%s\n' 'Edu' ;;
+    sci|sciplus) printf '%s\n' 'Academic' ;;
+    teacher|teachers|chatgptteacher|chatgptteachers) printf '%s\n' 'Teachers' ;;
+    k12|chatgptk12) printf '%s\n' 'K-12' ;;
+    healthcare|chatgpthealthcare) printf '%s\n' 'Healthcare' ;;
+    *) printf '%s\n' 'ChatGPT' ;;
+  esac
+}
+
 render_detail() {
   local plan fetched name seconds used reset remaining label reset_text
-  plan=$(jq -r '.plan_type // "unknown"' "$cache_file")
-  plan=$(printf '%s' "$plan" | awk '{print toupper(substr($0,1,1)) substr($0,2)}')
+  plan=$(jq -r '.plan_type | if type == "string" then . else "" end' "$cache_file")
+  plan=$(plan_display_name "$plan")
   fetched=$(jq -r '.fetched_at // 0' "$cache_file")
   printf 'Codex usage limits (%s plan)\n' "$plan"
   while IFS=$'\t' read -r name seconds used reset; do

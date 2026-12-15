@@ -47,9 +47,8 @@ sanitize_terminal_label() {
 }
 
 statusline_file_mtime() {
-  if stat -f '%m' "$1" >/dev/null 2>&1; then stat -f '%m' "$1" 2>/dev/null
-  else stat -c '%Y' "$1" 2>/dev/null
-  fi
+  # GNU stat first; see lock_age_seconds in claudex.
+  stat -c '%Y' -- "$1" 2>/dev/null || stat -f '%m' "$1" 2>/dev/null
 }
 
 prune_statusline_cache() {
@@ -130,7 +129,7 @@ stabilize_context_percent() {
         fi
       fi
     elif [[ -r "$cache_file" ]]; then
-      IFS= read -r cached < "$cache_file" || cached=""
+      { IFS= read -r cached < "$cache_file"; } 2>/dev/null || cached=""
       if [[ "$cached" =~ ^([1-9][0-9]{0,2}|<1)$ ]]; then
         candidate="$cached"
       fi
@@ -163,7 +162,7 @@ load_usage_summary() {
     max_stale_seconds=86400
   fi
   now=$(date +%s)
-  if [[ -r "$last_attempt_file" ]]; then IFS= read -r last_attempt < "$last_attempt_file" || last_attempt=0; fi
+  if [[ -r "$last_attempt_file" ]]; then { IFS= read -r last_attempt < "$last_attempt_file"; } 2>/dev/null || last_attempt=0; fi
   if [[ ! "$last_attempt" =~ ^[0-9]+$ ]]; then last_attempt=0; fi
 
   if (( now - last_attempt >= refresh_seconds )); then
@@ -188,10 +187,10 @@ load_usage_summary() {
         "$helper" --refresh-cache >/dev/null 2>&1 </dev/null &
   fi
 
-  if [[ -r "$last_success_file" ]]; then IFS= read -r last_success < "$last_success_file" || last_success=0; fi
+  if [[ -r "$last_success_file" ]]; then { IFS= read -r last_success < "$last_success_file"; } 2>/dev/null || last_success=0; fi
   [[ "$last_success" =~ ^[0-9]+$ ]] || last_success=0
   if (( now - last_success <= max_stale_seconds )) && [[ -r "$summary_file" ]]; then
-    IFS= read -r usage_summary < "$summary_file" || usage_summary=""
+    { IFS= read -r usage_summary < "$summary_file"; } 2>/dev/null || usage_summary=""
   fi
 }
 
@@ -236,7 +235,10 @@ case "$model_id" in
 esac
 selected_model_mode="${CLAUDEX_MODEL_MODE:-}"
 if [[ -z "$selected_model_mode" && -r "${CLAUDE_CONFIG_DIR:-$HOME/.config/claudex}/settings.json" ]]; then
-  selected_model_mode=$(jq -r 'if .model == "opusplan" then "solplan" else "" end' \
+  # A /model choice saved by an earlier session does not describe this one:
+  # the launcher passes --model. Only a change made during this session counts.
+  selected_model_mode=$(jq -r --arg launch "${CLAUDEX_LAUNCH_SAVED_MODEL-}" --arg known "${CLAUDEX_LAUNCH_SAVED_MODEL+1}" \
+    'if .model == "opusplan" and ($known != "1" or $launch != "opusplan") then "solplan" else "" end' \
     "${CLAUDE_CONFIG_DIR:-$HOME/.config/claudex}/settings.json" 2>/dev/null) || selected_model_mode=""
 fi
 # The plan route alternates between Astra and Sol. After a mid-session /model

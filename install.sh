@@ -36,6 +36,12 @@ absolute_install_directory() {
   printf -v "$output_name" '%s' "$result"
 }
 bin_dir=""; absolute_install_directory "${CLAUDEX_BIN_DIR:-$HOME/.local/bin}" bin_dir; readonly bin_dir
+default_bin_dir=""; absolute_install_directory "$HOME/.local/bin" default_bin_dir; readonly default_bin_dir
+# Only the default launcher directory, or one this installer creates, is made
+# private. An existing custom CLAUDEX_BIN_DIR may be shared with other users.
+bin_dir_preexisted=0
+[[ ! -d "$bin_dir" ]] || bin_dir_preexisted=1
+readonly bin_dir_preexisted
 config_dir=""; absolute_install_directory "${CLAUDEX_CONFIG_DIR:-$HOME/.config/claudex}" config_dir; readonly config_dir
 readonly managed_bin_dir="$config_dir/bin"
 readonly managed_node_dir="$config_dir/node"
@@ -124,11 +130,32 @@ protect_private_launcher_directory() {
     chmod -N "$directory" || fail "direct/archive installs require a private launcher directory; could not remove inherited ACLs from $directory"
   fi
   chmod 700 "$directory" || fail "direct/archive installs require a private launcher directory; could not protect $directory"
-  mode=$(stat -c '%a' "$directory" 2>/dev/null || true)
-  if [[ ! "$mode" =~ ^[0-7]{3,4}$ ]]; then mode=$(stat -f '%Lp' "$directory" 2>/dev/null || true); fi
+  mode=$(stat -L -c '%a' "$directory" 2>/dev/null || true)
+  if [[ ! "$mode" =~ ^[0-7]{3,4}$ ]]; then mode=$(stat -L -f '%Lp' "$directory" 2>/dev/null || true); fi
   [[ "$mode" =~ ^[0-7]{3,4}$ ]] || \
     fail "direct/archive installs require a private launcher directory; could not verify permissions on $directory"
   [[ "$mode" == 700 ]] || fail "direct/archive installs require a private launcher directory; $directory remained mode ${mode:-unknown}"
+}
+
+# An existing custom launcher directory keeps its permissions, but a launcher
+# that another account can replace, or a PATH directory where it can add other
+# programs, would run as this user. Refuse a directory that is not owned by
+# this user or root, or that group or others can write. The sticky bit does
+# not help: it stops deletion, not new files.
+assert_custom_launcher_directory_safe() {
+  local directory="$1" owner="" mode=""
+  # -L reads the directory a symlink points to, which is what PATH uses.
+  owner=$(stat -L -c '%u' "$directory" 2>/dev/null || stat -L -f '%u' "$directory" 2>/dev/null || true)
+  mode=$(stat -L -c '%a' "$directory" 2>/dev/null || true)
+  [[ "$mode" =~ ^[0-7]{3,4}$ ]] || mode=$(stat -L -f '%Lp' "$directory" 2>/dev/null || true)
+  [[ "$owner" =~ ^[0-9]+$ && "$mode" =~ ^[0-7]{3,4}$ ]] ||
+    fail "could not read the owner and permissions of CLAUDEX_BIN_DIR $directory"
+  if [[ "$owner" != "$(id -u)" && "$owner" != 0 ]]; then
+    fail "CLAUDEX_BIN_DIR $directory belongs to another account, which could replace the launcher; choose a directory you own"
+  fi
+  if (( (8#$mode & 8#022) != 0 )); then
+    fail "CLAUDEX_BIN_DIR $directory is writable by other accounts, which could replace the launcher; remove group and other write access or choose another directory"
+  fi
 }
 
 while (( $# > 0 )); do
@@ -282,9 +309,8 @@ install_codex() {
 # back; while any barrier exists no installer acquires the lock.
 install_lock_mtime() {
   local mtime=""
-  if stat -f '%m' "$1" >/dev/null 2>&1; then mtime=$(stat -f '%m' "$1")
-  else mtime=$(stat -c '%Y' "$1" 2>/dev/null || true)
-  fi
+  # GNU stat first: its -f mode reads a BSD format operand as another path.
+  mtime=$(stat -c '%Y' -- "$1" 2>/dev/null) || mtime=$(stat -f '%m' "$1" 2>/dev/null) || mtime=0
   [[ "$mtime" =~ ^[0-9]+$ ]] || mtime=0
   printf '%s\n' "$mtime"
 }
@@ -297,10 +323,8 @@ install_lock_age() {
 
 install_lock_directory_identity() {
   local identity=""
-  # GNU stat -f reports the filesystem and fails on the BSD format operand, so
-  # use its output only when it succeeds.
-  if identity=$(stat -f '%d:%i' "$1" 2>/dev/null); then :
-  else identity=$(stat -c '%d:%i' "$1" 2>/dev/null || true); fi
+  # GNU stat first: its -f mode reads a BSD format operand as another path.
+  identity=$(stat -c '%d:%i' -- "$1" 2>/dev/null) || identity=$(stat -f '%d:%i' "$1" 2>/dev/null) || identity=""
   [[ "$identity" =~ ^[0-9]+:[0-9]+$ ]] && printf '%s\n' "$identity"
   return 0
 }
@@ -796,10 +820,12 @@ if (( package_managed_install )); then
   # Package managers own their shim/package directories and must retain the
   # directory policy needed for atomic upgrades and link management.
   mkdir -p "$bin_dir"
-else
+elif [[ "$bin_dir" == "$default_bin_dir" ]] || (( ! bin_dir_preexisted )); then
   # A protected launcher file is still replaceable when its parent grants
   # broad write/DeleteChild access. Direct/archive installs own this directory.
   protect_private_launcher_directory "$bin_dir"
+else
+  assert_custom_launcher_directory_safe "$bin_dir"
 fi
 mkdir -p "$config_dir" "$managed_bin_dir" "$auth_dir"
 chmod 700 "$config_dir" "$managed_bin_dir" "$auth_dir"

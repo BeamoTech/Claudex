@@ -24,9 +24,14 @@ Run:
 claudex --login
 ```
 
-Claudex uses Codex's official ChatGPT sign in. If `codex login status` succeeds
-but no standard `auth.json` exists, `claudex --login` requests file backed
+Claudex uses Codex's official ChatGPT sign in. Claudex reads only the file
+backed Codex login, so a plain `codex login` that stores credentials in the OS
+keyring leaves Claudex logged out. `claudex --login` requests file backed
 credential storage. Claudex does not scrape the OS keyring.
+
+If Claudex reports that the Codex access token has expired and Codex could not
+refresh it, run `claudex --login`. Claudex asks Codex to refresh a token that
+expires within 48 hours and retries a failed refresh at most every 30 minutes.
 
 When a normal interactive Claudex launch detects that this session is missing,
 it explains the problem, opens Codex's official browser sign in once, and
@@ -43,10 +48,14 @@ directory. Noninteractive installations never start a browser login; run
 ## Model is not advertised
 
 A launch that stops with `does not advertise any requested model route` names
-the model IDs it asked for. Run `claudex --doctor`. The signed in account must advertise Astra, Sol, Terra,
-and Luna. ChatGPT Free accounts do not include GPT-6.3 Astra or GPT-6.2 Sol;
-start them with `claudex --luna` or set `CLAUDEX_MODEL=gpt-6-luna`. Sign into the intended Codex account, update Codex and Claudex, and try
-again. Claudex will not silently map an unavailable model to a different one.
+the model IDs it asked for. Run `claudex --doctor`. The signed in account must
+advertise Astra, Sol, Terra, and Luna. ChatGPT Free accounts do not include
+GPT-6.3 Astra or GPT-6.2 Sol; start them with `claudex --luna`, or add both
+`export CLAUDEX_MODEL=gpt-6-luna` and `export CLAUDEX_AUTO_MODE_MODEL=gpt-6-luna`
+to `~/.config/claudex/env` so the default session and auto mode both use Luna.
+Astraplan, Fableplan, and the `Sol (high)` agent still need Sol. Sign into the
+intended Codex account, update Codex and Claudex, and try again. Claudex will
+not silently map an unavailable model to a different one.
 
 Temporary provider outages and cooldowns are upstream conditions. Claudex
 bounds retries and agent concurrency to avoid turning them into retry storms.
@@ -128,8 +137,18 @@ it applies to. Background logs are in `~/.config/claudex/update/claudex`:
   did not install, and the previous files were put back. Run
   `claudex self-update --apply` to see the installer output.
 - **Package manager does not offer the release yet.** Homebrew and Scoop
-  publish a new release shortly after GitHub does. The current installation is
-  kept and the update is retried later.
+  publish a new release shortly after GitHub does. This is not counted as a
+  failure: the current installation is kept, `--status` shows the release as
+  waiting for the package manager, and the update is retried at the normal
+  interval. An error from the package manager itself is still a failure.
+- **Tap or bucket still fetches from the former BeamoINT owner.** The update
+  stops before running Homebrew or Scoop and prints the command that points
+  the tap or bucket at BeamoTech, as described in the
+  [package manager guide](package-managers.md#taps-and-buckets-added-before-the-beamotech-move).
+  Run it, then `claudex self-update --apply`.
+- **Update command timed out.** A package manager upgrade, the package setup
+  after it, or an archive install ran past its time limit and was stopped. The
+  installed release is kept and the update is retried later with backoff.
 - **WinGet is not a supported Claudex update channel.** Reinstall Claudex with
   the bootstrap installer from the [installation guide](installation.md).
 
@@ -142,14 +161,18 @@ An update installs the newly pinned compatibility service, but a service that an
 earlier release already started keeps serving open sessions until it stops.
 `claudex --doctor` reports the installed binary. To switch right away, close
 every Claudex session and stop the old service; the next `claudex` starts the
-pinned version.
+pinned version. These commands stop only the copy Claudex installed, so a
+CLIProxyAPI you run for something else keeps running. With a custom
+`CLAUDEX_CONFIG_DIR`, use that path instead.
 
 ```bash
-pkill -x cliproxyapi
+pkill -f "$HOME/.config/claudex/bin/cliproxyapi" || true
 ```
 
 ```powershell
-Get-Process -Name 'cliproxyapi*' -ErrorAction SilentlyContinue | Stop-Process
+Get-Process -Name 'cliproxyapi*' -ErrorAction SilentlyContinue |
+  Where-Object { $_.Path -like "$env:USERPROFILE\.config\claudex\*" } |
+  Stop-Process -Force
 ```
 
 ## `jq` is missing
@@ -214,13 +237,58 @@ This applies only to that process and does not change the machine wide policy.
 If organizational policy still blocks scripts, consult the machine
 administrator.
 
+Typing `claudex` in PowerShell runs `claudex.ps1`, which a `Restricted` or
+`AllSigned` execution policy blocks. The installer checks the policy a new
+terminal gets and prints a notice when it blocks the launcher. Either run
+`claudex.cmd`, which works in PowerShell and Command Prompt under any policy,
+or allow local scripts for your account:
+
+```powershell
+Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+```
+
+When Group Policy sets the policy, the per user setting has no effect, so use
+`claudex.cmd` or ask the administrator.
+
+## Arguments change when Claudex starts through claudex.cmd
+
+`claudex.cmd` passes its arguments to PowerShell through `cmd.exe`, which
+rewrites some of them before Claudex sees them:
+
+- `cmd.exe` expands `%NAME%` to the value of that environment variable, and a
+  value with spaces becomes several arguments;
+- a `^` outside double quotes is removed;
+- an `&`, `|`, `<`, or `>` outside double quotes ends the argument list and
+  starts another command;
+- an argument cannot contain a line break.
+
+PowerShell callers are not affected, because `claudex` there runs
+`claudex.ps1` directly. A program that needs exact arguments, such as a script
+that passes a multi line prompt or JSON, can start the PowerShell launcher
+itself instead of the batch file:
+
+```powershell
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.local\bin\claudex.ps1" --print "..."
+```
+
+Use `pwsh.exe` with the same arguments for PowerShell 7.
+
 ## Windows reports a missing Codex PowerShell shim
 
 The official Codex npm installation provides `codex.cmd` and `codex.ps1`
-together. Claudex does not run a batch shim by itself because Windows
-PowerShell 5.1 can change quoted Codex configuration arguments at that
-boundary. Rerun the documented Claudex installer so it repairs the official
-`@openai/codex` installation, then retry the command.
+together. The authentication and usage helpers do not run a batch shim by
+itself because Windows PowerShell 5.1 can change quoted Codex configuration
+arguments at that boundary. Rerun the documented Claudex installer so it
+repairs the official `@openai/codex` installation, then retry the command.
+
+The `claudex claude ...` and `claudex codex ...` routes, and managed sessions,
+read the target that an npm `claude.cmd` or `codex.cmd` shim names and start it
+through Node.js directly, so the harness receives the exact arguments on
+Windows PowerShell 5.1 and PowerShell 7. A Claude Code batch file that is not
+an npm shim runs through `cmd.exe`. Claudex then passes its own multi line
+instructions as a file, and stops with an error instead of passing an argument
+that contains a line break, because `cmd.exe` would drop every argument after
+it. Install Claude Code with its native installer or npm to avoid that limit.
 
 ## Still stuck
 

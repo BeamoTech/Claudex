@@ -13,10 +13,14 @@ fake provider commands so it never touches a developer's real sessions.
 | `codex-session*` | Authentication bridge |
 | `usage-limit*` | Detailed and cached quota reporting |
 | `statusline*` | Stable compact footer |
-| `preload.cjs` | Byte preserving Astraplan input alias and one shot interactive ChatGPT plan label |
+| `preload.cjs` | Byte preserving Astraplan input alias and one shot interactive ChatGPT plan label (ignored by Claude Code 2.1.339 and later; the launcher probes for it) |
+| `self-update`, `self-update.ps1` | Release check and lock guarded Claudex refresh |
+| `bootstrap.sh`, `bootstrap.ps1` | One command installers that fetch and verify the latest release |
+| `skill-bridge.cjs`, `skills/` | Existing skill compatibility, isolated plugin adapters, and bundled skills |
 | `settings.json`, `env.example` | Reproducible configuration templates |
-| `test.zsh`, `test.ps1`, `test.sh` | Isolated cross platform regressions |
-| `scripts/check-docs.mjs` | Community file and local documentation link validation |
+| `bin/`, `claudex-package.cmd` | Homebrew and Scoop entrypoint plus the package setup lock helper |
+| `test.zsh`, `test.ps1`, `test.sh`, `tests/` | Isolated cross platform suites plus targeted helper, lock, installer, and Node tests |
+| `scripts/` | Release builds, archive checks, preload checks, and documentation and workflow lint |
 | `.github` | CI and contribution templates |
 | `docs` | User and maintainer documentation |
 
@@ -34,7 +38,8 @@ fake provider commands so it never touches a developer's real sessions.
 
 ## Tests
 
-`./test.sh` executes `test.zsh` on macOS and Linux. The suite creates a
+`./test.sh` first runs the targeted regression scripts and Node tests under
+`tests/`, then executes `test.zsh` on macOS and Linux. That suite creates a
 temporary home, installs test doubles for Codex, Claude Code, curl, and
 CLIProxyAPI, and verifies launch arguments, state, auth, usage, rendering,
 updates, and installation.
@@ -102,7 +107,9 @@ offset, so:
   at the old offset, so any change to these shims would run fragments of the
   new file in every session open during the update. Put launcher changes in
   `claudex.ps1` or `bin/claudex-package.mjs` instead.
-  `tests/self-update-hardening.test.ps1` pins both shims.
+  `tests/self-update-hardening.test.ps1` pins both shims. The PowerShell
+  package entry `bin/claudex-package.ps1` is read whole before it runs, so it
+  can change; the same test checks that it passes arguments exactly.
 - Receipts keep a `BeamoINT/Claudex` repository spelling written before the move
   to BeamoTech, because the Windows updater in releases up to 1.6.4 rejects a
   receipt naming any other repository after it runs the new installer.
@@ -140,7 +147,8 @@ passes:
    isolated network free installation, and executes both native harness routes
    from the installed launcher;
 6. let the workflow create a private draft, attach and re download the exact
-   three verified assets, and only then publish it and mark it latest;
+   three verified assets, and only then publish it, marking it latest unless
+   a newer release is already latest;
 7. verify the latest release link and the automatically triggered live website
    installer matrix.
 
@@ -148,7 +156,9 @@ A failed test, build, or upload leaves no public release. An interrupted upload
 may leave a private draft; manually dispatch `release-assets.yml` with the same
 annotated tag to resume it. A retry accepts only missing assets or existing
 assets with identical SHA-256 digests. It refuses unexpected or mismatched
-draft assets and never changes an already published release.
+draft assets and never changes an already published release. The repository
+has GitHub immutable releases enabled since 1.7.1, so a published release's
+tag and assets cannot be replaced afterward.
 
 For a package manager release, also:
 
