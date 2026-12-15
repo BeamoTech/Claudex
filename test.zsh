@@ -1574,9 +1574,15 @@ mkdir -p "$long_project"
 long_resume_output=$(cd "$long_project" && FAKE_CLAUDE_RESUME=1 FAKE_PREFIX_SIBLING_RESUME=1 \
   CLAUDEX_TEST_TTY_OUTPUT=1 run_wrapper)
 [[ "$long_resume_output" == *$'Resume this session with Claudex:\nclaudex --resume 123e4567-e89b-12d3-a456-426614174000'* ]]
-long_project_dirs=(${(f)"$(find "$tmp/home" -type d -name '*llllllllll*' 2>/dev/null)"})
-(( ${#long_project_dirs} == 2 ))
-for long_project_dir in "${long_project_dirs[@]}"; do (( ${#${long_project_dir:t}} > 201 )); done
+long_project_dirs=()
+while IFS= read -r long_project_dir; do
+  [[ -z "$long_project_dir" ]] || long_project_dirs+=("$long_project_dir")
+done < <(find "$tmp/home" -type d -name '*llllllllll*' 2>/dev/null)
+(( ${#long_project_dirs[@]} == 2 ))
+for long_project_dir in "${long_project_dirs[@]}"; do
+  long_project_name=${long_project_dir##*/}
+  (( ${#long_project_name} > 201 ))
+done
 background_footer_output=$(FAKE_CLAUDE_RESUME=1 CLAUDEX_TEST_TTY_OUTPUT=1 \
   CLAUDEX_SKIP_AUTH_WATCHER=1 CLAUDEX_SKIP_PROXY_WATCHER=1 run_wrapper --bg)
 [[ "$background_footer_output" != *'Resume this session with Claudex:'* ]]
