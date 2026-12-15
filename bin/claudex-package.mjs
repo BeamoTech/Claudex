@@ -307,6 +307,12 @@ async function runInstaller(login) {
     CLAUDEX_BIN_DIR: binDir,
     CLAUDEX_INSTALL_METHOD: installMethod,
     CLAUDEX_PACKAGE_ROOT: packageRoot,
+    // Setup runs on the first launch after every package upgrade, often
+    // offline. Like archive self updates, it must not depend on the live
+    // network doctor: a failure there would block every launch, including
+    // --version and native mode, and never record setup as complete. The
+    // launcher starts and checks the compatibility service when it is used.
+    CLAUDEX_SKIP_SERVICE_START: '1',
   };
   let status;
   if (isWindows) {

@@ -46,6 +46,21 @@ function Write-Failure([string] $Message) {
     [Console]::Error.WriteLine("claudex self-update: $Message")
 }
 
+# GITHUB_TOKEN raises the API quota. The same characters are refused as on
+# Unix, where curl config quoting gives a quote or backslash a meaning and a
+# line break would end the header.
+$script:GitHubToken = [string] $env:GITHUB_TOKEN
+if ($script:GitHubToken -match '["\\\r\n]') {
+    $script:GitHubToken = ''
+    if (-not $script:IsBackground) { Write-Failure 'GITHUB_TOKEN contains a quote, backslash or line break; checking without it' }
+}
+
+# The credential goes only to api.github.com, never to a release object host.
+function Get-AuthorizationHeader([Uri] $Uri) {
+    if ($script:GitHubToken -and $Uri.Host -eq 'api.github.com') { return "Bearer $($script:GitHubToken)" }
+    return $null
+}
+
 function Write-Notice([string] $Message) {
     if (-not $script:IsBackground) { [Console]::WriteLine($Message) }
 }
@@ -559,7 +574,8 @@ function Receive-HttpsFile(
     if ($env:CLAUDEX_TEST_MODE -eq '1' -and $env:CLAUDEX_TEST_UPDATE_FIXTURE_DIR) {
         Assert-AllowedUri $Uri
         if ($env:CLAUDEX_TEST_UPDATE_REQUEST_LOG) {
-            [IO.File]::AppendAllText($env:CLAUDEX_TEST_UPDATE_REQUEST_LOG, "$($Uri.AbsoluteUri)`n", $script:Utf8)
+            $authorized = if (Get-AuthorizationHeader $Uri) { 'authorized ' } else { '' }
+            [IO.File]::AppendAllText($env:CLAUDEX_TEST_UPDATE_REQUEST_LOG, "$authorized$($Uri.AbsoluteUri)`n", $script:Utf8)
         }
         if ($env:CLAUDEX_TEST_UPDATE_OFFLINE -eq '1') { throw 'No such host is known.' }
         if ($Uri.Host -eq 'api.github.com' -and $env:CLAUDEX_TEST_UPDATE_API_STATUS) {
@@ -588,9 +604,8 @@ function Receive-HttpsFile(
         [void]$request.Headers.TryAddWithoutValidation('User-Agent', 'Claudex-Self-Updater/1')
         [void]$request.Headers.TryAddWithoutValidation('Accept', $Accept)
         # Never forward an API credential to a release-object redirect host.
-        if ($env:GITHUB_TOKEN -and $current.Host -eq 'api.github.com') {
-            [void]$request.Headers.TryAddWithoutValidation('Authorization', "Bearer $($env:GITHUB_TOKEN)")
-        }
+        $authorization = Get-AuthorizationHeader $current
+        if ($authorization) { [void]$request.Headers.TryAddWithoutValidation('Authorization', $authorization) }
         $response = $null
         try {
             $response = $client.SendAsync($request, [Net.Http.HttpCompletionOption]::ResponseHeadersRead, $cancellation.Token).GetAwaiter().GetResult()
@@ -760,25 +775,26 @@ function Get-LatestRelease {
     $version = ConvertTo-StableVersion $tag 'latest release tag'
     $zipName = "claudex-$($version.Text)-windows.zip"
     $requiredNames = @($zipName, 'SHA256SUMS')
-    $assetMap = @{}
+    $seenNames = @{}
     foreach ($asset in @($release.assets)) {
         $name = [string]$asset.name
         if ($name -in $requiredNames) {
-            if ($assetMap.ContainsKey($name)) { throw "release contains duplicate asset: $name" }
-            $assetUri = [Uri]([string]$asset.url)
-            Assert-AllowedUri $assetUri
-            if ($assetUri.Host -ne 'api.github.com') { throw "release asset API URL has an unexpected host: $assetUri" }
-            $assetMap[$name] = $assetUri
+            if ($seenNames.ContainsKey($name)) { throw "release contains duplicate asset: $name" }
+            $seenNames[$name] = $true
         }
     }
     foreach ($name in $requiredNames) {
-        if (-not $assetMap.ContainsKey($name)) { throw "release is missing required asset: $name" }
+        if (-not $seenNames.ContainsKey($name)) { throw "release is missing required asset: $name" }
     }
+    # Download through the public release URLs, as Unix does. API asset URLs
+    # spend the rate limited API quota on every download. Every hop is still
+    # checked against the allowlist and the archive against SHA256SUMS.
+    $base = "https://github.com/$($script:Repository)/releases/download/v$($version.Text)/"
     return [pscustomobject]@{
         Version = $version
         ZipName = $zipName
-        ZipUri = $assetMap[$zipName]
-        ChecksumsUri = $assetMap['SHA256SUMS']
+        ZipUri = [Uri]($base + $zipName)
+        ChecksumsUri = [Uri]($base + 'SHA256SUMS')
         PublishedAt = [string]$release.published_at
     }
 }
@@ -795,8 +811,7 @@ function New-State($OldState, [hashtable] $Changes) {
 # A failed release stays recorded while it and the latest release are newer
 # than the installed version, so the launcher can still report it after a
 # later check; otherwise it is settled.
-function Record-CheckSuccess($State, $CurrentVersion, $Release) {
-    $now = Get-UnixTime
+function Get-UpdateInterval {
     $interval = 86400
     if ($env:CLAUDEX_UPDATE_INTERVAL_SECONDS) {
         $parsed = 0
@@ -804,6 +819,20 @@ function Record-CheckSuccess($State, $CurrentVersion, $Release) {
             throw 'CLAUDEX_UPDATE_INTERVAL_SECONDS must be from 3600 to 2592000'
         }
         $interval = $parsed
+    }
+    return $interval
+}
+
+# pendingVersion names a release the package manager did not offer yet. It
+# is kept while that release is still the newest one and retried at the
+# normal interval instead of at every launch.
+function Record-CheckSuccess($State, $CurrentVersion, $Release, [string] $PendingVersion = '') {
+    $now = Get-UnixTime
+    $interval = Get-UpdateInterval
+    $pending = $PendingVersion
+    if (-not $pending -and (Compare-StableVersion $Release.Version $CurrentVersion) -gt 0 -and
+            [string](Get-PropertyValue $State @('pendingVersion')) -ceq $Release.Version.Text) {
+        $pending = $Release.Version.Text
     }
     $changes = @{
         schemaVersion = 1
@@ -813,6 +842,7 @@ function Record-CheckSuccess($State, $CurrentVersion, $Release) {
         nextCheckAt = $now + $interval
         consecutiveFailures = 0
         lastError = $null
+        pendingVersion = $(if ($pending) { $pending } else { $null })
     }
     $keepFailed = $false
     $failedText = [string] (Get-PropertyValue $State @('lastFailedVersion'))
@@ -855,12 +885,39 @@ function Record-CheckFailure($State, [string] $Message, [string] $FailedVersion 
     Write-JsonAtomic $script:StatePath (New-State $State $changes)
 }
 
-function Test-BackgroundCheckDeferred($State) {
+function Test-BackgroundCheckDeferred($State, [switch] $ApplyMode) {
     if (-not $script:IsBackground -or $null -eq $State) { return $false }
-    $nextProperty = $State.PSObject.Properties['nextCheckAt']
-    if ($null -eq $nextProperty) { return $false }
-    [long]$next = 0
-    return [long]::TryParse([string]$nextProperty.Value, [ref]$next) -and $next -gt (Get-UnixTime)
+    $now = Get-UnixTime
+    [long]$failures = 0
+    $failureProperty = $State.PSObject.Properties['consecutiveFailures']
+    if ($null -ne $failureProperty) { [void][long]::TryParse([string]$failureProperty.Value, [ref]$failures) }
+    if ($failures -gt 0) {
+        # After a failure the backoff deadline alone decides the retry.
+        $nextProperty = $State.PSObject.Properties['nextCheckAt']
+        if ($null -eq $nextProperty) { return $false }
+        [long]$next = 0
+        return [long]::TryParse([string]$nextProperty.Value, [ref]$next) -and $next -gt $now
+    }
+    if ($ApplyMode) {
+        # A newer release that a notify mode check recorded is installed at
+        # once after switching to on, unless the package manager did not
+        # offer it yet.
+        $known = [string](Get-PropertyValue $State @('latestVersion'))
+        $pending = [string](Get-PropertyValue $State @('pendingVersion'))
+        if ($known -and $known -cne $pending) {
+            try {
+                $installed = Get-InstalledVersion (Get-Receipt)
+                if ((Compare-StableVersion (ConvertTo-StableVersion $known 'recorded release') $installed) -gt 0) { return $false }
+            } catch { }
+        }
+    }
+    # Otherwise the current interval counts from the last check, so a
+    # shortened CLAUDEX_UPDATE_INTERVAL_SECONDS applies without waiting out a
+    # stored next check time.
+    $lastProperty = $State.PSObject.Properties['lastCheckAt']
+    [long]$last = 0
+    if ($null -eq $lastProperty -or -not [long]::TryParse([string]$lastProperty.Value, [ref]$last)) { return $false }
+    return ($now - $last) -lt (Get-UpdateInterval)
 }
 
 function Get-ExpectedChecksum([string] $ChecksumPath, [string] $AssetName) {
@@ -1043,18 +1100,69 @@ function Get-ManagerPackage($Receipt, [string] $Default) {
     return $candidate
 }
 
+# A tap or bucket added before the move to BeamoTech may still fetch from the
+# former BeamoINT owner, a GitHub name the project no longer controls. Refuse
+# to update through it and name the documented repair, as on Unix.
+function Get-GitOriginUrl([string] $Directory) {
+    $git = Get-NativeCommand @('git')
+    if (-not $git -or -not (Test-Path -LiteralPath $Directory -PathType Container)) { return '' }
+    try { return [string](Invoke-BoundedProcess $git @('-C', $Directory, 'config', '--get', 'remote.origin.url') 60 -CaptureOutput) }
+    catch { return '' }
+}
+
+function Test-LegacyOrigin([string] $Url) {
+    return $Url -match '(?i)github\.com[/:]beamoint/'
+}
+
+function Assert-HomebrewTapsTrusted([string] $Brew) {
+    $taps = ''
+    try { $taps = [string](Invoke-BoundedProcess $Brew @('tap') 60 -CaptureOutput) } catch { $taps = '' }
+    foreach ($tap in @($taps -split '\s+' | Where-Object { $_ -in @('beamotech/tap', 'beamoint/tap') })) {
+        $directory = ''
+        try { $directory = [string](Invoke-BoundedProcess $Brew @('--repo', $tap) 60 -CaptureOutput) } catch { $directory = '' }
+        $origin = if ($directory) { Get-GitOriginUrl $directory } else { '' }
+        if (-not $origin -and $tap -eq 'beamoint/tap') {
+            throw 'could not read the remote of the Homebrew tap beamoint/tap, which may still point at the former BeamoINT owner. Run: brew tap --custom-remote beamoint/tap https://github.com/BeamoTech/homebrew-tap'
+        }
+        if (Test-LegacyOrigin $origin) {
+            throw "the Homebrew tap $tap still fetches from the former BeamoINT owner, which the project no longer controls. Run: brew tap --custom-remote $tap https://github.com/BeamoTech/homebrew-tap"
+        }
+    }
+}
+
+function Assert-ScoopBucketsTrusted {
+    $scoopRoot = if ($env:SCOOP) { $env:SCOOP } else { Join-Path $env:USERPROFILE 'scoop' }
+    $buckets = Join-Path $scoopRoot 'buckets'
+    if (-not (Test-Path -LiteralPath $buckets -PathType Container)) { return }
+    foreach ($bucket in @(Get-ChildItem -LiteralPath $buckets -Directory -Force -ErrorAction SilentlyContinue)) {
+        $origin = Get-GitOriginUrl $bucket.FullName
+        if (-not $origin -and $bucket.Name -ieq 'beamoint') {
+            throw "could not read the remote of the Scoop bucket $($bucket.Name), which may still point at the former BeamoINT owner. Run: git -C `"$($bucket.FullName)`" remote set-url origin https://github.com/BeamoTech/scoop-bucket"
+        }
+        if (Test-LegacyOrigin $origin) {
+            throw "the Scoop bucket $($bucket.Name) still fetches from the former BeamoINT owner, which the project no longer controls. Run: git -C `"$($bucket.FullName)`" remote set-url origin https://github.com/BeamoTech/scoop-bucket"
+        }
+    }
+}
+
+# Returns the manager name when the manager does not offer the release yet,
+# which is recorded as pending rather than as a failed update.
 function Invoke-ManagerUpdate([string] $Manager, $Receipt, $Release) {
     switch ($Manager) {
         'homebrew' {
+            $managerName = 'Homebrew'
             $command = Get-NativeCommand @('brew.exe', 'brew')
             if (-not $command) { throw 'Homebrew-managed install cannot update because brew is not in PATH' }
+            Assert-HomebrewTapsTrusted $command
             $formula = Get-ManagerPackage $Receipt 'beamotech/tap/claudex'
             Invoke-BoundedProcess $command @('upgrade', $formula) 900
         }
         'scoop' {
+            $managerName = 'Scoop'
             $command = Get-NativeCommand @('scoop.cmd', 'scoop.exe', 'scoop')
             $scriptCommand = if (-not $command) { Get-PowerShellScriptCommand 'scoop' } else { $null }
             if (-not $command -and -not $scriptCommand) { throw 'Scoop-managed install cannot update because scoop is not in PATH' }
+            Assert-ScoopBucketsTrusted
             $package = Get-ManagerPackage $Receipt 'claudex'
             if ($command) { Invoke-BoundedProcess $command @('update', $package) 900 }
             else { Invoke-PackageWrapper $scriptCommand @('update', $package) }
@@ -1069,8 +1177,12 @@ function Invoke-ManagerUpdate([string] $Manager, $Receipt, $Release) {
     $wrapper = Find-ManagerWrapper $Receipt
     $installedText = Invoke-PackageWrapper $wrapper @('--package-version') -CaptureOutput
     $installedPackageVersion = ConvertTo-StableVersion $installedText 'package-manager wrapper version'
-    if ((Compare-StableVersion $installedPackageVersion $Release.Version) -ne 0) {
-        throw "package manager does not offer Claudex $($Release.Version.Text) yet (it has $($installedPackageVersion.Text)); current managed installation was retained and the update will be retried"
+    $packageComparison = Compare-StableVersion $installedPackageVersion $Release.Version
+    # Between a GitHub release and the tap or bucket update the manager has
+    # nothing newer to install; only that case is pending.
+    if ($packageComparison -lt 0) { return $managerName }
+    if ($packageComparison -ne 0) {
+        throw "package manager reported Claudex $($installedPackageVersion.Text) instead of $($Release.Version.Text); current managed installation was retained"
     }
     Invoke-PackageWrapper $wrapper @('--package-setup')
     $updatedReceipt = Get-Receipt
@@ -1230,7 +1342,7 @@ function Invoke-Apply {
     try {
         $state = $null
         try { $state = Read-JsonFile $script:StatePath } catch { $state = $null }
-        if (Test-BackgroundCheckDeferred $state) { return }
+        if (Test-BackgroundCheckDeferred $state -ApplyMode) { return }
         $applyingVersion = ''
         try {
             $receipt = Get-Receipt
@@ -1245,7 +1357,12 @@ function Invoke-Apply {
             $applyingVersion = $release.Version.Text
             $manager = Get-ReceiptManager $receipt
             if ($manager -in @('homebrew', 'scoop', 'winget')) {
-                Invoke-ManagerUpdate $manager $receipt $release
+                $pendingManager = Invoke-ManagerUpdate $manager $receipt $release
+                if ($pendingManager) {
+                    Record-CheckSuccess $state $current $release $release.Version.Text
+                    Write-Notice "$pendingManager does not offer Claudex $($release.Version.Text) yet; Claudex $($current.Text) stays installed and the update will be retried."
+                    return
+                }
             } else {
                 Invoke-ArchiveUpdate $receipt $release
             }
@@ -1283,6 +1400,8 @@ function Show-Status {
     [Console]::WriteLine("Install method: $manager")
     [Console]::WriteLine("Latest known version: $(if ($latest) { $latest } else { 'unknown' })")
     if ($applied) { [Console]::WriteLine("Last applied: $applied") }
+    $pending = Get-PropertyValue $state @('pendingVersion')
+    if ($pending -and $pending -eq $latest) { [Console]::WriteLine("Waiting for the package manager to offer: $pending") }
     [Console]::WriteLine("Last checked: $(if ($lastCheck) { Format-UnixTime $lastCheck } else { 'never' })")
     [Console]::WriteLine("Next check: $(if ($nextCheck) { Format-UnixTime $nextCheck } else { 'now' })")
     if ($failed -and $failedError) { [Console]::WriteLine("Last update error ($failed): $failedError") }

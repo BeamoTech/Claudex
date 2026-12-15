@@ -111,7 +111,7 @@ function New-ZipFixture([string] $Version, [string] $InstallerBody) {
 
 $savedEnvironment = @{}
 foreach ($name in @('CLAUDEX_CONFIG_DIR', 'CLAUDEX_TEST_MODE', 'CLAUDEX_TEST_UPDATE_FIXTURE_DIR', 'CLAUDEX_TEST_UPDATE_REQUEST_LOG',
-        'CLAUDEX_UPDATE_BACKGROUND', 'CLAUDEX_UPDATE_INTERVAL_SECONDS', 'PATH', 'GITHUB_TOKEN')) {
+        'CLAUDEX_UPDATE_BACKGROUND', 'CLAUDEX_UPDATE_INTERVAL_SECONDS', 'PATH', 'GITHUB_TOKEN', 'SCOOP')) {
     $savedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
 }
 try {
@@ -122,9 +122,33 @@ try {
     $env:CLAUDEX_TEST_UPDATE_REQUEST_LOG = $requestLog
     Remove-Item Env:CLAUDEX_UPDATE_BACKGROUND, Env:CLAUDEX_UPDATE_INTERVAL_SECONDS, Env:GITHUB_TOKEN -ErrorAction SilentlyContinue
     $env:PATH = "$fakeBin$([IO.Path]::PathSeparator)$env:PATH"
+    # Never scan the real Scoop buckets of the account running the tests.
+    $env:SCOOP = Join-Path $temporary 'scoop'
     $scoopLog = Join-Path $temporary 'scoop.log'
     $wingetLog = Join-Path $temporary 'winget.log'
-    [IO.File]::WriteAllText((Join-Path $fakeBin 'scoop.cmd'), "@echo off`r`necho %*>>`"$scoopLog`"`r`nexit /b 1`r`n", $utf8)
+    [IO.File]::WriteAllText((Join-Path $fakeBin 'scoop.cmd'), "@echo off`r`necho %*>>`"$scoopLog`"`r`nif defined FAKE_SCOOP_EXIT exit /b %FAKE_SCOOP_EXIT%`r`nexit /b 1`r`n", $utf8)
+    $brewLog = Join-Path $temporary 'brew.log'
+    $tapRoot = Join-Path $temporary 'taps'
+    [IO.File]::WriteAllText((Join-Path $fakeBin 'brew.cmd'), (@(
+        '@echo off',
+        'if not "%~1"=="tap" goto :not_tap',
+        'if defined FAKE_BREW_TAPS echo %FAKE_BREW_TAPS%',
+        'exit /b 0',
+        ':not_tap',
+        "if `"%~1`"==`"--repo`" (echo $tapRoot\beamoint-tap& exit /b 0)",
+        "echo %*>>`"$brewLog`"",
+        'exit /b 0') -join "`r`n") + "`r`n", $utf8)
+    # Only `git -C DIR config --get remote.origin.url` is modeled.
+    [IO.File]::WriteAllText((Join-Path $fakeBin 'git.cmd'), (@(
+        '@echo off',
+        'if not "%~1"=="-C" exit /b 2',
+        'if not exist "%~2\origin-url" exit /b 1',
+        'type "%~2\origin-url"') -join "`r`n") + "`r`n", $utf8)
+    # The package manager's public wrapper reports the packaged release.
+    [IO.File]::WriteAllText((Join-Path $fakeBin 'claudex.cmd'), (@(
+        '@echo off',
+        'if "%~1"=="--package-version" (echo %FAKE_PACKAGE_VERSION%& exit /b 0)',
+        'exit /b 2') -join "`r`n") + "`r`n", $utf8)
     [IO.File]::WriteAllText((Join-Path $fakeBin 'winget.cmd'), "@echo off`r`necho %*>>`"$wingetLog`"`r`nexit /b 0`r`n", $utf8)
 
     Write-Receipt '1.3.1' 'archive'
@@ -348,6 +372,130 @@ Remove-Item Env:CLAUDEX_CONFIG_DIR -ErrorAction SilentlyContinue
     foreach ($shim in $pinnedShims.Keys) {
         $actual = [IO.File]::ReadAllText((Join-Path $root $shim)).Replace("`r`n", "`n")
         Assert-True ($actual -ceq $pinnedShims[$shim]) "$shim changed; see docs/development.md before changing a command shim"
+    }
+
+    # 12. GITHUB_TOKEN reaches only api.github.com, and release assets are
+    #     downloaded through the public release URLs, not API asset URLs.
+    Reset-State
+    Write-Receipt '1.3.1' 'archive'
+    $null = New-ZipFixture '1.3.2' "exit 3`n"
+    Remove-Item -LiteralPath $requestLog -Force -ErrorAction SilentlyContinue
+    [void] (Invoke-Helper '-Apply' @{ GITHUB_TOKEN = 'ghp_hardeningTOKEN0123456789' })
+    $requests = Get-Requests
+    Assert-True ($requests -contains 'authorized https://api.github.com/repos/BeamoTech/Claudex/releases/latest') "token was not sent to the API: $($requests -join ', ')"
+    Assert-True (@($requests | Where-Object { $_.StartsWith('authorized ') }).Count -eq 1) "token was sent beyond the API: $($requests -join ', ')"
+    Assert-True ($requests -contains 'https://github.com/BeamoTech/Claudex/releases/download/v1.3.2/claudex-1.3.2-windows.zip' -and
+        $requests -contains 'https://github.com/BeamoTech/Claudex/releases/download/v1.3.2/SHA256SUMS') "assets were not downloaded from releases/download: $($requests -join ', ')"
+    Assert-True (-not @($requests | Where-Object { $_.Contains('/assets/') })) "an API asset URL was used: $($requests -join ', ')"
+    foreach ($unsafeToken in @('abc"def', 'abc\def', "abc`ndef")) {
+        Reset-State
+        Remove-Item -LiteralPath $requestLog -Force -ErrorAction SilentlyContinue
+        $unsafe = Invoke-Helper '-Check' @{ GITHUB_TOKEN = $unsafeToken }
+        Assert-True ($unsafe.ExitCode -eq 0 -and $unsafe.Output.Contains('GITHUB_TOKEN contains a quote, backslash or line break')) "unusable token: $($unsafe.Output)"
+        Assert-True (-not @(Get-Requests | Where-Object { $_.StartsWith('authorized ') })) 'an unusable GITHUB_TOKEN was sent'
+    }
+
+    # 13. The failure backoff starts at one hour plus up to five minutes of
+    #     jitter, as on Unix.
+    Reset-State
+    [void] (Invoke-Helper '-Check' @{ CLAUDEX_TEST_UPDATE_OFFLINE = '1' })
+    $firstDelay = [long](Get-StateValue 'nextCheckAt') - [long](Get-StateValue 'lastCheckAt')
+    Assert-True ($firstDelay -ge 3600 -and $firstDelay -le 3900) "first failure backoff is ${firstDelay}s"
+
+    # 14. Switching from notify to on applies a release a notify check found at
+    #     the next launch, and a shortened interval is honored.
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    Reset-State
+    Write-Json (Join-Path $update 'state.json') ([ordered]@{ schemaVersion = 1; currentVersion = '1.3.1'; latestVersion = '1.3.2'
+        lastCheckAt = $now; nextCheckAt = $now + 86400; consecutiveFailures = 0 })
+    Remove-Item -LiteralPath $requestLog -Force -ErrorAction SilentlyContinue
+    [void] (Invoke-Helper '-Check' @{ CLAUDEX_UPDATE_BACKGROUND = '1' })
+    Assert-True (@(Get-Requests).Count -eq 0) 'a background check ran before its interval'
+    [void] (Invoke-Helper '-Apply' @{ CLAUDEX_UPDATE_BACKGROUND = '1' })
+    Assert-True ((Get-Requests) -contains 'https://api.github.com/repos/BeamoTech/Claudex/releases/latest') 'switching from notify to on waited for the next interval'
+    Reset-State
+    Write-Json (Join-Path $update 'state.json') ([ordered]@{ schemaVersion = 1; currentVersion = '1.3.1'; latestVersion = '1.3.1'
+        lastCheckAt = $now - 4000; nextCheckAt = $now + 82400; consecutiveFailures = 0 })
+    Remove-Item -LiteralPath $requestLog -Force -ErrorAction SilentlyContinue
+    [void] (Invoke-Helper '-Check' @{ CLAUDEX_UPDATE_BACKGROUND = '1'; CLAUDEX_UPDATE_INTERVAL_SECONDS = '3600' })
+    Assert-True (@(Get-Requests).Count -gt 0) 'a shortened CLAUDEX_UPDATE_INTERVAL_SECONDS was not honored'
+
+    # 15. A tap or bucket that still fetches from the former BeamoINT owner is
+    #     refused with the documented repair; a repaired one keeps working.
+    $scoopRoot = Join-Path $temporary 'scoop'
+    $legacyBucket = Join-Path $scoopRoot 'buckets\beamoint'
+    [IO.Directory]::CreateDirectory($legacyBucket) | Out-Null
+    [IO.Directory]::CreateDirectory((Join-Path $tapRoot 'beamoint-tap')) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $legacyBucket 'origin-url'), "https://github.com/BeamoINT/scoop-bucket`n", $utf8)
+    Reset-State
+    Write-Receipt '1.3.1' 'scoop'
+    Remove-Item -LiteralPath $scoopLog -Force -ErrorAction SilentlyContinue
+    $legacy = Invoke-Helper '-Apply' @{ SCOOP = $scoopRoot }
+    Assert-True ($legacy.ExitCode -eq 1 -and $legacy.Output.Contains("remote set-url origin https://github.com/BeamoTech/scoop-bucket")) "BeamoINT bucket: $($legacy.Output)"
+    Assert-True (-not (Test-Path -LiteralPath $scoopLog)) 'scoop update ran with a BeamoINT bucket'
+    Assert-True ((Get-StateValue 'lastFailedError').Contains('former BeamoINT owner')) 'a BeamoINT bucket failure was not recorded'
+    [IO.File]::WriteAllText((Join-Path $legacyBucket 'origin-url'), "https://github.com/BeamoTech/scoop-bucket`n", $utf8)
+    Reset-State
+    [void] (Invoke-Helper '-Apply' @{ SCOOP = $scoopRoot })
+    Assert-True (Test-Path -LiteralPath $scoopLog) 'a repaired Scoop bucket was not updated'
+    [IO.File]::WriteAllText((Join-Path $tapRoot 'beamoint-tap\origin-url'), "https://github.com/BeamoINT/homebrew-tap`n", $utf8)
+    Reset-State
+    Write-Receipt '1.3.1' 'homebrew'
+    Remove-Item -LiteralPath $brewLog -Force -ErrorAction SilentlyContinue
+    $legacyTap = Invoke-Helper '-Apply' @{ FAKE_BREW_TAPS = 'homebrew/core beamoint/tap' }
+    Assert-True ($legacyTap.ExitCode -eq 1 -and $legacyTap.Output.Contains('brew tap --custom-remote beamoint/tap https://github.com/BeamoTech/homebrew-tap')) "BeamoINT tap: $($legacyTap.Output)"
+    Assert-True (-not (Test-Path -LiteralPath $brewLog)) 'brew upgrade ran through a BeamoINT tap'
+
+    # 16. A package manager that has not published the release yet leaves it
+    #     pending: no failure, and no retry before the interval.
+    Reset-State
+    Write-Receipt '1.3.1' 'scoop'
+    $lag = Invoke-Helper '-Apply' @{ SCOOP = $scoopRoot; FAKE_SCOOP_EXIT = '0'; FAKE_PACKAGE_VERSION = '1.3.1' }
+    Assert-True ($lag.ExitCode -eq 0 -and $lag.Output.Contains('Scoop does not offer Claudex 1.3.2 yet')) "package manager lag: $($lag.Output)"
+    Assert-True (-not (Get-StateValue 'lastFailedVersion') -and (Get-StateValue 'consecutiveFailures') -eq '0' -and
+        (Get-StateValue 'pendingVersion') -eq '1.3.2') "package manager lag was recorded as a failure: $((Get-State) | ConvertTo-Json -Compress)"
+    Assert-True ((Invoke-Helper '-Status').Output.Contains('Waiting for the package manager to offer: 1.3.2')) 'status does not show the pending release'
+    Remove-Item -LiteralPath $requestLog -Force -ErrorAction SilentlyContinue
+    [void] (Invoke-Helper '-Apply' @{ SCOOP = $scoopRoot; FAKE_SCOOP_EXIT = '0'; FAKE_PACKAGE_VERSION = '1.3.1'; CLAUDEX_UPDATE_BACKGROUND = '1' })
+    Assert-True (@(Get-Requests).Count -eq 0) 'a pending release was retried before the interval'
+    Reset-State
+    $badWrapper = Invoke-Helper '-Apply' @{ SCOOP = $scoopRoot; FAKE_SCOOP_EXIT = '0'; FAKE_PACKAGE_VERSION = 'unknown' }
+    Assert-True ($badWrapper.ExitCode -eq 1 -and (Get-StateValue 'lastFailedVersion') -eq '1.3.2') "a failing package wrapper was treated as lag: $($badWrapper.Output)"
+    Write-Receipt '1.3.1' 'archive'
+
+    # 17. The PowerShell package entry point passes every argument to Node
+    #     exactly, with no cmd.exe expansion or command injection, and returns
+    #     its exit code, in Windows PowerShell and in PowerShell 7.
+    $packageRoot = Join-Path $temporary 'package-entry'
+    [IO.Directory]::CreateDirectory((Join-Path $packageRoot 'bin')) | Out-Null
+    Copy-Item -LiteralPath (Join-Path $root 'bin\claudex-package.ps1') -Destination (Join-Path $packageRoot 'bin\claudex-package.ps1')
+    [IO.File]::WriteAllText((Join-Path $packageRoot 'bin\claudex-package.mjs'),
+        "import { writeFileSync } from 'node:fs';`nwriteFileSync(process.env.CLAUDEX_TEST_ARGV_FILE, JSON.stringify(process.argv.slice(2)));`nprocess.exit(7);`n", $utf8)
+    $nonAscii = "na$([char]0x00EF)ve $([char]0x65E5)$([char]0x672C) caf$([char]0x00E9)"
+    $expectedArguments = @('100%OS%', '%PATH%', 'a & echo injected & b', '" & echo injected & "', 'say "hi" now', 'with space',
+        'trailing\', 'C:\dir with space\', '', 'pipe | and <redirect>', '^caret', $nonAscii, '--flag=x y', '-Login')
+    $argumentFile = Join-Path $temporary 'package-entry-arguments.json'
+    [IO.File]::WriteAllText($argumentFile, (ConvertTo-Json -InputObject $expectedArguments -Compress), $utf8)
+    $driver = Join-Path $temporary 'package-entry-driver.ps1'
+    # Windows PowerShell reads a script without a byte order mark as ANSI.
+    [IO.File]::WriteAllText($driver, (@(
+        "`$testArguments = [string[]] ([IO.File]::ReadAllText('$argumentFile', [Text.Encoding]::UTF8) | ConvertFrom-Json)",
+        "& '$(Join-Path $packageRoot 'bin\claudex-package.ps1')' @testArguments",
+        'exit $LASTEXITCODE') -join "`r`n") + "`r`n", (New-Object Text.UTF8Encoding($true)))
+    $entryShells = @((Get-Command powershell.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1),
+        (Get-Command pwsh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1)) | Where-Object { $_ }
+    foreach ($entryShell in $entryShells) {
+        $observedFile = Join-Path $temporary "package-entry-$($entryShell.Name).json"
+        $env:CLAUDEX_TEST_ARGV_FILE = $observedFile
+        try {
+            $null = & $entryShell.Source -NoLogo -NoProfile -ExecutionPolicy Bypass -File $driver 2>&1
+            $entryExit = $LASTEXITCODE
+        } finally { Remove-Item Env:CLAUDEX_TEST_ARGV_FILE -ErrorAction SilentlyContinue; $global:LASTEXITCODE = 0 }
+        Assert-True ($entryExit -eq 7) "$($entryShell.Name) package entry exit code was $entryExit"
+        $observed = if (Test-Path -LiteralPath $observedFile) { [string[]] ([IO.File]::ReadAllText($observedFile, [Text.Encoding]::UTF8) | ConvertFrom-Json) } else { [string[]] @() }
+        $same = $observed.Count -eq $expectedArguments.Count
+        for ($index = 0; $same -and $index -lt $expectedArguments.Count; $index++) { $same = [string]$observed[$index] -ceq $expectedArguments[$index] }
+        Assert-True $same "$($entryShell.Name) package entry changed arguments: $(if (Test-Path -LiteralPath $observedFile) { [IO.File]::ReadAllText($observedFile) } else { 'none' })"
     }
 
     if ($script:failures -gt 0) { throw "$($script:failures) failing case(s)" }

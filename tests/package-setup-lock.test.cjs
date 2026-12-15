@@ -208,6 +208,52 @@ function runPackageSetup(wrapper, env) {
   assert.equal(fs.readFileSync(attemptsPath, 'utf8').trim().split(/\r?\n/).length, 2,
     'a later invocation must be allowed to start a new failure wave');
 
+  // Wrapper setup runs after every brew or scoop upgrade, often offline. Its
+  // installer must not run the live network doctor, whose failure would
+  // block every launch (even --version and native mode) without a marker.
+  const serviceFixture = path.join(temporary, 'service-fixture');
+  const serviceBin = path.join(serviceFixture, 'bin');
+  const serviceConfig = path.join(temporary, 'service-config');
+  const serviceRecord = path.join(temporary, 'service-record.txt');
+  fs.mkdirSync(serviceBin, { recursive: true });
+  fs.copyFileSync(path.resolve(__dirname, '..', 'bin', 'claudex-package.mjs'), path.join(serviceBin, 'claudex-package.mjs'));
+  fs.copyFileSync(modulePath, path.join(serviceBin, 'package-setup-lock.mjs'));
+  fs.writeFileSync(path.join(serviceFixture, 'package.json'), JSON.stringify({ name: 'claudex-service-test', version: '9.9.8', type: 'module' }));
+  if (process.platform === 'win32') {
+    fs.writeFileSync(path.join(serviceFixture, 'install.ps1'), [
+      "Set-Content -LiteralPath $env:CLAUDEX_TEST_SERVICE_RECORD -Value ('skip=' + $env:CLAUDEX_SKIP_SERVICE_START)",
+      "if ($env:CLAUDEX_SKIP_SERVICE_START -ne '1') { [Console]::Error.WriteLine('live doctor failed'); exit 41 }",
+      'exit 0',
+      '',
+    ].join('\r\n'));
+  } else {
+    fs.writeFileSync(path.join(serviceFixture, 'install.sh'), [
+      '#!/usr/bin/env bash',
+      "printf 'skip=%s\\n' \"${CLAUDEX_SKIP_SERVICE_START:-}\" > \"$CLAUDEX_TEST_SERVICE_RECORD\"",
+      "[[ \"${CLAUDEX_SKIP_SERVICE_START:-}\" == 1 ]] || { echo 'live doctor failed' >&2; exit 41; }",
+      '',
+    ].join('\n'));
+  }
+  const serviceEnvironment = { ...process.env };
+  delete serviceEnvironment.CLAUDEX_SKIP_SERVICE_START;
+  Object.assign(serviceEnvironment, {
+    CLAUDEX_CONFIG_DIR: serviceConfig,
+    CLAUDEX_INSTALL_METHOD: process.platform === 'win32' ? 'scoop' : 'homebrew',
+    CLAUDEX_TEST_SERVICE_RECORD: serviceRecord,
+  });
+  const serviceStatus = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [path.join(serviceBin, 'claudex-package.mjs'), '--package-setup'], {
+      env: serviceEnvironment, stdio: 'ignore', windowsHide: true,
+    });
+    child.once('error', reject);
+    child.once('exit', (code) => resolve(code));
+  });
+  assert.equal(fs.readFileSync(serviceRecord, 'utf8').trim(), 'skip=1',
+    'package setup must not start the live compatibility check');
+  assert.equal(serviceStatus, 0, 'package setup failed when the live compatibility check would fail');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(serviceConfig, 'package-manager.json'), 'utf8')).version, '9.9.8',
+    'package setup did not write its completion marker');
+
   fs.rmSync(temporary, { recursive: true, force: true });
   process.stdout.write('package setup lock tests passed\n');
 })().catch((error) => {

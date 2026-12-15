@@ -1,0 +1,58 @@
+# Package manager entry point for PowerShell. It does what claudex-package.cmd
+# does, without cmd.exe: a Scoop shim for a .cmd target runs every argument
+# through cmd, which expands %NAME% and treats & | < > as commands. Here each
+# argument reaches Node exactly as typed and the exit code is returned.
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 2.0
+
+$node = Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $node) {
+    [Console]::Error.WriteLine("claudex: Node.js was not found in PATH; install Node.js 18 or newer and retry")
+    exit 9009
+}
+$entry = Join-Path $PSScriptRoot 'claudex-package.mjs'
+
+# PowerShell 7.3 and newer quote native arguments correctly. Windows
+# PowerShell 5.1 (and the Legacy mode) drops empty arguments and does not
+# escape embedded quotes, so build the command line with the rules Node's
+# runtime uses to split it.
+$standardPassing = $null -ne (Get-Variable -Name PSNativeCommandArgumentPassing -ErrorAction SilentlyContinue) -and
+    $PSNativeCommandArgumentPassing -ne 'Legacy'
+if ($standardPassing) {
+    & $node.Source $entry @args
+    exit $LASTEXITCODE
+}
+
+function ConvertTo-NativeArgument([string] $Value) {
+    if ($Value.Length -gt 0 -and $Value -notmatch '[\s"]') { return $Value }
+    $builder = New-Object Text.StringBuilder
+    [void]$builder.Append('"')
+    $slashes = 0
+    foreach ($character in $Value.ToCharArray()) {
+        if ($character -eq '\') { $slashes++; continue }
+        if ($character -eq '"') {
+            [void]$builder.Append(('\' * (($slashes * 2) + 1)))
+            [void]$builder.Append('"')
+        } else {
+            if ($slashes) { [void]$builder.Append(('\' * $slashes)) }
+            [void]$builder.Append($character)
+        }
+        $slashes = 0
+    }
+    if ($slashes) { [void]$builder.Append(('\' * ($slashes * 2))) }
+    [void]$builder.Append('"')
+    return $builder.ToString()
+}
+
+$startInfo = New-Object Diagnostics.ProcessStartInfo
+$startInfo.FileName = $node.Source
+$startInfo.Arguments = (@($entry) + @($args | ForEach-Object { [string] $_ }) | ForEach-Object { ConvertTo-NativeArgument $_ }) -join ' '
+$startInfo.UseShellExecute = $false
+# The child shares this console and its standard handles, as with the .cmd.
+$process = [Diagnostics.Process]::Start($startInfo)
+try {
+    $process.WaitForExit()
+    exit $process.ExitCode
+} finally {
+    $process.Dispose()
+}
