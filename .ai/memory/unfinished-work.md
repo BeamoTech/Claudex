@@ -19,13 +19,25 @@ claim against current source before acting on it.
   website author metadata names Jallieson; both full suites pass; PR with
   recorded review; release 1.7.1 with packages and website updated.
 - Progress: `7974d38` fixes the long project folder resume footer and the
-  Windows env export parity (CLX-2026-12-14-08 items). Website branch
-  `fix/jallieson-author` (`3d80571`, local) names Jallieson; 34/34 tests in
-  WSL. Auth audit done: a subagent implements its 8 findings in a worktree
-  (bridge without refresh token, Codex owned refresh, Windows `expired`
-  and limit parity, plan labels, messages, logout teardown).
-- Next action: merge the auth worktree branch, fix the launcher, Windows,
-  installer and docs audit findings, then run both full suites.
+  Windows env export parity (CLX-2026-12-14-08 items). `ecbf6ac` hardens the
+  Unix launcher (proxy starts from the config folder with token store
+  variables removed, newer Claude Code options, first party flag errors,
+  nested scrub, doctor, status line launch model, preload probe for Claude
+  Code 2.1.339 and later, untracked edit keys, GNU stat, racy lock reads)
+  and the release latest flag. `2c46261` corrects the docs and names
+  Jallieson as package author. Website branch `fix/jallieson-author`
+  (`3d80571`, `bd2799a`, local) names Jallieson; 34/34 tests in WSL. Four
+  worktree subagents (auth, installer, skills, Windows launcher) are
+  implementing the remaining audit findings; none merged yet.
+- Checks done for `ecbf6ac`: `bash -n`, `node --check preload.cjs`,
+  `check-preload.mjs` (new cases fail on the old preload), the new helper
+  audit case in WSL (fails on the old launcher), `check-docs`,
+  `git diff --check`, and the Bash half of the argv parity test. Expected
+  failure: the Windows half of the parity test until the Windows agent's
+  port lands. Unrun: full `test.ps1`; full Unix suite running in WSL.
+- Next action: review and merge each agent's worktree branch, rerun both
+  full suites, push, open the PR with a recorded independent review, then
+  release 1.7.1 with immutable releases enabled first.
 
 ## CLX-2026-12-14-09: automated review and labeler availability (open)
 

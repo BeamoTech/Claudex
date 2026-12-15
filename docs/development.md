@@ -145,7 +145,8 @@ passes:
    isolated network free installation, and executes both native harness routes
    from the installed launcher;
 6. let the workflow create a private draft, attach and re download the exact
-   three verified assets, and only then publish it and mark it latest;
+   three verified assets, and only then publish it, marking it latest unless
+   a newer release is already latest;
 7. verify the latest release link and the automatically triggered live website
    installer matrix.
 
@@ -153,7 +154,9 @@ A failed test, build, or upload leaves no public release. An interrupted upload
 may leave a private draft; manually dispatch `release-assets.yml` with the same
 annotated tag to resume it. A retry accepts only missing assets or existing
 assets with identical SHA-256 digests. It refuses unexpected or mismatched
-draft assets and never changes an already published release.
+draft assets and never changes an already published release. The repository
+has GitHub immutable releases enabled since 1.7.1, so a published release's
+tag and assets cannot be replaced afterward.
 
 For a package manager release, also:
 

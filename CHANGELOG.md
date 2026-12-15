@@ -12,6 +12,8 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
   `.env` file in the project folder can no longer redirect where it stores
   credentials. A missing or unreadable service configuration now fails with a
   repair hint instead of starting with defaults.
+- Enabled GitHub immutable releases, so the tag and assets of a published
+  release can no longer be replaced.
 
 ### Fixed
 
