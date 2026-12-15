@@ -15,6 +15,17 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
   to the console. An interactive session still gets the real console. The
   arguments still reach Node exactly, and the prepared command line no longer
   stays in the environment of the session or of Claude Code.
+- Started Claude Code from a Scoop install in the current PowerShell location.
+  In Windows PowerShell 5.1, `cd project; claudex` opened the folder where
+  the PowerShell session started.
+- Passed pipeline input such as `Get-Content prompt.txt | claudex -p` to
+  Claude Code through the Scoop PowerShell entry point, as the earlier `.cmd`
+  entry did.
+- The PowerShell package entry point returns Node's exit code even when the
+  caller redirects its stderr or sets
+  `$PSNativeCommandUseErrorActionPreference`, uses only `node.exe` so a
+  `node.cmd` earlier on PATH cannot reach `cmd.exe`, and gives each call
+  its own command line variable so parallel runspaces cannot swap arguments.
 
 ## [1.7.1] - 2026-12-15
 

@@ -92,6 +92,16 @@ consumes a bare `--` and splits an option written as `-name:value` before any
 script sees them, so put prompt text that starts with a dash in quotes. The
 `.cmd` entry remains for existing manifests.
 
+Node runs in the current PowerShell location. Its output goes to the console
+in an interactive session, and to the pipeline when you capture or pipe it,
+as with any native command: `$version = claudex --package-version` works,
+and pipeline input such as `Get-Content prompt.txt | claudex -p` reaches
+Claude Code on stdin. Two PowerShell rules apply to captured output. Windows
+PowerShell decodes it with `[Console]::OutputEncoding`, so set that to UTF 8
+to keep accented and other non ASCII text intact. Ctrl+C while output is
+captured stops Node at once instead of letting it exit cleanly; an
+interactive session is not affected.
+
 The public `claudex` command remains owned by Homebrew or Scoop. Claudex keeps
 its internal managed launcher under `~/.config/claudex/package-bin`, preventing
 it from shadowing npm, Homebrew, or Scoop after a later upgrade. The
