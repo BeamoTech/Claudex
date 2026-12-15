@@ -20,6 +20,42 @@ claim against current source before acting on it.
   recorded review; release 1.7.1 with packages and website updated.
 - Next action: run parallel read only audits, then fix on this branch.
 
+## CLX-2026-12-15-02: auth bridge and usage helper fixes (child branch)
+
+- Status: fixed locally, not merged. 2026-12-15, Claude Code subagent for
+  CLX-2026-12-15-01.
+- Repo/branch: BeamoTech/Claudex `worktree-agent-ae9276d596891f9da` from
+  `fix/1.7.1-audit` at `7974d38`; worktree
+  `.claude/worktrees/agent-ae9276d596891f9da`. Local commits only, not pushed.
+- Scope: eight audit findings. The bridge drops the refresh token and Codex
+  refreshes through `account/read`; Windows reads a time string `expired`
+  correctly; Windows keeps the app server `rateLimitReachedType`; every
+  upstream plan type is mapped; keyring logins point at `claudex --login`;
+  Bash keeps `allowed: false`; Bash fails promptly on an app server error;
+  logout clears state without the lock. Also fixed a Bash usage helper bug
+  where closing fd 9 silenced every later error message.
+- Passed: `tests/helper-audit-regressions.sh` in WSL (23 cases), and
+  `tests/helper-audit-regressions.ps1` under PowerShell 5.1 (23 cases). The
+  new cases failed on the base product scripts, except two that pass on base
+  by design (no retry case, and Windows only or Unix only parity cases).
+  `tests/plan-label-parity.test.cjs` passed on Windows and in WSL with Bash
+  and pwsh, and failed on base. Docs, preload, syntax, parse, ASCII and
+  `git diff --check` checks passed.
+- Failed, predates this work: under pwsh 7 on Windows,
+  `usage-refresh-lock-release-race` and (intermittently)
+  `app-server-window-without-duration` fail with HEAD product scripts and
+  the HEAD test file as well. The owner refresher reports "The pipe is being
+  closed" from a `WriteLine` to the fake app server, which exits before the
+  helper finishes writing. Next action: make the fake `codex.ps1` app server
+  read its whole input before exiting, or make `usage-limit.ps1` tolerate an
+  early pipe close after a complete response, then rerun under pwsh 7.
+- Not run: full `test.sh` and `test.ps1` (machine load); hosted CI.
+- Not verified: a real Codex `account/read` refresh against a live login, and
+  the npm `codex.ps1` shim stdin behavior for that request on Windows (it
+  mirrors the existing usage helper path).
+- Judgment call for review: `prolite` and `promax` show as Pro Lite and Pro
+  Max; upstream Codex names them Pro and Pro (Max).
+
 ## CLX-2026-12-14-09: automated review and labeler availability (open)
 
 - Status: open. 2026-12-14, Claude Code session for the repository owner.
