@@ -5,6 +5,8 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-15
+
 ### Security
 
 - Started the compatibility service from the private Claudex configuration
@@ -886,7 +888,8 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
 - Claude in Chrome first party profile support.
 - Cross platform regression coverage in GitHub Actions.
 
-[Unreleased]: https://github.com/BeamoTech/Claudex/compare/v1.7.0...HEAD
+[Unreleased]: https://github.com/BeamoTech/Claudex/compare/v1.7.1...HEAD
+[1.7.1]: https://github.com/BeamoTech/Claudex/compare/v1.7.0...v1.7.1
 [1.7.0]: https://github.com/BeamoTech/Claudex/compare/v1.6.4...v1.7.0
 [1.6.4]: https://github.com/BeamoTech/Claudex/compare/v1.6.3...v1.6.4
 [1.6.3]: https://github.com/BeamoTech/Claudex/compare/v1.6.2...v1.6.3
