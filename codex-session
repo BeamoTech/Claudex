@@ -236,6 +236,14 @@ recover_lock_barriers() {
     legacy_owner=$(read_legacy_lock_owner "$barrier/owner")
     generation_nonce=$(read_generation_nonce "$barrier")
     age=$(lock_age_seconds "$barrier")
+    # A live owner releasing its own generation renames it to a release
+    # barrier and then deletes or restores it itself. Restoring it here, even
+    # after a stall, would race that cleanup and could leave that owner
+    # holding the lock for the rest of its life, so only the owner resolves it.
+    if [[ "$barrier" == "$lock_dir.quarantine.release."* && -n "$nonce" ]] \
+        && lock_owner_is_current "$barrier/owner"; then
+      continue
+    fi
     if [[ -n "$legacy_owner" && -n "$generation_nonce" ]]; then
       withdraw_legacy_barrier_generation "$barrier" "$legacy_owner" "$generation_nonce" || continue
       generation_nonce=""
@@ -254,11 +262,18 @@ recover_lock_barriers() {
 }
 
 remove_owned_lock_generation() {
-  local lock_dir="$1" expected_nonce="$2" quarantine moved_generation moved_owner_nonce moved_legacy_owner current_nonce
+  local lock_dir="$1" expected_nonce="$2" purpose="${3:-}" quarantine moved_generation moved_owner_nonce moved_legacy_owner current_nonce
   current_nonce=$(read_generation_nonce "$lock_dir")
   [[ -n "$current_nonce" ]] || current_nonce=$(read_lock_field "$lock_dir/owner" nonce)
   [[ -n "$expected_nonce" && "$current_nonce" == "$expected_nonce" ]] || return 1
-  quarantine="$lock_dir.quarantine.$$.$RANDOM"
+  if [[ "$purpose" == release ]]; then
+    # Renaming keeps the directory time, so refresh it first: if this owner
+    # dies mid release, contenders age the barrier from now.
+    touch "$lock_dir" 2>/dev/null || true
+    quarantine="$lock_dir.quarantine.release.$$.$RANDOM"
+  else
+    quarantine="$lock_dir.quarantine.$$.$RANDOM"
+  fi
   lock_test_pause BEFORE_RENAME "$lock_dir"
   mv "$lock_dir" "$quarantine" 2>/dev/null || return 1
   lock_test_pause AFTER_RENAME "$lock_dir"
@@ -390,14 +405,28 @@ acquire_owned_lock() {
 }
 
 release_owned_lock() {
-  local lock_dir="$1" nonce="$2"
+  local lock_dir="$1" nonce="$2" attempt current_nonce
   [[ -n "$lock_dir" && -n "$nonce" ]] || return 0
-  remove_owned_lock_generation "$lock_dir" "$nonce" || true
+  for (( attempt = 0; attempt < 50; attempt++ )); do
+    remove_owned_lock_generation "$lock_dir" "$nonce" release && return 0
+    # A contender from an older release can still restore this live owner's
+    # release barrier as the canonical lock. Release again only while the
+    # canonical generation is still exactly this one.
+    current_nonce=$(read_generation_nonce "$lock_dir")
+    [[ -n "$current_nonce" ]] || current_nonce=$(read_lock_field "$lock_dir/owner" nonce)
+    [[ "$current_nonce" == "$nonce" ]] || return 0
+    sleep 0.02
+  done
+  return 1
 }
 
 release_session_sync_lock() {
   (( session_sync_owned )) || return 0
-  release_owned_lock "$session_sync_lock" "$session_sync_token"
+  # The credential is already published or cleared at this point. A lock that
+  # cannot be released is recovered as stale by the next synchronization, so a
+  # release failure is reported but never turns a completed sync into an error.
+  release_owned_lock "$session_sync_lock" "$session_sync_token" ||
+    printf '%s\n' 'codex-session: could not release the credential synchronization lock; it will be recovered as stale.' >&2
   session_sync_owned=0
   session_sync_token=""
 }
@@ -470,13 +499,64 @@ clear_owned_session_state() {
   clear_bridge_session && clear_account_scoped_state
 }
 
+# Decode the unverified ID token claims only to identify the account and
+# member locally; nothing here grants access. Shared by validation, the
+# managed projection, and the account change check.
+readonly jwt_claims_jq='
+  def jwt_claims:
+    try (
+      (. // "") as $token
+      | ($token | split(".")) as $parts
+      | if ($parts | length) < 2 then error("invalid JWT") else $parts[1] end
+      | gsub("-"; "+") | gsub("_"; "/")
+      | . as $body
+      | $body + (
+          if ($body | length) % 4 == 2 then "=="
+          elif ($body | length) % 4 == 3 then "="
+          elif ($body | length) % 4 == 0 then ""
+          else error("invalid base64url") end
+        )
+      | @base64d | fromjson
+      | if type == "object" then . else null end
+    ) catch null;
+  def auth_claims: (jwt_claims // {}) | (.["https://api.openai.com/auth"] // {}) | if type == "object" then . else {} end;
+'
+
+# Codex itself requires only the token pair for a ChatGPT session: current
+# auth files may omit auth_mode (an API key then selects API key mode) and
+# tokens.account_id (the ID token carries it). The account must come from one
+# of them, because proxied requests name it. Anything else is malformed.
 source_session_is_valid() {
-  printf '%s' "$1" | jq -e '
-    .auth_mode == "chatgpt"
-    and (.tokens.access_token | type == "string" and length > 0)
-    and (.tokens.refresh_token | type == "string" and length > 0)
-    and (.tokens.account_id | type == "string" and length > 0)
+  printf '%s' "$1" | jq -e "$jwt_claims_jq"'
+    def nonempty_string: type == "string" and length > 0;
+    type == "object"
+    and (if .auth_mode != null then
+           (.auth_mode | type == "string" and (. == "chatgpt" or . == "chatgptAuthTokens"))
+         else ((.OPENAI_API_KEY // "") == "") end)
+    and (.tokens | type == "object")
+    and (.tokens.access_token | nonempty_string)
+    and (.tokens.refresh_token | nonempty_string)
+    and ((.tokens.id_token // "") | type == "string")
+    and ((.tokens.account_id // "") | type == "string")
+    and (((.tokens.account_id // "") | length > 0)
+         or (((.tokens.id_token // "") | auth_claims).chatgpt_account_id | nonempty_string))
   ' >/dev/null 2>&1
+}
+
+# The account and member a managed credential belongs to. Members of one
+# ChatGPT workspace share account_id, so the ID token user claim (or the
+# email when no claim exists) distinguishes them. A credential missing either
+# part has no known identity and prints nothing, so the caller treats every
+# change to it as an account change.
+managed_identity_key() {
+  jq -r "$jwt_claims_jq"'
+    ((.id_token | auth_claims) as $auth
+     | ((.id_token | jwt_claims) // {}) as $claims
+     | [(.account_id // ""),
+        ($auth.chatgpt_user_id // $auth.user_id // $claims.sub // .email // "")]
+     | map(tostring)
+     | if any(.[]; length == 0) then "" else join("|") end)
+  ' "$1" 2>/dev/null
 }
 
 codex_is_logged_in() {
@@ -538,7 +618,7 @@ sync_session() {
       fi
       clear_owned_session_state || { release_session_sync_lock; return 1; }
       release_session_sync_lock
-      fail 'Claudex requires Codex ChatGPT sign-in. Run `claudex --login` and choose ChatGPT.'
+      fail 'Codex auth.json is invalid or is not a ChatGPT session. Run `claudex --login` to repair it.'
       return 14
     fi
     break
@@ -558,28 +638,16 @@ sync_session() {
       fi
       clear_owned_session_state || { release_session_sync_lock; return 1; }
       release_session_sync_lock
-      fail 'Claudex requires Codex ChatGPT sign-in. Run `claudex --login` and choose ChatGPT.'
+      fail 'Codex auth.json is invalid or is not a ChatGPT session. Run `claudex --login` to repair it.'
       return 14
     fi
     source_fingerprint=$(printf '%s' "$source_json" | json_fingerprint)
 
     umask 077
     session_temporary=$(mktemp "$bridge_auth_dir/.codex-session.tmp.XXXXXX")
-    if ! printf '%s' "$source_json" | jq '
+    if ! printf '%s' "$source_json" | jq "$jwt_claims_jq"'
       def id_token_email:
-        (try (
-          (.tokens.id_token | split(".")) as $parts
-          | if ($parts | length) < 2 then error("invalid JWT") else $parts[1] end
-          | gsub("-"; "+") | gsub("_"; "/")
-          | . as $body
-          | $body + (
-              if ($body | length) % 4 == 2 then "=="
-              elif ($body | length) % 4 == 3 then "="
-              elif ($body | length) % 4 == 0 then ""
-              else error("invalid base64url") end
-            )
-          | @base64d | fromjson | .email
-        ) catch null) as $email
+        ((.tokens.id_token | jwt_claims) // {} | .email) as $email
         | if (($email | type) == "string"
               and ($email | length) > 0
               and ($email | length) <= 320
@@ -590,7 +658,10 @@ sync_session() {
         access_token: .tokens.access_token,
         refresh_token: .tokens.refresh_token,
         id_token: (.tokens.id_token // ""),
-        account_id: .tokens.account_id,
+        account_id: (
+          if ((.tokens.account_id // "") | length) > 0 then .tokens.account_id
+          else ((.tokens.id_token | auth_claims).chatgpt_account_id // "" | tostring) end
+        ),
         last_refresh: (.last_refresh // ""),
         disabled: false,
         expired: false
@@ -613,9 +684,9 @@ sync_session() {
     previous_account=""
     should_write=1
     if [[ -s "$bridge_auth_file" ]]; then
-      previous_account=$(jq -r '.account_id // empty' "$bridge_auth_file" 2>/dev/null || true)
+      previous_account=$(managed_identity_key "$bridge_auth_file" || true)
     fi
-    source_account=$(jq -r '.account_id' "$session_temporary")
+    source_account=$(managed_identity_key "$session_temporary" || true)
     if [[ -s "$bridge_auth_file" ]] && jq -e --slurpfile source "$session_temporary" '
       .type == "codex"
       and (.access_token | type == "string" and length > 0)
@@ -632,7 +703,7 @@ sync_session() {
     fi
 
     if (( should_write )); then
-      if [[ -z "$previous_account" || "$previous_account" != "$source_account" ]]; then
+      if [[ -z "$previous_account" || -z "$source_account" || "$previous_account" != "$source_account" ]]; then
         clear_account_scoped_state || { cleanup_sensitive_session_state; return 1; }
       fi
       if ! mv -f "$session_temporary" "$bridge_auth_file"; then
@@ -707,6 +778,7 @@ managed_background_registry_state() {
 watch_session() {
   local parent_pid="${1:-}" parent_identity="${2:-}" background="${3:-0}"
   local interval="${CLAUDEX_AUTH_WATCH_SECONDS:-2}" fingerprint next registry_status empty_polls=0
+  local failed_fingerprint="" failure_backoff=0 retry_after=0
   [[ "$parent_pid" =~ ^[0-9]+$ && "$parent_pid" -gt 1 ]] || {
     fail 'watch requires a valid parent process ID.'
     return 2
@@ -757,11 +829,24 @@ watch_session() {
     sleep "$interval"
     next=$(auth_fingerprint)
     [[ "$next" != "$fingerprint" ]] || continue
+    # The same rejected content is retried only with exponential backoff; a
+    # different content is synchronized at the next poll.
+    if [[ "$next" == "$failed_fingerprint" ]] && (( SECONDS < retry_after )); then continue; fi
     if sync_session >/dev/null 2>&1; then
       [[ -z "$last_session_sync_fingerprint" ]] || fingerprint="$last_session_sync_fingerprint"
+      failed_fingerprint=""
+      failure_backoff=0
     elif [[ "$next" == missing ]]; then
       # The bridge has already been cleared. Wait quietly for the next login.
       fingerprint="$next"
+      failed_fingerprint=""
+      failure_backoff=0
+    else
+      if [[ "$next" == "$failed_fingerprint" ]]; then failure_backoff=$(( failure_backoff * 2 ))
+      else failure_backoff=$(( interval * 2 )); fi
+      (( failure_backoff <= 60 )) || failure_backoff=60
+      failed_fingerprint="$next"
+      retry_after=$(( SECONDS + failure_backoff ))
     fi
   done
   if [[ "${CLAUDEX_TEST_MODE:-0}" == 1 && -n "${CLAUDEX_TEST_AUTH_WATCH_EXIT_FILE:-}" ]]; then

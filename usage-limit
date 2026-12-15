@@ -204,6 +204,14 @@ recover_refresh_lock_barriers() {
     nonce=$(read_refresh_lock_field "$barrier/owner-pid" nonce)
     legacy_record=$(read_legacy_refresh_owner "$barrier")
     age=$(refresh_lock_age_seconds "$barrier")
+    # A live owner releasing its own generation renames it to a release
+    # barrier and then deletes or restores it itself. Restoring it here, even
+    # after a stall, would race that cleanup and could leave the lock behind
+    # the exiting owner, so only the owner resolves it while it is alive.
+    if [[ "$barrier" == "$refresh_lock.quarantine.release."* && -n "$nonce" ]] \
+        && refresh_owner_is_current "$barrier/owner-pid"; then
+      continue
+    fi
     if [[ -n "$nonce" ]] && refresh_owner_is_current "$barrier/owner-pid"; then
       [[ -e "$refresh_lock" ]] || mv "$barrier" "$refresh_lock" 2>/dev/null || true
     elif [[ -n "$legacy_record" ]] && legacy_refresh_owner_is_current "$legacy_record"; then
@@ -224,12 +232,19 @@ recover_refresh_lock_barriers() {
 }
 
 remove_owned_refresh_generation() {
-  local expected_nonce="$1" quarantine moved_generation moved_owner_nonce current_generation current_owner_nonce
+  local expected_nonce="$1" purpose="${2:-}" quarantine moved_generation moved_owner_nonce current_generation current_owner_nonce
   current_generation=$(read_refresh_generation_nonce)
   current_owner_nonce=$(read_refresh_lock_field "$refresh_owner_file" nonce)
   [[ -n "$expected_nonce" ]] || return 1
   { [[ "$current_generation" == "$expected_nonce" ]] || [[ "$current_owner_nonce" == "$expected_nonce" ]]; } || return 1
-  quarantine="$refresh_lock.quarantine.$$.$RANDOM"
+  if [[ "$purpose" == release ]]; then
+    # Renaming keeps the directory time, so refresh it first: if this owner
+    # dies mid release, contenders age the barrier from now.
+    touch "$refresh_lock" 2>/dev/null || true
+    quarantine="$refresh_lock.quarantine.release.$$.$RANDOM"
+  else
+    quarantine="$refresh_lock.quarantine.$$.$RANDOM"
+  fi
   refresh_lock_test_pause BEFORE_RENAME
   mv "$refresh_lock" "$quarantine" 2>/dev/null || return 1
   refresh_lock_test_pause AFTER_RENAME
@@ -422,8 +437,18 @@ acquire_refresh_lock() {
 }
 
 release_refresh_lock() {
+  local attempt current_nonce
   (( lock_held )) && [[ -n "$lock_token" ]] || return 0
-  remove_owned_refresh_generation "$lock_token" || true
+  for (( attempt = 0; attempt < 50; attempt++ )); do
+    remove_owned_refresh_generation "$lock_token" release && break
+    # A contender from an older release can still restore this live owner's
+    # release barrier as the canonical lock. Release again only while the
+    # canonical generation is still exactly this one.
+    current_nonce=$(read_refresh_generation_nonce)
+    [[ -n "$current_nonce" ]] || current_nonce=$(read_refresh_lock_field "$refresh_owner_file" nonce)
+    [[ "$current_nonce" == "$lock_token" ]] || break
+    sleep 0.02
+  done
   lock_held=0
   lock_token=""
 }
@@ -582,6 +607,11 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
+# Turn termination signals into an ordinary exit so the EXIT cleanup removes
+# the bearer token curl config and other private temporaries.
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 proxy_auth_dir() {
   local proxy_config="${CLAUDEX_PROXY_CONFIG:-$config_dir/cliproxyapi.yaml}"
@@ -776,7 +806,8 @@ case "$account_action" in
 esac
 
 fetch_web_usage() {
-  local auth_file token account raw
+  local curl_config="$1" auth_file token account raw
+  [[ -n "$curl_config" && -f "$curl_config" ]] || return 1
   validate_usage_url || return 1
   auth_file=$(find_auth_file) || {
     fail 'no CLIProxyAPI Codex OAuth credential was found; run the installer with --login.'
@@ -788,23 +819,33 @@ fetch_web_usage() {
     *$'\n'*|*$'\r'*|*'"'*) fail 'the Codex credential contains unsupported characters.'; return 1 ;;
   esac
 
-  umask 077
-  temporary_curl_config=$(mktemp "$cache_dir/.curl.tmp.XXXXXX") || return 1
   {
     printf 'header = "Authorization: Bearer %s"\n' "$token"
     [[ -z "$account" ]] || printf 'header = "ChatGPT-Account-Id: %s"\n' "$account"
     printf '%s\n' 'header = "Accept: application/json"'
-  } > "$temporary_curl_config" || return 1
+  } > "$curl_config" || { : > "$curl_config"; return 1; }
   raw=$("$curl_bin" --silent --show-error --fail --connect-timeout 3 \
-    --max-time "$timeout_seconds" --config "$temporary_curl_config" -- "$usage_url") || {
-      rm -f "$temporary_curl_config"
-      temporary_curl_config=""
+    --max-time "$timeout_seconds" --config "$curl_config" -- "$usage_url") || {
+      : > "$curl_config"
       fail 'OpenAI usage refresh failed.'
       return 1
     }
+  : > "$curl_config"
+  printf '%s' "$raw"
+}
+
+# Runs in the refreshing process, not the command substitution subshell, so
+# the EXIT trap always knows the private config path and removes it even when
+# the fetch is interrupted.
+fetch_web_usage_with_private_config() {
+  local status=0
+  umask 077
+  temporary_curl_config=$(mktemp "$cache_dir/.curl.tmp.XXXXXX") || return 1
+  chmod 600 "$temporary_curl_config" 2>/dev/null || true
+  raw=$(fetch_web_usage "$temporary_curl_config") || status=$?
   rm -f "$temporary_curl_config"
   temporary_curl_config=""
-  printf '%s' "$raw"
+  return "$status"
 }
 
 valid_raw_usage_response() {
@@ -816,7 +857,7 @@ valid_raw_usage_response() {
       and ((.used_percent // .usedPercent) <= 100)
       and ((.limit_window_seconds // ((.windowDurationMins // 0) * 60)) | type) == "number"
       and ((.limit_window_seconds // ((.windowDurationMins // 0) * 60)) > 0);
-    ((.rate_limit.primary_window // .rate_limit.secondary_window) | valid_window)
+    [.rate_limit.primary_window, .rate_limit.secondary_window] | any(valid_window)
   ' >/dev/null 2>&1
 }
 
@@ -844,9 +885,11 @@ fetch_appserver_usage() {
   # Continuously drain both streams so the app-server can never deadlock on a
   # full pipe. Persist at most 1 MiB of stdout and 64 KiB of stderr; excess is
   # discarded while the process remains alive.
-  drain_capped_stream "$output_fifo" "$output_file" 1048576 &
+  # Background helpers never inherit the caller's stdout: this function runs in
+  # a command substitution, which waits until every writer of its pipe exits.
+  drain_capped_stream "$output_fifo" "$output_file" 1048576 >/dev/null 2>&1 &
   appserver_stdout_drain_pid=$!
-  drain_capped_stream "$error_fifo" "$error_file" 65536 &
+  drain_capped_stream "$error_fifo" "$error_file" 65536 >/dev/null 2>&1 &
   appserver_stderr_drain_pid=$!
   if ! exec 9<>"$input_fifo"; then
     finish_appserver
@@ -868,10 +911,16 @@ fetch_appserver_usage() {
   # drift across platforms when shell scheduling or fractional sleeps differ,
   # accidentally giving initialization and retrieval separate effective
   # windows. The watchdog covers the complete protocol exchange.
+  # The watchdog stops its own sleep when cancelled; a surviving sleep would
+  # otherwise keep running, and with an inherited stdout it would also hold
+  # the command substitution open for the full timeout.
   (
-    sleep "$timeout_seconds"
+    trap 'kill -TERM "$watchdog_sleep_pid" 2>/dev/null; exit 0' TERM
+    sleep "$timeout_seconds" &
+    watchdog_sleep_pid=$!
+    wait "$watchdog_sleep_pid" 2>/dev/null || exit 0
     kill -TERM "$appserver_pid" 2>/dev/null || true
-  ) &
+  ) >/dev/null 2>&1 </dev/null &
   appserver_timeout_pid=$!
   if ! printf '%s\n' '{"id":1,"method":"initialize","params":{"clientInfo":{"name":"Claudex","title":"Claudex usage fallback","version":"1.0.0"}}}' >&9; then
     finish_appserver
@@ -914,11 +963,9 @@ fetch_appserver_usage() {
   printf '%s' "$response" | jq '
     def window:
       if type == "object"
-          and (.usedPercent | type) == "number"
-          and (.usedPercent >= 0 and .usedPercent <= 100)
           and (.windowDurationMins | type) == "number"
           and (.windowDurationMins > 0) then {
-        used_percent: (.usedPercent // 0),
+        used_percent: (.usedPercent | if type == "number" then . else null end),
         limit_window_seconds: ((.windowDurationMins // 0) * 60),
         reset_after_seconds: 0,
         reset_at: (.resetsAt // 0)
@@ -997,22 +1044,28 @@ format_epoch() {
 compact_summary() {
   local name seconds remaining reached label part output="" separator="" any_alert=0
   while IFS=$'\t' read -r name seconds remaining reached; do
-    [[ "$seconds" =~ ^[0-9]+$ && "$remaining" =~ ^[0-9]+$ ]] || continue
+    # "-" marks an unknown percentage; an empty field would collapse into
+    # the next tab separated column.
+    [[ "$seconds" =~ ^[0-9]+$ && ( "$remaining" == - || "$remaining" =~ ^[0-9]+$ ) ]] || continue
     label=$(window_label_short "$seconds")
-    if [[ "$name" == Codex ]]; then part="${label} ${remaining}% left"
-    else part="${name} ${label} ${remaining}% left"
+    if [[ "$remaining" != - ]]; then part="${label} ${remaining}% left"
+    else part="${label} unknown"
     fi
+    [[ "$name" == Codex ]] || part="${name} ${part}"
     output+="${separator}${part}"
     separator=' · '
-    if [[ "$reached" == true ]] || (( alert_percent > 0 && remaining <= alert_percent )); then any_alert=1; fi
+    if [[ "$reached" == true ]] || { [[ "$remaining" != - ]] && (( alert_percent > 0 && remaining <= alert_percent )); }; then any_alert=1; fi
   done < <(jq -r '
-    def remaining: (100 - ((.used_percent // 0) | floor)) | if . < 0 then 0 elif . > 100 then 100 else . end;
+    def remaining:
+      if (.used_percent | type) == "number" then
+        (100 - (.used_percent | floor)) | if . < 0 then 0 elif . > 100 then 100 else . end
+      else null end;
     def rows($name; $limit; $always; $alert):
       [$limit.primary_window, $limit.secondary_window][]?
       | select(type == "object")
       | [remaining, ($limit.limit_reached == true)] as $state
-      | select($always or $state[1] or ($alert > 0 and $state[0] <= $alert))
-      | [$name, (.limit_window_seconds // 0), $state[0], $state[1]] | @tsv;
+      | select($always or $state[1] or ($alert > 0 and $state[0] != null and $state[0] <= $alert))
+      | [$name, (.limit_window_seconds // 0), ($state[0] // "-"), $state[1]] | @tsv;
     rows("Codex"; .rate_limit; true; $alert),
     rows("Review"; .code_review_rate_limit; false; $alert),
     (.additional_rate_limits[]? | rows((.limit_name // "Additional"); .rate_limit; false; $alert))
@@ -1068,6 +1121,9 @@ refresh_cache() {
     validate_usage_url || return 1
   fi
   chmod 700 "$cache_dir" 2>/dev/null || true
+  # The refresh lock is held, so no other refresh owns a curl config here; a
+  # leftover one belongs to a refresh that was killed outright.
+  find "$cache_dir" -maxdepth 1 -type f -name '.curl.tmp.*' -exec rm -f {} + 2>/dev/null || true
   generation_at_start=$(read_usage_generation)
   auth_binding_at_start=$(usage_auth_binding 2>/dev/null || true)
   now=$(date +%s)
@@ -1085,10 +1141,10 @@ refresh_cache() {
 
   if [[ "$usage_source" != app-server ]]; then
     if [[ "$usage_source" == auto ]]; then
-      if raw=$(fetch_web_usage 2>/dev/null) && printf '%s' "$raw" | valid_raw_usage_response; then
+      if fetch_web_usage_with_private_config 2>/dev/null && printf '%s' "$raw" | valid_raw_usage_response; then
         refresh_source=web
       fi
-    elif raw=$(fetch_web_usage); then
+    elif fetch_web_usage_with_private_config; then
       if printf '%s' "$raw" | valid_raw_usage_response; then
         refresh_source=web
       else
@@ -1108,7 +1164,10 @@ refresh_cache() {
   printf '%s' "$raw" | jq --argjson fetched_at "$now" --arg source "$refresh_source" '
     def window:
       if type == "object" then {
-        used_percent: ((.used_percent // .usedPercent // 0) | tonumber),
+        # A missing percentage stays unknown; inventing 0 would show a full
+        # allowance that the server never reported.
+        used_percent: ((.used_percent // .usedPercent)
+          | if type == "number" then . elif type == "string" then (try tonumber catch null) else null end),
         limit_window_seconds: ((.limit_window_seconds // ((.windowDurationMins // 0) * 60)) | tonumber),
         reset_after_seconds: ((.reset_after_seconds // 0) | tonumber),
         reset_at: ((.reset_at // .resetsAt // 0) | tonumber)
@@ -1151,12 +1210,13 @@ refresh_cache() {
   jq -e '
     def valid_window:
       type == "object"
-      and (.used_percent | type) == "number"
-      and (.used_percent >= 0 and .used_percent <= 100)
+      and (.used_percent == null
+           or ((.used_percent | type) == "number" and .used_percent >= 0 and .used_percent <= 100))
       and (.limit_window_seconds | type) == "number"
       and (.limit_window_seconds > 0);
     .fetched_at > 0
-    and ((.rate_limit.primary_window // .rate_limit.secondary_window) | valid_window)
+    and ([.rate_limit.primary_window, .rate_limit.secondary_window] | map(select(. != null))
+         | length > 0 and all(valid_window) and any(.used_percent != null))
     and ([.code_review_rate_limit.primary_window?, .code_review_rate_limit.secondary_window?,
           .additional_rate_limits[]?.rate_limit.primary_window?,
           .additional_rate_limits[]?.rate_limit.secondary_window?]
@@ -1214,22 +1274,26 @@ render_detail() {
   printf 'Codex usage limits (%s plan)\n' "$plan"
   while IFS=$'\t' read -r name seconds used reset; do
     [[ "$seconds" =~ ^[0-9]+$ ]] || continue
-    remaining=$(( 100 - ${used%.*} ))
-    (( remaining < 0 )) && remaining=0
-    (( remaining > 100 )) && remaining=100
     label=$(window_label_long "$seconds")
     if [[ "$reset" =~ ^[0-9]+$ ]] && (( reset > 0 )); then
       reset_text=" · resets $(format_epoch "$reset")"
     else
       reset_text=""
     fi
+    if [[ ! "${used%.*}" =~ ^[0-9]+$ ]]; then
+      printf '%s %s: usage unknown%s\n' "$name" "$label" "$reset_text"
+      continue
+    fi
+    remaining=$(( 100 - ${used%.*} ))
+    (( remaining < 0 )) && remaining=0
+    (( remaining > 100 )) && remaining=100
     printf '%s %s: %s%% remaining (%s%% used)%s\n' \
       "$name" "$label" "$remaining" "${used%.*}" "$reset_text"
   done < <(jq -r '
     def rows($name; $limit):
       [$limit.primary_window, $limit.secondary_window][]?
       | select(type == "object")
-      | [$name, (.limit_window_seconds // 0), (.used_percent // 0), (.reset_at // 0)] | @tsv;
+      | [$name, (.limit_window_seconds // 0), (.used_percent | if type == "number" then . else "-" end), (.reset_at // 0)] | @tsv;
     rows("Codex"; .rate_limit),
     rows("Code review"; .code_review_rate_limit),
     (.additional_rate_limits[]? | rows(.limit_name; .rate_limit))
@@ -1241,8 +1305,8 @@ render_detail() {
       .code_review_rate_limit.primary_window, .code_review_rate_limit.secondary_window,
       .additional_rate_limits[]?.rate_limit.primary_window,
       .additional_rate_limits[]?.rate_limit.secondary_window][]?
-      | select(type == "object")
-      | (100 - ((.used_percent // 0) | floor))
+      | select(type == "object" and (.used_percent | type) == "number")
+      | (100 - (.used_percent | floor))
       | if . < 0 then 0 elif . > 100 then 100 else . end] | min // 101
   ' "$cache_file")
   if (( alert_percent > 0 )) && [[ "$lowest_remaining" =~ ^[0-9]+$ ]] && (( lowest_remaining <= alert_percent )); then

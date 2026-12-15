@@ -7,7 +7,7 @@ issues, discussions, and pull requests whenever security and privacy permit.
 
 | Maintainer | Responsibilities |
 | --- | --- |
-| [@BeamoINT](https://github.com/BeamoINT) | Repository administration, triage, review, security response, releases, and community moderation |
+| [@jallieson](https://github.com/jallieson) | Repository administration, triage, review, security response, releases, and community moderation |
 
 Maintainer status reflects active responsibility rather than ownership of
 community contributions. New maintainers may be invited under the criteria in

@@ -1,0 +1,422 @@
+# Unfinished work
+
+Canonical backlog for incomplete Claudex work. Newest items first. Verify each
+claim against current source before acting on it.
+
+## CLX-2026-12-14-03: public release with owner approval
+
+- Status: in progress. 2026-12-14, Claude Code session. The owner granted
+  full permission to decide, push, release and deploy, and named `jallieson`
+  as the account (CODEOWNERS, MAINTAINERS and LICENSE updated in `322085a`).
+- Running in parallel worktrees from `322085a`: `t3/auto-update-hardening`,
+  `t3/installer-hardening`, `t3/improvement-sweep`. Merge each, then run both
+  full suites.
+- Then: push, PR to `main`, required checks and Greptile, merge, bump to
+  1.7.0, tag, release workflow, update the tap and bucket (local commits
+  `aba1af6` and `e786e16` repoint them to BeamoTech), run their manual
+  verification workflows, verify installers, test a real update from 1.6.4
+  in a throwaway WSL home, merge and deploy the website (needs a Cloudflare
+  login; wrangler is not authenticated on this machine).
+- PR #39 open. macOS CI failed `relaxed-auth-validation` and
+  `same-workspace-member-switch`. Diagnostics showed the test helper's JWT
+  claims were brace expanded under the macOS `/bin/bash` 3.2; the helper now
+  builds the claims with jq. Production code was not affected.
+  Later CI fixes, all test only: `698128b` canonicalizes the release upgrade
+  temp directory (macOS TMPDIR trailing slash plus BSD mktemp kept `//`;
+  reproduced in WSL with a BSD style mktemp wrapper) and reads detached worker
+  attempt files on Windows through a shared handle; `cbaab6b` makes the install
+  lock race case exec the background installers so `$!` is the installer PID
+  (Ubuntu 24.04 bash named a wrapper subshell). Full Unix suite passed in WSL
+  with BSD style mktemp and `TMPDIR=/tmp/slashtmp/`.
+  Greptile did not review PR #39 or website PR #2 (org installation active,
+  not suspended; every org app installation shows an update on 2026-12-12;
+  cause unknown). One `@greptileai review` request on #39 got no response in
+  25 minutes. Fallback: an independent code review (Claude Code `/code-review`
+  at high effort) of `main...cbaab6b` found 7 issues. Fixed with regressions:
+  unknown identity keys never cleared account state (both helpers); a failed
+  lock release turned a completed Unix sync into exit 1; install.ps1 ignored
+  `export` managed lines; update notices reused unrelated check errors
+  and announced older failed releases (both platforms); Fableplan repeated
+  retired model notices (both platforms); Windows kept an unquoted inline
+  `# comment` in env values (a parity gap that predates this branch). Disputed: the preload
+  continuation check stays conservative (never rewrites possible prompt text).
+  The optional labeler workflow has a startup failure on this PR (unchanged
+  file that succeeded in October); cause unknown so far.
+- Independent review rounds 2 to 8 (same `/code-review` high, one per pushed
+  delta through `97c2430` plus the working tree) found further issues, all
+  fixed with regressions on both platforms: update failure reasons kept
+  separately from check errors and kept until the release installs; already
+  shown notice keys fall through to the next notice; the shown notice list is
+  bounded without dropping the active failure; only newer releases are
+  announced; Windows env values that start with a quote are written quoted;
+  a legacy quote prefixed proxy token is migrated; any other unterminated
+  quote stops the Windows install before any dependency step (as `source`
+  stops the Unix installer), so self update keeps the working release; a
+  Codex login without any account ID now fails clearly (both helpers).
+  Disputed: Windows unquoted values keep ` #` (documented OS limitation for
+  paths earlier installers wrote); trimming the active failed key needs 20
+  newer failures, which cannot happen while it stays the failed release; the
+  Windows watcher fingerprint check matches Unix because the only successful
+  sync return sets a fingerprint on both.
+- Round 9 (`97c2430...48da286`): both helpers now accept only a non empty
+  string account claim, with tests for an empty and a non string claim;
+  changelog wording corrected. Its migration finding was first fixed in
+  `9ec9331` for every managed key; round 10 (`48da286...9ec9331`) showed that
+  misread valid commented lines and hid path typos, so the final fix parses
+  every other line first, as the launcher and `source` in the Unix installer
+  do. A plain uppercase `CLAUDEX_PROXY_TOKEN=` line that starts with a quote
+  but does not end with it keeps its literal value: installers before 1.7.0
+  could write that shape (1.7.0 never does) and the v1.6.4 launcher read it
+  literally (`claudex.ps1:917` strips only a matching pair), so the proxy and
+  any custom proxy config already use that literal key and nothing changes
+  on upgrade. Rounds 11 to 14 tried reading a clean legacy token the new way
+  with warnings or custom config inspection; each variant broke some custom
+  config or hid the change in background self updates, so the literal rule
+  stands. URLs and absolute Windows paths cannot start with a quote, so a
+  broken quote there stops the install. Accepted limitation, documented in
+  `docs/configuration.md`: a token line typed by hand on 1.7.0 in that shape
+  (`CLAUDEX_PROXY_TOKEN="abc" # note`) is kept literally at the next Windows
+  reinstall, while the Unix installer reads `abc`.
+  Local Windows runs under heavy machine load (other projects' test runs)
+  timed out the publication ABA creator wait (20 s) twice; with 60 s it
+  passed and logged 13 s and 8 s after release, so it was startup and retry
+  time, not a hang. Startup bound waits now allow 60 s and print the child
+  output on timeout; assertions unchanged.
+  Disputed: a missing account keeps the exit 14 message because a fresh
+  `claudex --login` is the repair; PowerShell 7 date conversion of a claim is
+  moot because account IDs are UUIDs.
+- State on 2026-12-14: all review fixes through round 15 are pushed; head
+  `7822cfb` on `fix/gpt6-models-and-production-audit`. Hosted CI passed all
+  required checks on `cbaab6b`, `7f3f71f`, `cb9ed5e`, `ca86ba6`, `17ca590`,
+  `97c2430` and `9ec9331`; later heads are pending. Local evidence: the full
+  Windows suite passed on every pushed round (`48da286`, `9ec9331`, `a51cb31`,
+  `b052f3c`, `2de02bd`, `2facb70`, `7822cfb`); the full Unix suite in WSL
+  passed on `48da286` and `9ec9331` (later rounds changed only Windows files
+  and Markdown). Next: record the review on PR #39, merge after required
+  checks pass on the final head, then release 1.7.0.
+- WinGet: declined by policy for scripted apps (`microsoft/winget-pkgs` PR 403006); docs
+  updated. The BeamoINT name cannot be registered through the API.
+## CLX-2026-12-14-04: automatic update hardening (child branch)
+
+- Status: source work complete and committed locally; waiting for the parent
+  to review and merge. Nothing is pushed, tagged or opened as a PR.
+- Date/author: 2026-12-14, Claude Code implementation subagent for the
+  repository owner
+- Repo/branch: BeamoTech/Claudex, `t3/auto-update-hardening` from `322085a`
+  (local only), worktree under `~/.t3/worktrees/Claudex`
+- Fixed, each with a regression that failed before the fix:
+  - Windows installs of 1.6.4 and earlier rolled back every update, because
+    their updater rejects a receipt that does not name `BeamoINT/Claudex`.
+  - Notify mode never notified, and background results were never reported.
+  - Unix: a busy lock exited 0 silently; the failure backoff never fired; the
+    check before an apply reset the backoff; brew, scoop, package setup and
+    tar failures exited without recording state.
+  - Unix: rollback rewrote files in place, which corrupts running sessions.
+  - Both: a WinGet receipt ran winget with an ID nobody controls; there was no
+    fallback when the GitHub API rate limit was reached; status showed raw
+    epoch times. Windows: an older stable release was recorded as an error.
+- Regressions: `tests/self-update-hardening-regressions.sh`,
+  `tests/self-update-hardening.test.ps1`, and the end to end
+  `tests/self-update-release-upgrade.sh` and `.test.ps1`. The end to end
+  suites also pass with `CLAUDEX_TEST_OLD_RELEASE_ROOT` set to a
+  `git archive v1.6.4` extract.
+- Evidence on `8aaad7e`: full `./test.sh` passed in WSL Ubuntu from a Linux
+  side clone (763 s); full `./test.ps1` passed under Windows PowerShell 5.1
+  from a normal clone (664 s); `npm test`, `check-docs`, `bash -n` and
+  `git diff --check` passed. Hosted CI was not run.
+- Not fixed, reported to the parent:
+  - Unix has no `GITHUB_TOKEN` support; the redirect fallback covers the rate
+    limit.
+  - Unix manager and installer commands have no timeout (macOS lacks
+    `timeout`).
+  - Switching from notify to on waits for the next interval.
+  - The failure backoff starts at 5 minutes on Unix and 1 hour on Windows.
+  - Already published updaters still reach the BeamoINT URLs through GitHub's
+    rename redirect; registering the name defensively is the owner decision
+    recorded under CLX-2026-12-14-01.
+- Next action: the parent reviews and merges `t3/auto-update-hardening`.
+## CLX-2026-12-14-05: improvement sweep (launcher parity, test hygiene, user review)
+
+- Status: done locally; not pushed, no PR (the parent task forbids both).
+- Date/author: 2026-12-14, Claude Code implementation subagent for the
+  repository owner.
+- Repo/branch: BeamoTech/Claudex, `t3/improvement-sweep` from `322085a`
+  (local only), T3 worktree under `~/.t3/worktrees/Claudex`. Commits:
+  `432939e` (lock barrier), `a853b8b` (launcher parity, messages, test
+  hygiene), `fe780ba` (Fableplan temp isolation), then this record.
+  `self-update*`, `install.*` and `bootstrap.*` were left to other agents.
+- Fixed, each with a regression:
+  - PowerShell classifies Claude arguments with a port of the Unix grammar:
+    case sensitive names, variadic options, unknown options pass through
+    and stop inspection. `tests/argv-classification-parity.test.cjs` runs
+    50 shared cases through both classifiers (wired into `npm test`,
+    `test.sh` and `test.ps1`), plus end to end cases in both suites.
+  - Shortcuts, model names, fallbacks and config values are case sensitive
+    on Windows as on Unix.
+  - Windows env reader accepts `export`, comments after quoted values and a
+    leading `~`, and names the line of an unterminated quote.
+  - Leader guard text is identical on both platforms
+    (`tests/fixtures/leader-guard.txt`).
+  - Release barriers are never restored by contenders while the owner lives
+    (usage and credential locks, both platforms); the stalled release
+    regression failed before the fix.
+  - Unadvertised model, missing proxy, missing jq and missing CLI messages
+    are actionable and identical across platforms.
+  - Unix resume footer finds sessions for non ASCII project paths.
+  - `ModuleAnalysisCache` in the checkout: written by the
+    `windows-lock-forced-publication-failure-test` launcher child (about 14
+    seconds under a fake USERPROFILE without `AppData\Local`). Fixed in the
+    harness; the new end of suite assertion failed on a run without the
+    fix and passed with it.
+- Verification on `fe780ba` (local only, no hosted CI): full `test.ps1`
+  under Windows PowerShell 5.1 in a fresh clone passed with no
+  `Microsoft` folder left behind; full `./test.sh` in WSL Ubuntu from a
+  Linux side clone passed, including the parity test with both Bash and
+  pwsh; `npm test`, `node scripts/check-docs.mjs`, `bash -n` and
+  `git diff --check` passed. An earlier Windows run failed only because a
+  concurrent suite from another session shared the temporary directory;
+  `fe780ba` isolates that check.
+- Not fixed (documented or out of scope): Claude Code hashes project folder
+  names longer than 200 characters, which neither launcher's resume footer
+  handles; Windows keeps an unquoted inline `#` literal (documented in
+  `docs/configuration.md`); the Windows env reader exports non CLAUDEX
+  names while Unix only sources them; installer quoting of values that
+  contain ` #` belongs to the installer owner.
+- Next action: owner review of the branch, then push and PR through the
+  normal gated flow.
+## CLX-2026-12-14-06: installer hardening (child branch)
+
+- Status: complete locally; awaiting parent review and merge
+- Date/author: 2026-12-14, Claude Code implementation subagent for the
+  repository owner
+- Repo/branch: BeamoTech/Claudex, `t3/installer-hardening` from `322085a`
+  (local only, not pushed), T3 worktree under `~/.t3/worktrees/Claudex`
+- Scope: the deferred installer items from CLX-2026-12-14-01 in
+  `install.sh` and `install.ps1`: bounded backups, exact install lock
+  reclaim, rename based Unix rollback, pinned Node.js 22.24.0 fallback,
+  Claude Code installer HTTPS and failure messages, bootstrap rejection
+  tests. `self-update*` untouched. Claude Code and Codex CLI stay unpinned
+  by decision (see `docs/installation.md`, dependency versions); no Codex
+  version floor because no managed model request depends on the Codex CLI.
+- Regressions: `tests/installer-hardening-regressions.sh`,
+  `tests/installer-hardening.ps1`, `tests/bootstrap-regressions.sh`, and
+  new cases in `tests/bootstrap-windows.test.ps1`. Each installer case
+  failed against `322085a` (with only the test pause hooks added) before the
+  fix; the bootstrap cases are new coverage and passed on existing code.
+- Also fixed: the stray `Microsoft/Windows/PowerShell/ModuleAnalysisCache`
+  from `test.ps1` (open under CLX-2026-12-14-01). Cause: with USERPROFILE
+  overridden, Windows PowerShell 5.1 resolves the local application data
+  folder to an empty path; the suites now set `PSModuleAnalysisCachePath`.
+- Verified locally: full `./test.ps1` (Windows PowerShell 5.1, normal clone)
+  and full `./test.sh` (WSL Ubuntu clone) pass; focused suites, `npm test`,
+  docs lint, `bash -n` and `git diff --check` pass.
+- Remaining acceptance criteria: parent reviews and merges.
+- Next action: parent reviews and merges `t3/installer-hardening`.
+- Found and fixed during verification: pointing `PSModuleAnalysisCachePath`
+  at an empty path (first ModuleAnalysisCache fix) added about two seconds to
+  every child Windows PowerShell 5.1 shell, past the 2 second release grace of
+  `usage-refresh-lock-release-race`, which then failed in 4 of 4 full runs
+  while `322085a` passed. The suites now seed a private copy of the existing
+  cache and otherwise keep the default.
+- Not run: hosted CI matrix, including macOS (BSD `ln`, `stat`, `mv`) and
+  ARM64 paths of the new lock and Node pin; it runs on the PR.
+
+## CLX-2026-12-14-02: helper script audit fixes (child branch)
+
+- Status: merged locally into `fix/gpt6-models-and-production-audit` as
+  `5a0304c`; follow ups below are fixed there
+- Date/author: 2026-12-14, Claude Code implementation subagent for the
+  repository owner
+- Repo/branch: BeamoTech/Claudex, `t3/fix-helper-script-bugs` from `c474897`
+  (local only, not pushed), worktree under `~/.t3/worktrees/Claudex`
+- Scope: the 12 verified audit findings in `codex-session*`, `usage-limit*`
+  and `statusline*`; launchers, installers, preload, skill bridge, model IDs
+  and the proxy pin are owned by another agent and were not changed.
+- Regressions: `tests/helper-audit-regressions.sh` (WSL),
+  `tests/helper-audit-regressions.ps1` (Windows PowerShell 5.1, also checks
+  pwsh 7) and `tests/powershell-encoding.test.cjs`; each case failed against
+  `c474897` before the fix.
+- Evidence: on `13b8d84`, full `./test.sh` passed in WSL from a Linux side
+  clone (631 s) and full `./test.ps1` passed under Windows PowerShell 5.1 from
+  a normal clone. Inside a T3 worktree `./test.ps1` fails the relative root
+  installer check because `.git` is a file there, so `install.ps1` records
+  `archive` instead of `git`; this is an environment limit, not a regression.
+- Remaining acceptance criteria: parent reviews and merges the branch.
+- Next action: parent reviews and merges `t3/fix-helper-script-bugs`.
+- Not fixed, reported to the parent: the usage refresh lock has the same
+  release restoration race on both platforms (bounded by the short lived
+  refresher); Unix drops an app server window without a duration while
+  Windows rejects the whole refresh; a full `./test.ps1` run leaves an
+  untracked `Microsoft/Windows/PowerShell/ModuleAnalysisCache` in the
+  repository root (source step not yet identified).
+- Follow ups, done by the parent on the audit branch: `4f13074` drops an app
+  server window without a duration on Windows as on Unix; the next commit
+  gives the usage refresh lock the same release barrier as the credential
+  lock on both platforms. Each has a regression in both helper audit suites
+  that failed before the fix. The `ModuleAnalysisCache` item stays open
+  under CLX-2026-12-14-01.
+
+## CLX-2026-12-14-01: production audit, GPT-6 model migration, bug sweep
+
+- Status: in progress
+- Date/author: 2026-12-14, Claude Code session for the repository owner
+- Repo/branch: BeamoTech/Claudex, `fix/gpt6-models-and-production-audit`
+  from `main` at `ce4099c` (local only, not pushed)
+- Request: audit Claudex against the latest upstream versions, fix every bug
+  found, and update claudex.work with current model graphics (GPT-6.3 Astra).
+- Findings so far:
+  - Managed models are hardwired to GPT-5.6 Sol/Terra/Luna, which the Codex
+    catalog now marks legacy. CLIProxyAPI v8.1.27 hides `gpt-5.6-sol` and
+    `gpt-5.6-terra`; the pin is still 7.2.80. `gpt-6.3-astra` shipped
+    2026-12-11 and needs Codex CLI 0.177.0 or newer.
+  - Windows: `Protect-PrivatePath` (`Set-Acl`) fails with
+    `SeSecurityPrivilege` for non elevated users whenever the target already
+    has a protected DACL, which Claudex itself creates. Reproduced on Windows
+    10.0.26300 under PowerShell 5.1 and 7.7; direct `SetNamedSecurityInfoW`
+    succeeds.
+- Remaining acceptance criteria: migrate models and proxy pin on both
+  platforms with tests; fix verified audit findings with regression tests;
+  full `test.sh` (WSL) and `test.ps1` (Windows PowerShell 5.1) pass; website
+  updated with tests passing; PR opened only with owner approval.
+- Next action: see the latest checkpoint below.
+
+### Checkpoint 2026-12-14 (final local state)
+
+- Status: source work complete and verified locally; waiting on owner
+  approval for push, PR, release and website deploy. Nothing is pushed.
+- Head `df04183` (25 commits over `main`). All three child branches are
+  merged; the helper audit follow ups are fixed with regressions.
+- Passing on `df04183`: full `test.ps1` (Windows PowerShell 5.1), full
+  `./test.sh` (WSL Ubuntu), `npm test`, `check-docs`, `bash -n` on every
+  shell entry point, `git diff --check` against `main`.
+- Not run: hosted CI matrix (macOS, Ubuntu, Windows, Node 18, legacy Linux,
+  package artifacts). It runs automatically on the PR; do not trigger it
+  manually.
+- Next actions, each needing owner approval:
+  1. Push the branch and open a PR to `main`; follow the Greptile rules.
+  2. After merge, release: bump `package.json`, turn Unreleased into the new
+     SemVer in the CHANGELOG, tag, publish the GitHub Release, update
+     Homebrew and Scoop with exact asset hashes.
+  3. Then deploy the website branch `feat/gpt6-model-lineup` (`845ac73`).
+- Owner decisions still open: CODEOWNERS and MAINTAINERS still name the
+  retired BeamoINT owner; LICENSE holder name; WinGet ID `BeamoINT.Claudex`;
+  registering the free BeamoINT name defensively (its old repository URL
+  redirects, which is a repository takeover risk); a release approval gate.
+- Deferred engineering items: the stray `ModuleAnalysisCache` from
+  `test.ps1` (USERPROFILE points at a fake home, so the local app data
+  folder resolves empty; not reproduced in isolation); UW-3 parity items;
+  installer items (unbounded backups, install lock stale reclaim race, `cp -p`
+  rollback while a binary runs, Node checksums fetched from the same moving
+  location, unpinned Claude installer and Codex npm package, untested in
+  repository bootstraps).
+
+### Checkpoint 2026-12-14 (evening)
+
+- Local head `6dbc00b` on `fix/gpt6-models-and-production-audit`; not pushed.
+  Everything in the afternoon checkpoint is committed, plus the merged skill
+  bridge and preload branch, the merged launcher audit branch, the
+  `/model astraplan` alias, the PATH registry fix, linked worktree install
+  detection and the updater percent quoting fix.
+- Passing on `6dbc00b`: full `test.ps1` under Windows PowerShell 5.1, full
+  `./test.sh` in WSL Ubuntu, `npm test` on Windows, `bash -n` on all shell
+  entry points, `check-docs`.
+- Pending: merge the helper audit child (`t3/fix-helper-script-bugs`) and
+  rerun both full suites.
+- Website: branch `feat/gpt6-model-lineup`, commit `845ac73`, local only.
+  Deploy only after a Claudex release ships, with owner approval.
+- Release steps (owner approval): bump `package.json` and the CHANGELOG, tag,
+  publish the GitHub Release, update Homebrew and Scoop with exact hashes.
+
+### Checkpoint 2026-12-14 (afternoon)
+
+- Committed locally: `1e235cc` Windows private ACL repair for non elevated
+  users (regression `tests/windows-private-acl.test.ps1`).
+- Uncommitted in the working tree, being verified:
+  - GPT-6 migration on both platforms: Astra default, Sol, Terra, Luna,
+    Astraplan (`--solplan` alias); retired GPT-5.6 config migrates with a
+    notice; explicit retired `--model` exits 2; context 272k/200k.
+  - CLIProxyAPI pin 8.1.27. All six assets were downloaded and hashed
+    independently, and the hashes match the GitHub digests. The v8 config keys
+    and the `-version` format were checked.
+  - Archive self update now refreshes a stale managed proxy on both
+    platforms, with regressions that fail without the fix.
+  - Canonical repository: BeamoINT to BeamoTech in code, receipts, docs and
+    links. Legacy receipts are still accepted, and Homebrew upgrades are tap
+    aware.
+- Verification so far:
+  - Passing: `check-docs`, installer and self update regressions (WSL).
+  - Windows `test.ps1` run 1 found a real PS scope bug in the model migration,
+    which is now fixed.
+  - Windows run 2 failed on a 20s lock contender timeout, likely load
+    (concurrent WSL suite). Rerun pending.
+  - The full WSL `test.sh` result is pending.
+- Child branches to merge:
+  - `t3/fix-skill-bridge-preload-bugs` (head `b0b1898`, 10 fixes). Needs
+    `node tests/skill-security.test.cjs` and `node tests/skill-bridge.test.cjs`
+    on Linux or macOS for the file symlink and case sensitive cases.
+  - Launcher fixes child still running.
+- Still to do:
+  - Add the `/model astraplan` preload alias after the merge.
+  - Helper audit fixes (`codex-session`, `usage-limit`, status line).
+  - Website model graphics.
+  - Cleanup of `refs/claudex-wip/*`, the scratch worktree and the WSL clones.
+- Owner decisions to report (not changed):
+  - CODEOWNERS and MAINTAINERS still name `@BeamoINT`, which no longer
+    exists.
+  - LICENSE holder name.
+  - WinGet ID `BeamoINT.Claudex`.
+  - Register the BeamoINT name defensively.
+  - Release workflow approval gate.
+- A proxy started before an update keeps serving until it stops, because stopping it
+  would break live sessions. Document this or add a restart command later.
+
+## UW-1: Windows forced publication failure contender timeout (resolved)
+
+- Date and author: 2026-12-14, Claude implementation agent.
+- Location: the launcher audit branch, worktree
+  `.t3/worktrees/Claudex/t3-ec83fa3f-1bf9c03891b6592b`, file `test.ps1`
+  (assertion "Windows forced publication failure contender exits").
+- State: fails locally under Windows PowerShell 5.1 on unmodified base
+  `1e235cc` too, so it predates the launcher audit fixes. All earlier
+  assertions, including the new audit regressions, pass.
+- Evidence: the contender child writes nothing to stdout or stderr, has only a
+  `conhost.exe` child, and leaves `.lock-generation.*.tmp` and
+  `.lock-owner.*.tmp` files in the run directory after 20 seconds.
+- Remaining acceptance criteria: root cause found, regression kept, and the
+  full `test.ps1` suite exits 0 on Windows.
+- Next action: trace the lock publication failure path in `claudex.ps1`
+  (`Acquire-OwnedLock` and generation publication) with the forced failure
+  hook and find where the contender waits.
+- Unknown: whether hosted Windows CI also fails there; not run (no push).
+
+## UW-2: launcher audit branch (merged locally into the audit branch)
+
+- Date and author: 2026-12-14, Claude implementation agent.
+- State: commits exist only locally on the launcher audit branch. No push
+  and no PR were requested.
+- Next action: the parent task owner reviews, merges with the parallel model
+  work, and decides on push and PR.
+
+## UW-3: audit follow ups outside the launcher fix scope (deferred)
+
+- Date and author: 2026-12-14, Claude implementation agent.
+- `self-update.ps1` builds `cmd.exe` arguments with `%` doubled, which cmd
+  does not collapse; the launcher now uses `%%cd:~,%`. Done in `69e1fd0`:
+  `ConvertTo-CmdArgument` in `self-update.ps1` now matches the launcher, and a
+  manual `.cmd` round trip kept `100% done` and `%PATH%` literal.
+- Bash and PowerShell parity differences (case insensitive flag matching in
+  PowerShell, multi value option parsing, the private env file readers, and
+  leader guard prompt wording): resolved on `t3/improvement-sweep`, see
+  CLX-2026-12-14-05.
+
+### UW-1 resolution, 2026-12-14
+
+- Root cause: not a hang. With every publication forced to fail, the launcher
+  spends 100 attempts on each of two state locks, which measured 18.9 seconds
+  on this Windows 11 host against a 20 second wait. Commit `28ce008` raises
+  that wait to 60 seconds; the assertion still catches a real hang.
+- Also found: a stray `Microsoft/Windows/PowerShell/ModuleAnalysisCache` file
+  appears in the checkout root during `test.ps1`, which means some test child
+  starts PowerShell without `LOCALAPPDATA`. It is harmless test noise. Resolved in
+  CLX-2026-12-14-05: the writer is the long running
+  `windows-lock-forced-publication-failure-test` launcher child.

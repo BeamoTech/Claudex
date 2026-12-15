@@ -1,6 +1,6 @@
 {
   "name": "claudex-codex",
-  "version": "1.6.4",
+  "version": "1.7.0",
   "private": true,
   "description": "Cross platform compatibility layer for using Codex GPT and native Claude models through Claude Code",
   "type": "module",
@@ -45,7 +45,8 @@
     "check:skills": "node tests/skill-bridge.test.cjs && node tests/skill-contract.test.cjs && node tests/skill-security.test.cjs",
     "check:package-bootstrap": "node tests/package-bootstrap-signals.test.cjs",
     "check:package-setup-lock": "node tests/package-setup-lock.test.cjs",
-    "test": "npm run check:docs && npm run check:preload && npm run check:skills && npm run check:package-bootstrap && npm run check:package-setup-lock",
+    "check:argv-parity": "node tests/argv-classification-parity.test.cjs",
+    "test": "npm run check:docs && npm run check:preload && npm run check:skills && npm run check:package-bootstrap && npm run check:package-setup-lock && npm run check:argv-parity",
     "test:all": "bash ./test.sh",
     "build:release": "bash ./scripts/build-release.sh"
   },
@@ -64,10 +65,10 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/BeamoINT/Claudex.git"
+    "url": "git+https://github.com/BeamoTech/Claudex.git"
   },
   "bugs": {
-    "url": "https://github.com/BeamoINT/Claudex/issues"
+    "url": "https://github.com/BeamoTech/Claudex/issues"
   },
   "homepage": "https://claudex.work",
   "license": "MIT"

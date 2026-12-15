@@ -8,21 +8,46 @@ shows the most common values.
 Do not commit the installed `env` file. It contains a generated local proxy
 key.
 
+## Env file format
+
+On macOS and Linux the launcher sources the env file with Bash. On Windows the
+launcher reads the same format without running it:
+
+- One `NAME=value` assignment per line, optionally prefixed with `export`.
+- Blank lines and lines that start with `#` are ignored.
+- A value in single or double quotes is taken literally and may be followed by
+  a `# comment`.
+- An unquoted value that starts with `~/` names the home directory, and `\ `
+  stands for a space.
+
+Put a comment on its own line or after a quoted value. On Windows an unquoted
+value runs to the end of the line so that Windows paths keep their
+backslashes, and a broken quote stops the launch with the line number. Shell
+expansion such as `$HOME` works only on macOS and Linux. Values are case
+sensitive on every platform, so `CLAUDEX_USAGE_DISPLAY=ON` is rejected.
+
+One Windows exception keeps older installs working: Windows releases before
+1.7.0 read a `CLAUDEX_PROXY_TOKEN` line literally when its value started with
+a quote but did not end with the same quote, such as
+`CLAUDEX_PROXY_TOKEN="abc" # note`. The Windows installer keeps that literal
+key and rewrites the line quoted, so the proxy key never changes on upgrade.
+Write a comment for the token on its own line.
+
 ## Core runtime
 
 | Variable | Default | Accepted values or purpose |
 | --- | --- | --- |
 | `CLAUDEX_CONFIG_DIR` | `~/.config/claudex` | Private config and state root |
 | `CLAUDEX_SETTINGS_FILE` | `<config>/settings.json` | Alternate Claude settings file |
-| `CLAUDEX_MODEL` | `gpt-5.6-sol` | Default model ID |
+| `CLAUDEX_MODEL` | `gpt-6.3-astra` | Default model ID: `gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, or `gpt-6-luna` |
 | `CLAUDEX_PERMISSION_MODE` | `auto` | `manual`, `auto`, `acceptEdits`, `dontAsk`, or `plan` |
-| `CLAUDEX_AUTO_MODE_MODEL` | `gpt-5.6-terra` | Auto mode classifier model; restricted to managed Codex GPT models |
-| `CLAUDEX_BACKGROUND_MODEL` | `gpt-5.6-luna` | Background classifier model |
-| `CLAUDEX_MAX_TOOL_USE_CONCURRENCY` | `3` | Positive integer |
-| `CLAUDEX_MAX_AGENT_CONCURRENCY` | `3` | Positive integer |
+| `CLAUDEX_AUTO_MODE_MODEL` | `gpt-6.2-sol` | Auto mode classifier model; restricted to managed Codex GPT models |
+| `CLAUDEX_BACKGROUND_MODEL` | `gpt-6-luna` | Background classifier model |
+| `CLAUDEX_MAX_TOOL_USE_CONCURRENCY` | `3` | Integer from 1 through 2147483647 |
+| `CLAUDEX_MAX_AGENT_CONCURRENCY` | `3` | Integer from 1 through 2147483647 |
 | `CLAUDEX_MAX_RETRIES` | `15` | Integer from 0 through 15; the default covers the local bridge recovery window |
-| `CLAUDEX_CONTEXT_WINDOW` | `400000` | Integer from 100000 through 1000000 |
-| `CLAUDEX_AUTO_COMPACT_WINDOW` | `280000` | Integer from 100000 through the context window |
+| `CLAUDEX_CONTEXT_WINDOW` | `272000` | Integer from 100000 through 1000000 |
+| `CLAUDEX_AUTO_COMPACT_WINDOW` | `200000` | Integer from 100000 through the context window |
 | `CLAUDEX_PLAN_MODE_POLICY` | `conservative` | `conservative` or `normal` |
 | `CLAUDEX_MOUSE_POINTER_SHAPE` | `pointer` | `pointer`, `default`, or `off` |
 | `CLAUDEX_CHROME_CONFIG_DIR` | normal Claude profile | Optional dedicated first party Claude profile |
@@ -35,6 +60,11 @@ key.
 | `CLAUDEX_CODEX_ADMIN_SKILLS_DIR` | platform admin root | Override Codex's admin skill directory |
 | `CLAUDEX_NODE_BIN` | managed automatically | Private verified Node.js runtime path on legacy Linux distributions |
 
+Numeric settings accept plain decimal digits only. Both launchers reject a
+sign, surrounding whitespace, or a leading zero (other than `0` itself), so a
+value such as `0400000` fails clearly instead of being read differently by
+Bash and PowerShell.
+
 The concurrency values are Claudex safeguards, not promises that an upstream
 account will always accept that many simultaneous requests. Lower them when an
 account or provider has tighter capacity.
@@ -43,7 +73,16 @@ account or provider has tighter capacity.
 
 `CLAUDEX_MODEL`, `CLAUDEX_AUTO_MODE_MODEL`, and `CLAUDEX_BACKGROUND_MODEL`
 configure the managed Codex backed route only. They must remain managed Codex
-GPT model IDs. Native Claude selection is intentionally command scoped:
+GPT model IDs. Values from the retired GPT-5.6 family still start: Claudex
+prints a notice and uses the successor with the same role (`gpt-5.6-sol` to
+`gpt-6.3-astra`, `gpt-5.6-terra` to `gpt-6.2-sol`, and `gpt-5.6-luna` to
+`gpt-6-luna`). Update the env file to keep a deliberate choice. An explicit
+`--model gpt-5.6-*` is rejected with its successor named. The default context
+window matches GPT-6.3 Astra's 272k token window; raise
+`CLAUDEX_CONTEXT_WINDOW` and `CLAUDEX_AUTO_COMPACT_WINDOW` only for a larger
+window model such as GPT-6.2 Sol or GPT-6.1 Terra.
+
+Native Claude selection is intentionally command scoped:
 
 ```text
 claudex --fable
@@ -67,7 +106,7 @@ does not receive the native Claude process's authentication state. Do not copy
 provider variables or credentials between these routes.
 
 `--fableplan` also preserves this boundary. Its native Fable planner and
-managed Terra implementer use different process environments and configuration
+managed Sol implementer use different process environments and configuration
 roots. Claudex transfers the bounded plan through a private temporary file and
 removes it when the workflow ends. The one mebibyte plan limit and validation
 rules are security controls, not public configuration settings.
@@ -118,7 +157,10 @@ they fit.
 | `CLAUDEX_CODEX_AUTH_FILE` | automatic | Explicit credential for advanced usage selection |
 | `CLAUDEX_DISABLE_INTERACTIVE_LOGIN` | `0` | Set to `1` to keep foreground startup browser free and require an explicit `claudex --login` |
 
-Claudex rejects non loopback proxy URLs before sending credentials. A reviewed
+Claudex rejects non loopback proxy URLs before sending credentials. Loopback
+means exactly `localhost`, `127.0.0.1`, or `[::1]` with an optional port and
+trailing slash; other `127.0.0.0/8` addresses and alternate address spellings
+are treated as remote endpoints on every platform. A reviewed
 remote deployment requires both an HTTPS URL and
 `CLAUDEX_ALLOW_REMOTE_PROXY=1`; automatic local process recovery is disabled
 for remote endpoints. Never share or commit `CLAUDEX_PROXY_TOKEN` or any Codex credential.
@@ -130,19 +172,34 @@ recovered blip does not flash as a user facing API error.
 
 | Variable | Default | Accepted values or purpose |
 | --- | --- | --- |
-| `CLAUDEX_AUTO_UPDATE` | `on` | `on` applies stable Claudex releases, `notify` only checks, `off` disables checks |
+| `CLAUDEX_AUTO_UPDATE` | `on` | `on` applies stable Claudex releases, `notify` checks and tells you at launch, `off` disables checks |
 | `CLAUDEX_UPDATE_INTERVAL_SECONDS` | `86400` | 3600 through 2592000 |
 | `CLAUDEX_CLAUDE_AUTO_UPDATE` | `on` | `on` or `off` |
 | `CLAUDEX_CLAUDE_UPDATE_INTERVAL_SECONDS` | `86400` | 3600 through 2592000 |
 | `CLAUDEX_SKIP_CLAUDE_UPDATE` | unset | Set to `1` to skip the install time Claude update |
 
 Claudex and Claude Code use separate non blocking update state and stale lock
-recovery guards. Failed or offline Claudex checks stay quiet in the background
-and use bounded exponential backoff. Inspect or control the stable channel with
-`claudex self-update --status`, `--check`, or `--apply`. Package installations
-delegate updates to their recorded package manager without `sudo`; archive and
-source installations accept only checksum matched stable GitHub release assets.
-An explicit `claudex update` remains Claude Code's native update command.
+recovery guards. Update checks run in a detached process, so they never delay
+startup. Failed or offline Claudex checks stay quiet in the background and
+retry with exponential backoff capped at one day. When the
+GitHub API rate limit is reached (HTTP 403 or 429 without a token), the check
+falls back to the public latest release redirect. Drafts, prereleases, and
+releases older than the installed one are never installed.
+
+Background runs cannot print into a session, so the next launch in a terminal
+prints one line about what the last run found: an applied update, a failed
+update with its reason, or in `notify` mode a newer release. Each notice is
+shown once.
+
+Inspect or control the stable channel with `claudex self-update --status`,
+`--check`, or `--apply`. `--status` shows the last check, the next scheduled
+check, the last applied release, and the last error. A manual `--check` or
+`--apply` reports when another update is already running instead of waiting.
+Package installations delegate updates to their recorded package manager
+without `sudo`; archive and source installations accept only checksum matched
+stable GitHub release assets and restore the previous files when an install
+fails. An explicit `claudex update` remains Claude Code's native update
+command.
 
 ## Installer only overrides
 
@@ -177,7 +234,7 @@ details and are not a stable public interface.
 | `~/.config/claudex/codex-accounts` | Mode restricted local credential bridge |
 | `~/.config/claudex/usage-cache` | Sanitized usage values only |
 | `~/.config/claudex/statusline-cache` | Per session context percentages |
-| `~/.config/claudex/backups` | Private transaction generations containing previous managed files, including env and proxy config, from successful reinstalls |
+| `~/.config/claudex/backups` | Private transaction generations containing previous managed files, including env and proxy config, from successful reinstalls; the newest five are kept |
 
 Run `claudex --doctor` after changing configuration. Invalid values fail fast
 with the accepted range or enum.

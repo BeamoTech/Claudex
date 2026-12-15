@@ -50,7 +50,7 @@ for argument in "$@"; do
     exit 0
   fi
 done
-printf '%s\n' '{"data":[{"id":"gpt-5.6-sol"},{"id":"gpt-5.6-terra"},{"id":"gpt-5.6-luna"}]}'
+printf '%s\n' '{"data":[{"id":"gpt-6.3-astra"},{"id":"gpt-6.2-sol"},{"id":"gpt-6.1-terra"},{"id":"gpt-6-luna"}]}'
 EOF
 cat > "$bin/claude" <<'EOF'
 #!/usr/bin/env bash

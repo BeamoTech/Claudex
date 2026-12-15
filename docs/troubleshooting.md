@@ -42,8 +42,10 @@ directory. Noninteractive installations never start a browser login; run
 
 ## Model is not advertised
 
-Run `claudex --doctor`. The signed in account must advertise Sol, Terra, and
-Luna. Sign into the intended Codex account, update Codex and Claudex, and try
+A launch that stops with `does not advertise any requested model route` names
+the model IDs it asked for. Run `claudex --doctor`. The signed in account must advertise Astra, Sol, Terra,
+and Luna. ChatGPT Free accounts do not include GPT-6.3 Astra or GPT-6.2 Sol;
+start them with `claudex --luna` or set `CLAUDEX_MODEL=gpt-6-luna`. Sign into the intended Codex account, update Codex and Claudex, and try
 again. Claudex will not silently map an unavailable model to a different one.
 
 Temporary provider outages and cooldowns are upstream conditions. Claudex
@@ -75,12 +77,12 @@ Anthropic sign in, plan, region, and model entitlement. Claudex forwards exact
 IDs through `--claude-model MODEL` but never substitutes another Claude model.
 Codex authentication and `claudex --doctor` do not prove native Claude access.
 
-## Fableplan does not start Terra
+## Fableplan does not start Sol
 
 Fableplan fails closed when native Fable exits unsuccessfully or returns an
 empty, oversized, invalid UTF-8, or NUL containing plan. Read the planner error,
 then verify native Fable with `claudex --fable --print "Plan this task"`.
-Fableplan requires one quoted nonempty task string. Terra does not start after
+Fableplan requires one quoted nonempty task string. Sol does not start after
 a planning failure, and the private transfer file is removed during cleanup.
 
 ## Local proxy does not become healthy
@@ -96,6 +98,59 @@ bounded retry window. If `ConnectionRefused` persists:
 4. Run `claudex --doctor` again.
 
 Do not expose the generated proxy port to the network.
+
+## Automatic updates
+
+Start with:
+
+```text
+claudex self-update --status
+```
+
+It shows the installed release, the install method, the last check, the next
+scheduled check, the last applied release, and the last error with the release
+it applies to. Background logs are in `~/.config/claudex/update/claudex`:
+`background.log` on macOS and Linux, `background.stdout.log` and
+`background.stderr.log` on Windows.
+
+- **Could not reach GitHub (offline or rate limited).** The check retries with
+  backoff. Without a token the GitHub API allows 60 requests an hour per
+  address, which shared networks can use up; Claudex then falls back to the
+  public release page, so this error means both were unreachable. Run
+  `claudex self-update --check` once the network is back.
+- **Another Claudex update is already running.** A background update holds the
+  lock. Wait for it to finish, then retry. A lock left by a process that no
+  longer exists is reclaimed automatically.
+- **Checksum mismatch or unsafe archive.** The download did not match the
+  release `SHA256SUMS`, usually because it was truncated. Nothing was changed;
+  the next attempt downloads it again.
+- **Installer failed; restored the previous managed files.** The new release
+  did not install, and the previous files were put back. Run
+  `claudex self-update --apply` to see the installer output.
+- **Package manager does not offer the release yet.** Homebrew and Scoop
+  publish a new release shortly after GitHub does. The current installation is
+  kept and the update is retried later.
+- **WinGet is not a supported Claudex update channel.** Reinstall Claudex with
+  the bootstrap installer from the [installation guide](installation.md).
+
+To stop automatic installs, set `CLAUDEX_AUTO_UPDATE=notify` to be told about
+new releases instead, or `off` to disable checks.
+
+## Compatibility service version after an update
+
+An update installs the newly pinned compatibility service, but a service that an
+earlier release already started keeps serving open sessions until it stops.
+`claudex --doctor` reports the installed binary. To switch right away, close
+every Claudex session and stop the old service; the next `claudex` starts the
+pinned version.
+
+```bash
+pkill -x cliproxyapi
+```
+
+```powershell
+Get-Process -Name 'cliproxyapi*' -ErrorAction SilentlyContinue | Stop-Process
+```
 
 ## `jq` is missing
 

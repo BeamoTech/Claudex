@@ -18,7 +18,12 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
 
-$script:Repository = 'BeamoINT/Claudex'
+# Releases always come from the canonical repository. Receipts written before
+# the move to BeamoTech name the former BeamoINT owner; accept that spelling as
+# the same installation, but never resolve releases through the old name,
+# which is no longer owned by the project.
+$script:Repository = 'BeamoTech/Claudex'
+$script:LegacyReceiptRepository = 'BeamoINT/Claudex'
 $script:ConfigDir = if ($env:CLAUDEX_CONFIG_DIR) { $env:CLAUDEX_CONFIG_DIR } else { Join-Path $env:USERPROFILE '.config\claudex' }
 $script:ReceiptPath = Join-Path $script:ConfigDir 'install.json'
 $script:UpdateDir = Join-Path $script:ConfigDir 'update\claudex'
@@ -525,7 +530,7 @@ function Acquire-UpdateLock {
         }
         Start-Sleep -Milliseconds 20
     }
-    throw 'timed out waiting for another Claudex update operation'
+    throw 'another Claudex update is already running; try again when it finishes'
 }
 
 function Release-UpdateLock {
@@ -553,6 +558,13 @@ function Receive-HttpsFile(
 ) {
     if ($env:CLAUDEX_TEST_MODE -eq '1' -and $env:CLAUDEX_TEST_UPDATE_FIXTURE_DIR) {
         Assert-AllowedUri $Uri
+        if ($env:CLAUDEX_TEST_UPDATE_REQUEST_LOG) {
+            [IO.File]::AppendAllText($env:CLAUDEX_TEST_UPDATE_REQUEST_LOG, "$($Uri.AbsoluteUri)`n", $script:Utf8)
+        }
+        if ($env:CLAUDEX_TEST_UPDATE_OFFLINE -eq '1') { throw 'No such host is known.' }
+        if ($Uri.Host -eq 'api.github.com' -and $env:CLAUDEX_TEST_UPDATE_API_STATUS) {
+            throw "GitHub returned HTTP $($env:CLAUDEX_TEST_UPDATE_API_STATUS) for $Uri"
+        }
         $leaf = [IO.Path]::GetFileName($Uri.AbsolutePath)
         if ($leaf -eq 'latest') { $leaf = 'latest.json' }
         $source = Join-Path $env:CLAUDEX_TEST_UPDATE_FIXTURE_DIR $leaf
@@ -620,11 +632,49 @@ function Receive-HttpsFile(
     throw 'too many update download redirects'
 }
 
+# Return the absolute target of one HTTPS redirect without following it.
+function Get-HttpsRedirectLocation([Uri] $Uri, [int] $TimeoutSeconds) {
+    Assert-AllowedUri $Uri
+    if ($env:CLAUDEX_TEST_MODE -eq '1' -and $env:CLAUDEX_TEST_UPDATE_FIXTURE_DIR) {
+        if ($env:CLAUDEX_TEST_UPDATE_REQUEST_LOG) {
+            [IO.File]::AppendAllText($env:CLAUDEX_TEST_UPDATE_REQUEST_LOG, "$($Uri.AbsoluteUri)`n", $script:Utf8)
+        }
+        if ($env:CLAUDEX_TEST_UPDATE_OFFLINE -eq '1') { throw 'No such host is known.' }
+        $source = Join-Path $env:CLAUDEX_TEST_UPDATE_FIXTURE_DIR 'latest-redirect.txt'
+        if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "GitHub returned HTTP 404 for $Uri" }
+        return ([IO.File]::ReadAllText($source)).Trim()
+    }
+    Add-Type -AssemblyName System.Net.Http
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $handler = New-Object Net.Http.HttpClientHandler
+    $handler.AllowAutoRedirect = $false
+    $client = New-Object Net.Http.HttpClient($handler)
+    $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSeconds)
+    $request = New-Object Net.Http.HttpRequestMessage([Net.Http.HttpMethod]::Get, $Uri)
+    [void]$request.Headers.TryAddWithoutValidation('User-Agent', 'Claudex-Self-Updater/1')
+    $response = $null
+    try {
+        $response = $client.SendAsync($request, [Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+        $statusCode = [int]$response.StatusCode
+        if ($statusCode -notin @(301, 302, 303, 307, 308) -or $null -eq $response.Headers.Location) {
+            throw "GitHub returned HTTP $statusCode for $Uri"
+        }
+        return ([Uri]::new($Uri, $response.Headers.Location)).AbsoluteUri
+    } finally {
+        if ($null -ne $response) { $response.Dispose() }
+        $request.Dispose()
+        $client.Dispose()
+        $handler.Dispose()
+    }
+}
+
 function Get-Receipt {
     $receipt = Read-JsonFile $script:ReceiptPath
     if ($null -eq $receipt) { throw "installation receipt is missing: $($script:ReceiptPath)" }
     $repository = Get-PropertyValue $receipt @('repository')
-    if ([string]$repository -cne $script:Repository) { throw 'installation receipt names an untrusted release repository' }
+    if ([string]$repository -cne $script:Repository -and [string]$repository -cne $script:LegacyReceiptRepository) {
+        throw 'installation receipt names an untrusted release repository'
+    }
     $binDir = Get-PropertyValue $receipt @('binDir')
     if ([string]::IsNullOrWhiteSpace([string]$binDir) -or -not [IO.Path]::IsPathRooted([string]$binDir)) {
         throw 'installation receipt does not contain a valid absolute launcher directory'
@@ -663,14 +713,45 @@ function Get-ReceiptManager($Receipt) {
     }
 }
 
+# The public release page redirect names the same latest stable release and is
+# not subject to the unauthenticated API quota (HTTP 403 or 429). It is only a
+# fallback: assets are still verified against the release SHA256SUMS.
+function Get-LatestReleaseFromRedirect {
+    $prefix = "https://github.com/$($script:Repository)/releases/tag/"
+    try {
+        $location = Get-HttpsRedirectLocation ([Uri]"https://github.com/$($script:Repository)/releases/latest") 20
+    } catch {
+        throw 'could not reach GitHub to check for a stable release (offline or rate limited); will retry later'
+    }
+    if (-not $location.StartsWith($prefix, [StringComparison]::Ordinal)) { throw 'GitHub latest release redirect did not name a release tag' }
+    $tag = $location.Substring($prefix.Length)
+    if (-not $tag.StartsWith('v', [StringComparison]::Ordinal)) { throw "latest release tag is not a stable semantic version: $tag" }
+    $version = ConvertTo-StableVersion $tag.Substring(1) 'latest release tag'
+    $zipName = "claudex-$($version.Text)-windows.zip"
+    $base = "https://github.com/$($script:Repository)/releases/download/v$($version.Text)/"
+    return [pscustomobject]@{
+        Version = $version
+        ZipName = $zipName
+        ZipUri = [Uri]($base + $zipName)
+        ChecksumsUri = [Uri]($base + 'SHA256SUMS')
+        PublishedAt = ''
+    }
+}
+
 function Get-LatestRelease {
     $temporary = Join-Path ([IO.Path]::GetTempPath()) ('claudex-release-' + [guid]::NewGuid().ToString('N') + '.json')
+    $release = $null
+    $apiReached = $false
     try {
-        Receive-HttpsFile ([Uri]"https://api.github.com/repos/$($script:Repository)/releases/latest") $temporary 2097152 20 'application/vnd.github+json'
-        $release = Get-Content -LiteralPath $temporary -Raw | ConvertFrom-Json
+        try {
+            Receive-HttpsFile ([Uri]"https://api.github.com/repos/$($script:Repository)/releases/latest") $temporary 2097152 20 'application/vnd.github+json'
+            $apiReached = $true
+        } catch { $apiReached = $false }
+        if ($apiReached) { $release = Get-Content -LiteralPath $temporary -Raw | ConvertFrom-Json }
     } finally {
         Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue
     }
+    if (-not $apiReached) { return Get-LatestReleaseFromRedirect }
     if ($null -eq $release -or $release.draft -eq $true -or $release.prerelease -eq $true) {
         throw 'GitHub latest release is not a published stable release'
     }
@@ -711,6 +792,9 @@ function New-State($OldState, [hashtable] $Changes) {
     return $result
 }
 
+# A failed release stays recorded while it and the latest release are newer
+# than the installed version, so the launcher can still report it after a
+# later check; otherwise it is settled.
 function Record-CheckSuccess($State, $CurrentVersion, $Release) {
     $now = Get-UnixTime
     $interval = 86400
@@ -721,7 +805,7 @@ function Record-CheckSuccess($State, $CurrentVersion, $Release) {
         }
         $interval = $parsed
     }
-    Write-JsonAtomic $script:StatePath (New-State $State @{
+    $changes = @{
         schemaVersion = 1
         currentVersion = $CurrentVersion.Text
         latestVersion = $Release.Version.Text
@@ -729,10 +813,25 @@ function Record-CheckSuccess($State, $CurrentVersion, $Release) {
         nextCheckAt = $now + $interval
         consecutiveFailures = 0
         lastError = $null
-    })
+    }
+    $keepFailed = $false
+    $failedText = [string] (Get-PropertyValue $State @('lastFailedVersion'))
+    if ($failedText -and (Compare-StableVersion $Release.Version $CurrentVersion) -gt 0) {
+        try { $keepFailed = (Compare-StableVersion (ConvertTo-StableVersion $failedText 'failed version') $CurrentVersion) -gt 0 }
+        catch { $keepFailed = $false }
+    }
+    if (-not $keepFailed) {
+        $changes.lastFailedVersion = $null
+        $changes.lastFailedError = $null
+    }
+    Write-JsonAtomic $script:StatePath (New-State $State $changes)
 }
 
-function Record-CheckFailure($State, [string] $Message) {
+# A failure while applying a known release also records that version and its
+# reason, so the launcher can tell the user which update failed and why. Check
+# failures keep any earlier failed version and reason; lastError may then
+# describe an unrelated check failure.
+function Record-CheckFailure($State, [string] $Message, [string] $FailedVersion = '') {
     $now = Get-UnixTime
     $failures = 1
     $failureProperty = if ($null -ne $State) { $State.PSObject.Properties['consecutiveFailures'] } else { $null }
@@ -742,13 +841,18 @@ function Record-CheckFailure($State, [string] $Message) {
     }
     $power = [Math]::Min(5, $failures - 1)
     $delay = [Math]::Min(86400, 3600 * [Math]::Pow(2, $power)) + (Get-Random -Minimum 0 -Maximum 301)
-    Write-JsonAtomic $script:StatePath (New-State $State @{
+    $changes = @{
         schemaVersion = 1
         lastCheckAt = $now
         nextCheckAt = $now + [int]$delay
         consecutiveFailures = $failures
         lastError = $Message
-    })
+    }
+    if ($FailedVersion) {
+        $changes.lastFailedVersion = $FailedVersion
+        $changes.lastFailedError = $Message
+    }
+    Write-JsonAtomic $script:StatePath (New-State $State $changes)
 }
 
 function Test-BackgroundCheckDeferred($State) {
@@ -827,9 +931,13 @@ function ConvertTo-CmdArgument([string] $Value) {
     # Preserve ordinary batch arguments exactly as direct invocation would;
     # some portable shims compare %1 rather than %~1. Values outside this
     # deliberately narrow safe alphabet remain quoted, with percent expansion
-    # neutralized and delayed expansion disabled by the caller.
+    # neutralized and delayed expansion disabled by the caller. On a command
+    # line cmd does not collapse %%, so write a literal percent as %%cd:~,%:
+    # the first % stays literal and the empty substring of %cd% expands to
+    # nothing, which also stops a following %NAME% from expanding. This
+    # matches the launcher's ConvertTo-CmdArgument.
     if ($Value -match '^[A-Za-z0-9_@.+,=/:\-]+$') { return $Value }
-    return '"' + $Value.Replace('%', '%%').Replace('"', '""') + '"'
+    return '"' + $Value.Replace('%', '%%cd:~,%').Replace('"', '""') + '"'
 }
 
 function Invoke-BoundedProcess([string] $Executable, [string[]] $Arguments, [int] $TimeoutSeconds, [switch] $CaptureOutput) {
@@ -940,7 +1048,7 @@ function Invoke-ManagerUpdate([string] $Manager, $Receipt, $Release) {
         'homebrew' {
             $command = Get-NativeCommand @('brew.exe', 'brew')
             if (-not $command) { throw 'Homebrew-managed install cannot update because brew is not in PATH' }
-            $formula = Get-ManagerPackage $Receipt 'beamoint/tap/claudex'
+            $formula = Get-ManagerPackage $Receipt 'beamotech/tap/claudex'
             Invoke-BoundedProcess $command @('upgrade', $formula) 900
         }
         'scoop' {
@@ -952,10 +1060,9 @@ function Invoke-ManagerUpdate([string] $Manager, $Receipt, $Release) {
             else { Invoke-PackageWrapper $scriptCommand @('update', $package) }
         }
         'winget' {
-            $command = Get-NativeCommand @('winget.exe', 'winget')
-            if (-not $command) { throw 'WinGet-managed install cannot update because winget is not in PATH' }
-            $identifier = Get-ManagerPackage $Receipt 'BeamoINT.Claudex'
-            Invoke-BoundedProcess $command @('upgrade', '--id', $identifier, '--exact', '--version', $Release.Version.Text, '--accept-source-agreements', '--accept-package-agreements', '--disable-interactivity') 900
+            # WinGet is not a published Claudex channel. Never invoke it with a
+            # package ID the project does not control.
+            throw 'WinGet is not a supported Claudex update channel; reinstall Claudex with its bootstrap installer'
         }
         default { throw "unsupported package manager: $Manager" }
     }
@@ -963,7 +1070,7 @@ function Invoke-ManagerUpdate([string] $Manager, $Receipt, $Release) {
     $installedText = Invoke-PackageWrapper $wrapper @('--package-version') -CaptureOutput
     $installedPackageVersion = ConvertTo-StableVersion $installedText 'package-manager wrapper version'
     if ((Compare-StableVersion $installedPackageVersion $Release.Version) -ne 0) {
-        throw "package manager installed $($installedPackageVersion.Text), expected $($Release.Version.Text)"
+        throw "package manager does not offer Claudex $($Release.Version.Text) yet (it has $($installedPackageVersion.Text)); current managed installation was retained and the update will be retried"
     }
     Invoke-PackageWrapper $wrapper @('--package-setup')
     $updatedReceipt = Get-Receipt
@@ -1085,6 +1192,15 @@ function Invoke-ArchiveUpdate($Receipt, $Release) {
     }
 }
 
+# An older stable release is never installed; a source checkout ahead of the
+# latest release is simply reported as such.
+function Get-CheckSummary($Current, $Release) {
+    $comparison = Compare-StableVersion $Release.Version $Current
+    if ($comparison -gt 0) { return "Claudex $($Release.Version.Text) is available (installed: $($Current.Text)). Run: claudex self-update --apply" }
+    if ($comparison -lt 0) { return "Claudex $($Current.Text) is newer than the latest stable release $($Release.Version.Text); nothing to install." }
+    return "Claudex $($Current.Text) is up to date."
+}
+
 function Invoke-Check {
     Acquire-UpdateLock
     try {
@@ -1095,11 +1211,8 @@ function Invoke-Check {
             $receipt = Get-Receipt
             $current = Get-InstalledVersion $receipt
             $release = Get-LatestRelease
-            if ((Compare-StableVersion $release.Version $current) -lt 0) { throw 'latest release is older than the installed version; refusing downgrade' }
             Record-CheckSuccess $state $current $release
-            if ((Compare-StableVersion $release.Version $current) -gt 0) {
-                Write-Notice "Claudex $($release.Version.Text) is available (installed: $($current.Text))."
-            }
+            Write-Notice (Get-CheckSummary $current $release)
         } catch {
             # Checks are deliberately quiet while offline or while GitHub is
             # unavailable. The diagnostic and retry deadline remain available
@@ -1118,17 +1231,18 @@ function Invoke-Apply {
         $state = $null
         try { $state = Read-JsonFile $script:StatePath } catch { $state = $null }
         if (Test-BackgroundCheckDeferred $state) { return }
+        $applyingVersion = ''
         try {
             $receipt = Get-Receipt
             $current = Get-InstalledVersion $receipt
             $release = Get-LatestRelease
             $comparison = Compare-StableVersion $release.Version $current
-            if ($comparison -lt 0) { throw 'latest release is older than the installed version; refusing downgrade' }
-            if ($comparison -eq 0) {
+            if ($comparison -le 0) {
                 Record-CheckSuccess $state $current $release
-                Write-Notice "Claudex $($current.Text) is already current."
+                Write-Notice (Get-CheckSummary $current $release)
                 return
             }
+            $applyingVersion = $release.Version.Text
             $manager = Get-ReceiptManager $receipt
             if ($manager -in @('homebrew', 'scoop', 'winget')) {
                 Invoke-ManagerUpdate $manager $receipt $release
@@ -1141,9 +1255,9 @@ function Invoke-Apply {
                 lastAppliedAt = Get-UnixTime
                 lastAppliedVersion = $release.Version.Text
             })
-            Write-Notice "Updated Claudex to $($release.Version.Text)."
+            Write-Notice "Updated Claudex to $($release.Version.Text). New sessions will use the updated release."
         } catch {
-            try { Record-CheckFailure $state $_.Exception.Message } catch { }
+            try { Record-CheckFailure $state $_.Exception.Message $applyingVersion } catch { }
             throw
         }
     } finally {
@@ -1159,15 +1273,29 @@ function Show-Status {
     $installed = if ($null -ne $receipt) { Get-PropertyValue $receipt @('version', 'currentVersion', 'installedVersion') } else { $null }
     $manager = if ($null -ne $receipt) { Get-ReceiptManager $receipt } else { 'unknown' }
     $latest = Get-PropertyValue $state @('latestVersion')
+    $applied = Get-PropertyValue $state @('lastAppliedVersion')
+    $failed = Get-PropertyValue $state @('lastFailedVersion')
     $lastCheck = Get-PropertyValue $state @('lastCheckAt')
     $nextCheck = Get-PropertyValue $state @('nextCheckAt')
     $lastError = Get-PropertyValue $state @('lastError')
+    $failedError = Get-PropertyValue $state @('lastFailedError')
     [Console]::WriteLine("Installed version: $(if ($installed) { $installed } else { 'unknown' })")
     [Console]::WriteLine("Install method: $manager")
     [Console]::WriteLine("Latest known version: $(if ($latest) { $latest } else { 'unknown' })")
-    [Console]::WriteLine("Last check: $(if ($lastCheck) { $lastCheck } else { 'never' })")
-    [Console]::WriteLine("Next check: $(if ($nextCheck) { $nextCheck } else { 'now' })")
-    if ($lastError) { [Console]::WriteLine("Last check error: $lastError") }
+    if ($applied) { [Console]::WriteLine("Last applied: $applied") }
+    [Console]::WriteLine("Last checked: $(if ($lastCheck) { Format-UnixTime $lastCheck } else { 'never' })")
+    [Console]::WriteLine("Next check: $(if ($nextCheck) { Format-UnixTime $nextCheck } else { 'now' })")
+    if ($failed -and $failedError) { [Console]::WriteLine("Last update error ($failed): $failedError") }
+    elseif ($lastError -and $failed) { [Console]::WriteLine("Last update error ($failed): $lastError") }
+    if ($lastError -and (-not $failed -or ($failedError -and $lastError -ne $failedError))) {
+        [Console]::WriteLine("Last update error: $lastError")
+    }
+}
+
+function Format-UnixTime($Seconds) {
+    [long]$value = 0
+    if (-not [long]::TryParse([string]$Seconds, [ref]$value) -or $value -le 0) { return [string]$Seconds }
+    return ([DateTime]'1970-01-01T00:00:00Z').ToUniversalTime().AddSeconds($value).ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
 }
 
 try {

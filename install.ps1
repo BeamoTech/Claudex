@@ -16,7 +16,11 @@ function Get-AbsoluteInstallDirectory([string] $Value, [string] $VariableName) {
 }
 
 $root = $PSScriptRoot
-$proxyVersion = '7.2.80'
+$proxyVersion = '8.1.27'
+# Managed Node.js fallback: an exact release with SHA-256 digests pinned in
+# Install-ManagedNode for every archive this installer can download.
+$managedNodeVersion = '22.24.0'
+$installBackupGenerations = 5
 $requestedBinDir = if ($env:CLAUDEX_BIN_DIR) { $env:CLAUDEX_BIN_DIR } else { Join-Path $env:USERPROFILE '.local\bin' }
 $requestedConfigDir = if ($env:CLAUDEX_CONFIG_DIR) { $env:CLAUDEX_CONFIG_DIR } else { Join-Path $env:USERPROFILE '.config\claudex' }
 $binDir = Get-AbsoluteInstallDirectory $requestedBinDir 'CLAUDEX_BIN_DIR'
@@ -37,6 +41,7 @@ $selfUpdateTarget = Join-Path $configDir 'self-update.ps1'
 $installReceiptTarget = Join-Path $configDir 'install.json'
 $proxyConfigTarget = Join-Path $configDir 'cliproxyapi.yaml'
 $runDir = Join-Path $configDir 'run'
+$installLockPath = Join-Path $runDir 'install.lock'
 $usageCacheDir = Join-Path $configDir 'usage-cache'
 $launcherTarget = Join-Path $binDir 'claudex.ps1'
 $cmdTarget = Join-Path $binDir 'claudex.cmd'
@@ -54,12 +59,74 @@ $codexInstalledBinDir = ''
 $claudeInstalledBinDir = ''
 $packageManagedInstall = $env:CLAUDEX_PACKAGE_ROOT -or $env:CLAUDEX_INSTALL_METHOD -in @('homebrew', 'scoop', 'winget')
 $installTransaction = $null
-$userPathBeforeInstall = [Environment]::GetEnvironmentVariable('Path', 'User')
 $isWindowsPlatform = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
+# The user PATH lives in HKCU\Environment, usually as REG_EXPAND_SZ with
+# %VARIABLE% references. Environment.GetEnvironmentVariable expands those
+# references and SetEnvironmentVariable writes REG_SZ, which would freeze every
+# entry into a literal path. Read and write the raw value and kind instead.
+# Tests point CLAUDEX_TEST_USER_ENVIRONMENT_KEY at a scratch subkey below
+# HKCU\Software\ClaudexTest so the real user PATH is never modified.
+$userEnvironmentKeyPath = if ($env:CLAUDEX_TEST_USER_ENVIRONMENT_KEY -like 'Software\ClaudexTest\*') { $env:CLAUDEX_TEST_USER_ENVIRONMENT_KEY } else { 'Environment' }
+$userPathChanged = $false
+function Get-UserPathValue {
+    $state = [pscustomobject]@{ Exists = $false; Value = ''; Kind = [Microsoft.Win32.RegistryValueKind]::ExpandString }
+    if (-not $isWindowsPlatform) {
+        $value = [Environment]::GetEnvironmentVariable('Path', 'User')
+        if ($null -ne $value) { $state.Exists = $true; $state.Value = $value }
+        return $state
+    }
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($userEnvironmentKeyPath, $false)
+    if ($null -eq $key) { return $state }
+    try {
+        $name = @($key.GetValueNames() | Where-Object { $_ -ieq 'Path' }) | Select-Object -First 1
+        if ($name) {
+            $state.Exists = $true
+            $state.Value = [string] $key.GetValue($name, '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            $state.Kind = $key.GetValueKind($name)
+        }
+    } finally { $key.Dispose() }
+    return $state
+}
+function Set-UserPathValue($State) {
+    if (-not $isWindowsPlatform) {
+        [Environment]::SetEnvironmentVariable('Path', $(if ($State.Exists) { $State.Value } else { $null }), 'User')
+        return
+    }
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($userEnvironmentKeyPath)
+    try {
+        if ($State.Exists) { $key.SetValue('Path', [string] $State.Value, $State.Kind) }
+        else { $key.DeleteValue('Path', $false) }
+    } finally { $key.Dispose() }
+    if ($userEnvironmentKeyPath -eq 'Environment') {
+        # Clearing an unset variable makes .NET broadcast WM_SETTINGCHANGE, so
+        # new shells see the PATH update exactly as before.
+        [Environment]::SetEnvironmentVariable('CLAUDEX_PATH_REFRESH', $null, 'User')
+    }
+}
+$userPathBeforeInstall = Get-UserPathValue
 
 function Fail([string] $Message) {
     [Console]::Error.WriteLine("install.ps1: $Message")
     exit 1
+}
+
+function Test-PrivatePathSecurity([string] $Path, [Security.Principal.SecurityIdentifier] $Owner, [Security.AccessControl.InheritanceFlags] $Inheritance) {
+    try { $acl = Get-Acl -LiteralPath $Path } catch { return $false }
+    if (-not $acl.AreAccessRulesProtected) { return $false }
+    if (-not $Owner.Equals($acl.GetOwner([Security.Principal.SecurityIdentifier]))) { return $false }
+    $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+    if ($rules.Count -ne 3) { return $false }
+    $expected = @{ $Owner.Value = $false; 'S-1-5-18' = $false; 'S-1-5-32-544' = $false }
+    foreach ($rule in $rules) {
+        $sid = $rule.IdentityReference.Value
+        if (-not $expected.ContainsKey($sid) -or $expected[$sid] -or $rule.IsInherited -or
+            $rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow -or
+            $rule.FileSystemRights -ne [Security.AccessControl.FileSystemRights]::FullControl -or
+            $rule.InheritanceFlags -ne $Inheritance -or
+            $rule.PropagationFlags -ne [Security.AccessControl.PropagationFlags]::None) { return $false }
+        $expected[$sid] = $true
+    }
+    return $true
 }
 
 function Protect-PrivatePath([string] $Path, [bool] $Directory) {
@@ -85,7 +152,64 @@ function Protect-PrivatePath([string] $Path, [bool] $Directory) {
         )
         [void] $security.AddAccessRule($rule)
     }
-    Set-Acl -LiteralPath $Path -AclObject $security
+    # Set-Acl and .NET's SetAccessControl request more than the owner and DACL:
+    # once a path already has a protected DACL, which this function creates,
+    # they fail with SeSecurityPrivilege for a non elevated user. Leave an
+    # already private path untouched, and otherwise apply only the owner and
+    # protected DACL with one Win32 call.
+    $resolvedPath = (Get-Item -LiteralPath $Path -Force).FullName
+    if (Test-PrivatePathSecurity $resolvedPath $currentSid $inheritance) { return }
+    if (-not ('Claudex.PrivateAcl' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+
+namespace Claudex
+{
+    public static class PrivateAcl
+    {
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string sddl, uint revision, out IntPtr descriptor, out uint size);
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool GetSecurityDescriptorOwner(IntPtr descriptor, out IntPtr owner, out bool defaulted);
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool GetSecurityDescriptorDacl(IntPtr descriptor, out bool present, out IntPtr dacl, out bool defaulted);
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+        private static extern uint SetNamedSecurityInfoW(string name, int objectType, uint information, IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl);
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr LocalFree(IntPtr memory);
+
+        public static void Apply(string path, string sddl)
+        {
+            IntPtr descriptor;
+            uint size;
+            if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, out descriptor, out size)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            try
+            {
+                IntPtr owner;
+                IntPtr dacl;
+                bool defaulted;
+                bool present;
+                if (!GetSecurityDescriptorOwner(descriptor, out owner, out defaulted) || owner == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+                if (!GetSecurityDescriptorDacl(descriptor, out present, out dacl, out defaulted) || !present || dacl == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+                const uint OwnerSecurityInformation = 0x1;
+                const uint DaclSecurityInformation = 0x4;
+                const uint ProtectedDaclSecurityInformation = 0x80000000;
+                uint status = SetNamedSecurityInfoW(path, 1, OwnerSecurityInformation | DaclSecurityInformation | ProtectedDaclSecurityInformation, owner, IntPtr.Zero, dacl, IntPtr.Zero);
+                if (status != 0) throw new Win32Exception((int) status);
+            }
+            finally
+            {
+                LocalFree(descriptor);
+            }
+        }
+    }
+}
+'@
+    }
+    $sections = [Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Access
+    [Claudex.PrivateAcl]::Apply($resolvedPath, $security.GetSecurityDescriptorSddlForm($sections))
 }
 
 function Ensure-PrivateDirectory([string] $Path) {
@@ -117,19 +241,47 @@ function Test-TransientDownloadFailure($ErrorRecord) {
     return $null -eq $response
 }
 
-function Receive-FileWithRetry([string] $Uri, [string] $Destination, [int] $TimeoutSeconds = 180) {
+function Get-ResponseUri($Response) {
+    if ($null -eq $Response) { return $null }
+    $base = $Response.PSObject.Properties['BaseResponse']
+    if ($null -eq $base -or $null -eq $base.Value) { return $null }
+    # Windows PowerShell exposes HttpWebResponse.ResponseUri; PowerShell 7
+    # exposes the final request of HttpResponseMessage.
+    $responseUri = $base.Value.PSObject.Properties['ResponseUri']
+    if ($null -ne $responseUri -and $null -ne $responseUri.Value) { return [Uri] $responseUri.Value }
+    $requestMessage = $base.Value.PSObject.Properties['RequestMessage']
+    if ($null -ne $requestMessage -and $null -ne $requestMessage.Value) {
+        $requestUri = $requestMessage.Value.PSObject.Properties['RequestUri']
+        if ($null -ne $requestUri -and $null -ne $requestUri.Value) { return [Uri] $requestUri.Value }
+    }
+    return $null
+}
+
+function Receive-FileWithRetry([string] $Uri, [string] $Destination, [int] $TimeoutSeconds = 180, [switch] $RequireHttps) {
     $lastError = $null
     for ($attempt = 1; $attempt -le 4; $attempt++) {
         Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
+        $response = $null
         try {
-            Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $Destination -TimeoutSec $TimeoutSeconds
-            Protect-PrivatePath $Destination $false
-            return
+            if ($RequireHttps) { $response = Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $Destination -TimeoutSec $TimeoutSeconds -PassThru }
+            else { Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $Destination -TimeoutSec $TimeoutSeconds }
         } catch {
             $lastError = $_
             if ($attempt -eq 4 -or -not (Test-TransientDownloadFailure $_)) { throw }
             Start-Sleep -Seconds ([Math]::Pow(2, $attempt - 1))
+            continue
         }
+        if ($RequireHttps) {
+            # Invoke-WebRequest follows redirects; refuse any download whose
+            # final hop left HTTPS.
+            $finalUri = Get-ResponseUri $response
+            if ($null -eq $finalUri -or $finalUri.Scheme -ne [Uri]::UriSchemeHttps) {
+                Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
+                throw "the download from $Uri did not stay on HTTPS"
+            }
+        }
+        Protect-PrivatePath $Destination $false
+        return
     }
     throw $lastError
 }
@@ -154,20 +306,69 @@ function Write-TextAtomic([string] $Path, [string] $Value) {
     }
 }
 
+# Read a value the way the launcher does: a quoted value is literal and may be
+# followed by a # comment, a value that starts with a quote but does not close
+# it cleanly is unreadable ($null), and an unquoted value runs to the end of
+# the line and keeps its backslashes.
 function ConvertFrom-ClaudexEnvValue([string] $Value) {
     $parsed = $Value.Trim()
-    if ($parsed.Length -ge 2 -and (($parsed.StartsWith("'") -and $parsed.EndsWith("'")) -or ($parsed.StartsWith('"') -and $parsed.EndsWith('"')))) {
-        $parsed = $parsed.Substring(1, $parsed.Length - 2)
-    }
+    if ($parsed -match '^(["''])(.*?)\1(?:\s+#.*)?$') { return $Matches[2] }
+    if ($parsed.StartsWith("'") -or $parsed.StartsWith('"')) { return $null }
     return ($parsed -replace '\\ ', ' ')
 }
 
+# Installers before 1.7.0 wrote CLAUDEX_PROXY_TOKEN unquoted (as a plain
+# NAME=value line) whenever their reader, which removed only a matching pair
+# of outer quotes, returned it unchanged, and read it back literally. A token
+# from the caller's environment could start with a quote, so such a line
+# starts with a quote but does not end with the same quote; installers from
+# 1.7.0 on never write that shape. Launchers before 1.7.0 also read it
+# literally, so that literal value is the key the proxy, and any custom proxy
+# config, already uses: keep it, written quoted, so nothing changes. The
+# other managed keys hold a URL or an absolute Windows path, which cannot
+# start with a quote in a working install, so a broken quote there is a
+# typing mistake.
+function Test-LegacyProxyTokenLine([string] $Line) {
+    if ($Line -cnotmatch '^CLAUDEX_PROXY_TOKEN=(.*)$') { return $false }
+    $value = $Matches[1].Trim()
+    if ($value.Length -eq 0) { return $false }
+    $quote = $value.Substring(0, 1)
+    return ($quote -ceq '"' -or $quote -ceq "'") -and ($value.Length -eq 1 -or -not $value.EndsWith($quote))
+}
+
+# The launcher refuses to start on a value with an unterminated quote, and the
+# Unix installer stops when sourcing such a line fails, so stop the same way
+# and name the line: a self update then keeps the working release.
+function Assert-ClaudexEnvFileReadable {
+    if (-not (Test-Path -LiteralPath $envFile -PathType Leaf)) { return }
+    $lineNumber = 0
+    foreach ($line in [IO.File]::ReadAllLines($envFile)) {
+        $lineNumber++
+        if ($line -notmatch '^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$') { continue }
+        $lineName = $Matches[1]
+        $lineValue = $Matches[2]
+        if ($null -eq (ConvertFrom-ClaudexEnvValue $lineValue) -and -not (Test-LegacyProxyTokenLine $line)) {
+            Fail "$envFile line $lineNumber ($lineName) has an unterminated quote or text after a closing quote; write NAME=value or NAME=`"value`", put comments on their own line, then run the installer again."
+        }
+    }
+}
+
+# An existing unquoted value may start with ~ for the home directory, which the
+# launcher expands; expand it the same way before reusing the value.
+function Expand-ClaudexEnvHome([string] $Value) {
+    if ($Value -ceq '~' -or $Value.StartsWith('~/') -or $Value.StartsWith('~\')) { return $env:USERPROFILE + $Value.Substring(1) }
+    return $Value
+}
+
+# Write the value unquoted when it reads back unchanged, otherwise quoted (a
+# value may start with a quote, for example); fail only when no form round
+# trips.
 function ConvertTo-ClaudexEnvLine([string] $Name, [string] $Value) {
     if ($Value.Contains("`r") -or $Value.Contains("`n")) { Fail "$Name contains an unsupported newline" }
-    if ((ConvertFrom-ClaudexEnvValue $Value) -cne $Value) {
-        Fail "$Name cannot be represented exactly in the cross-platform Claudex environment file"
+    foreach ($candidate in @($Value, ('"' + $Value + '"'), ("'" + $Value + "'"))) {
+        if ((ConvertFrom-ClaudexEnvValue $candidate) -ceq $Value) { return "$Name=$candidate" }
     }
-    return "$Name=$Value"
+    Fail "$Name cannot be represented exactly in the cross-platform Claudex environment file"
 }
 
 function Get-NodeMajorVersion {
@@ -189,11 +390,14 @@ function Add-ProcessPathFirst([string] $Directory) {
 
 function Install-ManagedNode {
     $architecture = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
+    # Digests of the official nodejs.org archives, hashed independently from
+    # the downloaded files and matched against the signed SHASUMS256.txt.
     switch ($architecture) {
-        'x64' { $arch = 'x64' }
-        'arm64' { $arch = 'arm64' }
+        'x64' { $nodeArch = 'x64'; $nodeSha256 = '4263b6f719b291ceec663d4416100e745429f3981e76eb97d362409e635e3366' }
+        'arm64' { $nodeArch = 'arm64'; $nodeSha256 = '05f458a6f16a9f035b1ee8e007416892b081fc3e3ce89f8f60feba99a8efae61' }
         default { Fail "Node.js 18 or newer is unavailable for Windows/$architecture" }
     }
+    $arch = $nodeArch
     $temporary = Join-Path $configDir ('.node-install-' + [guid]::NewGuid().ToString('N'))
     Ensure-PrivateDirectory $temporary
     try {
@@ -206,21 +410,14 @@ function Install-ManagedNode {
             $extracted = Join-Path $temporary 'node-v22-test-win'
             Copy-Item -LiteralPath $source -Destination $extracted -Recurse
         } else {
-            $baseUrl = 'https://nodejs.org/dist/latest-v22.x'
-            $checksums = Join-Path $temporary 'SHASUMS256.txt'
-            Receive-FileWithRetry "$baseUrl/SHASUMS256.txt" $checksums 180
-            $archivePattern = '^([0-9A-Fa-f]{64})\s+(node-v\d+\.\d+\.\d+-win-' + [regex]::Escape($arch) + '\.zip)$'
-            $archiveMatches = @([IO.File]::ReadAllLines($checksums) | ForEach-Object {
-                if ($_ -match $archivePattern) {
-                    [pscustomobject]@{ Digest = $Matches[1].ToLowerInvariant(); Name = $Matches[2] }
-                }
-            })
-            if ($archiveMatches.Count -ne 1) { Fail 'official Node.js checksums did not contain one supported Windows archive' }
-            $archiveName = $archiveMatches[0].Name
+            $archiveName = "node-v$managedNodeVersion-win-$arch.zip"
             $archive = Join-Path $temporary $archiveName
-            Receive-FileWithRetry "$baseUrl/$archiveName" $archive 300
+            [Console]::WriteLine("Downloading verified Node.js $managedNodeVersion for Windows/$arch...")
+            $nodeUri = "https://nodejs.org/dist/v$managedNodeVersion/$archiveName"
+            try { Receive-FileWithRetry $nodeUri $archive 300 -RequireHttps }
+            catch { Fail "could not download Node.js $managedNodeVersion from ${nodeUri}: $($_.Exception.Message)" }
             $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($actual -cne $archiveMatches[0].Digest) { Fail 'official Node.js archive checksum mismatch' }
+            if ($actual -cne $nodeSha256) { Fail "official Node.js archive checksum mismatch for $archiveName" }
             Expand-Archive -LiteralPath $archive -DestinationPath $temporary
             $extracted = Join-Path $temporary $archiveName.Substring(0, $archiveName.Length - 4)
         }
@@ -315,40 +512,147 @@ function Install-CodexCli {
     if (-not (Get-Command codex -ErrorAction SilentlyContinue)) { Fail "Codex CLI was installed but 'codex' was not found in $($script:codexInstalledBinDir)" }
 }
 
+function Invoke-InstallLockTestPause([string] $Stage) {
+    if ($env:CLAUDEX_TEST_MODE -ne '1') { return }
+    $readyFile = [Environment]::GetEnvironmentVariable("CLAUDEX_TEST_INSTALL_LOCK_$($Stage)_READY", 'Process')
+    $continueFile = [Environment]::GetEnvironmentVariable("CLAUDEX_TEST_INSTALL_LOCK_$($Stage)_CONTINUE", 'Process')
+    if (-not $readyFile -or (Test-Path -LiteralPath $readyFile)) { return }
+    [IO.File]::WriteAllText($readyFile, '')
+    if (-not $continueFile) { return }
+    while (-not (Test-Path -LiteralPath $continueFile)) { Start-Sleep -Milliseconds 20 }
+}
+
+# The install lock is run\install.lock with an owner.json record. A stale lock
+# is reclaimed by renaming it to a unique install.lock.quarantine.* barrier and
+# checking that the barrier holds exactly the owner record judged stale. A live
+# lock taken by mistake is renamed back; Directory.Move never replaces or
+# descends into an existing lock. While any barrier exists no installer
+# acquires the lock, and an installer that published its lock while one
+# appeared withdraws it.
 function Read-InstallLockOwner([string] $LockPath) {
     $ownerPath = Join-Path $LockPath 'owner.json'
-    try { return Get-Content -LiteralPath $ownerPath -Raw | ConvertFrom-Json } catch { return $null }
+    try { return Get-Content -LiteralPath $ownerPath -Raw -ErrorAction Stop | ConvertFrom-Json } catch { return $null }
+}
+
+function Get-InstallLockOwnerField($Owner, [string] $Name) {
+    if ($null -eq $Owner) { return '' }
+    $property = $Owner.PSObject.Properties[$Name]
+    if ($null -eq $property -or $null -eq $property.Value) { return '' }
+    return [string] $property.Value
+}
+
+function Test-InstallLockOwnerAlive($Owner) {
+    $ownerPid = 0
+    if (-not [int]::TryParse((Get-InstallLockOwnerField $Owner 'pid'), [ref] $ownerPid) -or $ownerPid -le 0) { return $false }
+    return $null -ne (Get-Process -Id $ownerPid -ErrorAction SilentlyContinue)
+}
+
+function Test-InstallLockOwnerIsSelf($Owner) {
+    return $script:installLockNonce -and (Get-InstallLockOwnerField $Owner 'nonce') -ceq $script:installLockNonce -and
+        (Get-InstallLockOwnerField $Owner 'pid') -eq [string] $PID
+}
+
+function Get-InstallLockAgeSeconds([string] $Path) {
+    try { return ([DateTime]::UtcNow - [IO.Directory]::GetLastWriteTimeUtc($Path)).TotalSeconds } catch { return 0 }
+}
+
+function Get-InstallLockBarriers {
+    return @(Get-ChildItem -LiteralPath (Split-Path $installLockPath -Parent) -Force -Filter 'install.lock.quarantine.*' -ErrorAction SilentlyContinue)
+}
+
+function New-InstallLockQuarantine([string] $Purpose) {
+    return "$installLockPath.quarantine.$Purpose.$PID.$([guid]::NewGuid().ToString('N'))"
+}
+
+function Restore-InstallLockBarrier([string] $Barrier, [int] $Attempts = 250) {
+    for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
+        if (-not (Test-Path -LiteralPath $Barrier)) { return $true }
+        try { [IO.Directory]::Move($Barrier, $installLockPath); return $true } catch { }
+        if ($attempt -lt $Attempts) { Start-Sleep -Milliseconds 20 }
+    }
+    return $false
+}
+
+function Remove-InstallLockDirectory([string] $Path) {
+    Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+function Recover-InstallLockBarriers {
+    foreach ($barrier in Get-InstallLockBarriers) {
+        $owner = Read-InstallLockOwner $barrier.FullName
+        if (Test-InstallLockOwnerIsSelf $owner) { continue }
+        if (Test-InstallLockOwnerAlive $owner) { [void] (Restore-InstallLockBarrier $barrier.FullName 1) }
+        elseif ((Get-InstallLockAgeSeconds $barrier.FullName) -ge 2) { Remove-InstallLockDirectory $barrier.FullName }
+    }
+}
+
+# Renames the canonical lock aside and removes it only when it still carries
+# the owner record that was judged stale.
+function Invoke-InstallLockReclaim([string] $ExpectedNonce, [string] $ExpectedPid) {
+    $quarantine = New-InstallLockQuarantine 'stale'
+    try { [IO.Directory]::Move($installLockPath, $quarantine) } catch { return }
+    $moved = Read-InstallLockOwner $quarantine
+    if ((Get-InstallLockOwnerField $moved 'nonce') -ceq $ExpectedNonce -and (Get-InstallLockOwnerField $moved 'pid') -ceq $ExpectedPid -and
+        -not (Test-InstallLockOwnerAlive $moved) -and (Get-InstallLockAgeSeconds $quarantine) -ge 2) {
+        Remove-InstallLockDirectory $quarantine
+        return
+    }
+    [void] (Restore-InstallLockBarrier $quarantine)
+}
+
+# Removes this installer's own lock, wherever a reclaimer may have moved it.
+function Remove-OwnInstallLock {
+    $candidates = @($installLockPath) + @(Get-InstallLockBarriers | ForEach-Object { $_.FullName })
+    foreach ($candidate in $candidates) {
+        if (-not (Test-InstallLockOwnerIsSelf (Read-InstallLockOwner $candidate))) { continue }
+        $quarantine = New-InstallLockQuarantine 'release'
+        try { [IO.Directory]::Move($candidate, $quarantine) } catch { continue }
+        if (Test-InstallLockOwnerIsSelf (Read-InstallLockOwner $quarantine)) { Remove-InstallLockDirectory $quarantine }
+        elseif ($candidate -eq $installLockPath) { [void] (Restore-InstallLockBarrier $quarantine) }
+        else { try { [IO.Directory]::Move($quarantine, $candidate) } catch { } }
+    }
 }
 
 function Acquire-InstallLock {
-    $lockPath = Join-Path $configDir 'run\install.lock'
-    Ensure-PrivateDirectory (Split-Path $lockPath -Parent)
+    Ensure-PrivateDirectory (Split-Path $installLockPath -Parent)
+    $script:installLockNonce = [guid]::NewGuid().ToString('N')
     $deadline = [DateTime]::UtcNow.AddMinutes(5)
     while ([DateTime]::UtcNow -lt $deadline) {
-        try {
-            [IO.Directory]::CreateDirectory($lockPath) | Out-Null
-            Protect-PrivatePath $lockPath $true
-            # CreateDirectory succeeds for an existing directory, so ownership is
-            # acquired only when owner.json can be created atomically.
-            $ownerPath = Join-Path $lockPath 'owner.json'
-            $stream = New-Object IO.FileStream($ownerPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        Recover-InstallLockBarriers
+        if (@(Get-InstallLockBarriers).Count -gt 0) { Start-Sleep -Milliseconds 100; continue }
+        if (-not (Test-InstallLockOwnerIsSelf (Read-InstallLockOwner $installLockPath))) {
             try {
-                $script:installLockNonce = [guid]::NewGuid().ToString('N')
-                $bytes = $utf8.GetBytes((@{ pid = $PID; nonce = $script:installLockNonce; startedAt = [DateTime]::UtcNow.ToString('o') } | ConvertTo-Json -Compress) + "`n")
-                $stream.Write($bytes, 0, $bytes.Length)
-            } finally { $stream.Dispose() }
-            Protect-PrivatePath $ownerPath $false
-            $script:installLockOwned = $true
-            return
-        } catch [IO.IOException] { }
+                [IO.Directory]::CreateDirectory($installLockPath) | Out-Null
+                Protect-PrivatePath $installLockPath $true
+                # CreateDirectory succeeds for an existing directory, so ownership
+                # is published only when owner.json can be created atomically.
+                $ownerPath = Join-Path $installLockPath 'owner.json'
+                $stream = New-Object IO.FileStream($ownerPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+                try {
+                    $bytes = $utf8.GetBytes((@{ pid = $PID; nonce = $script:installLockNonce; startedAt = [DateTime]::UtcNow.ToString('o') } | ConvertTo-Json -Compress) + "`n")
+                    $stream.Write($bytes, 0, $bytes.Length)
+                } finally { $stream.Dispose() }
+                Protect-PrivatePath $ownerPath $false
+            } catch [IO.IOException], [UnauthorizedAccessException], [Management.Automation.ItemNotFoundException] { }
+        }
+        if (Test-InstallLockOwnerIsSelf (Read-InstallLockOwner $installLockPath)) {
+            # A reclaimer may have moved a live lock aside just before this one
+            # was published. Its barrier must be resolved before anyone proceeds.
+            if (@(Get-InstallLockBarriers).Count -eq 0) {
+                $script:installLockOwned = $true
+                Invoke-InstallLockTestPause 'HELD'
+                return
+            }
+            Remove-OwnInstallLock
+            Start-Sleep -Milliseconds 100
+            continue
+        }
 
-        $owner = Read-InstallLockOwner $lockPath
-        $age = try { [DateTime]::UtcNow - (Get-Item -LiteralPath $lockPath).LastWriteTimeUtc } catch { [TimeSpan]::Zero }
-        $alive = $false
-        if ($owner -and [int] $owner.pid -gt 0) { $alive = $null -ne (Get-Process -Id ([int] $owner.pid) -ErrorAction SilentlyContinue) }
-        if ($age.TotalSeconds -ge 2 -and -not $alive) {
-            $quarantine = "$lockPath.stale.$PID.$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())"
-            try { Move-Item -LiteralPath $lockPath -Destination $quarantine -ErrorAction Stop; Remove-Item -LiteralPath $quarantine -Recurse -Force; continue } catch { }
+        $owner = Read-InstallLockOwner $installLockPath
+        if ((Test-Path -LiteralPath $installLockPath -PathType Container) -and (Get-InstallLockAgeSeconds $installLockPath) -ge 2 -and
+            -not (Test-InstallLockOwnerAlive $owner)) {
+            Invoke-InstallLockTestPause 'RECLAIM'
+            Invoke-InstallLockReclaim (Get-InstallLockOwnerField $owner 'nonce') (Get-InstallLockOwnerField $owner 'pid')
         }
         Start-Sleep -Milliseconds 100
     }
@@ -357,11 +661,7 @@ function Acquire-InstallLock {
 
 function Release-InstallLock {
     if (-not $script:installLockOwned) { return }
-    $lockPath = Join-Path $configDir 'run\install.lock'
-    $owner = Read-InstallLockOwner $lockPath
-    if ($owner -and [string] $owner.nonce -eq $script:installLockNonce -and [int] $owner.pid -eq $PID) {
-        Remove-Item -LiteralPath $lockPath -Recurse -Force -ErrorAction SilentlyContinue
-    }
+    Remove-OwnInstallLock
     $script:installLockOwned = $false
 }
 
@@ -406,7 +706,13 @@ function Restore-InstallTransactionEntries([string] $RootPath, $Entries, [string
         $entry = @($Entries)[$index]
         $expectedPath = [IO.Path]::GetFullPath($ManagedPaths[$index])
         $recordedPath = [IO.Path]::GetFullPath([string] $entry.Path)
-        if (-not $recordedPath.Equals($expectedPath, [StringComparison]::OrdinalIgnoreCase)) {
+        # The managed proxy path carries the pinned version, so a transaction
+        # interrupted under an earlier release records a different proxy file.
+        # Accept only another Claudex managed proxy name in the same directory.
+        $isEarlierManagedProxy = $expectedPath.Equals([IO.Path]::GetFullPath($managedProxy), [StringComparison]::OrdinalIgnoreCase) -and
+            [IO.Path]::GetDirectoryName($recordedPath).Equals([IO.Path]::GetDirectoryName($expectedPath), [StringComparison]::OrdinalIgnoreCase) -and
+            [IO.Path]::GetFileName($recordedPath) -match '^cliproxyapi(-\d+\.\d+\.\d+)?\.exe$'
+        if (-not $recordedPath.Equals($expectedPath, [StringComparison]::OrdinalIgnoreCase) -and -not $isEarlierManagedProxy) {
             $restoreErrors += "transaction manifest contains an unexpected target: $recordedPath"
             continue
         }
@@ -476,6 +782,21 @@ function Recover-IncompleteInstallTransactions([string[]] $ManagedPaths) {
     if ($recovered) { [Console]::WriteLine('Recovered the previous interrupted Claudex installation before continuing.') }
 }
 
+# Keep the newest $installBackupGenerations backup generations. Only directories
+# carrying the installer's own generation name are considered (never links or
+# junctions), and the generation written by this installation is always kept.
+function Remove-OldInstallBackups([string] $Current) {
+    $currentName = Split-Path $Current -Leaf
+    $older = @(Get-ChildItem -LiteralPath (Split-Path $Current -Parent) -Directory -Force -ErrorAction SilentlyContinue | Where-Object {
+        $_.Name -cmatch '^install-\d{8}-\d{6}-\d+$' -and $_.Name -cne $currentName -and
+            -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)
+    } | Sort-Object -Property Name -Descending)
+    for ($index = $installBackupGenerations - 1; $index -lt $older.Count; $index++) {
+        try { Remove-Item -LiteralPath $older[$index].FullName -Recurse -Force -ErrorAction Stop }
+        catch { [Console]::Error.WriteLine("install.ps1: could not remove the old backup $($older[$index].FullName): $($_.Exception.Message)") }
+    }
+}
+
 function Complete-InstallTransaction {
     if ($null -eq $script:installTransaction) { return }
     $transaction = $script:installTransaction
@@ -485,6 +806,7 @@ function Complete-InstallTransaction {
         Move-Item -LiteralPath $transaction.Root -Destination $backupDir
         Protect-PrivatePath $backupDir $true
         [Console]::WriteLine("Backed up the previous managed files to $backupDir")
+        Remove-OldInstallBackups $backupDir
     } else {
         Remove-Item -LiteralPath $transaction.Root -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -522,8 +844,8 @@ function Find-ProxyExecutable {
 function Install-Proxy {
     $architecture = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
     switch ($architecture) {
-        'x64' { $arch = 'amd64'; $expected = 'a8e1a805bae83150d2e1c7e25b4c22714461d4536173f0bd93be8bbc1333be4c' }
-        'arm64' { $arch = 'aarch64'; $expected = '01085cef19e880d8897a79f762a224735e768a11bda4a6a2f988db752b89777e' }
+        'x64' { $arch = 'amd64'; $expected = '231194088689626e8623e4519cfda6a434a969f900e1b5205a67a6d86661bd42' }
+        'arm64' { $arch = 'aarch64'; $expected = '9ec11a930b923e1bf1d0b79aec636ed0bd649112256790b1bf0f50c23b788eca' }
         default { Fail "unsupported Windows CPU architecture: $architecture" }
     }
     $asset = "CLIProxyAPI_${proxyVersion}_windows_${arch}.zip"
@@ -601,6 +923,8 @@ foreach ($existingPrivateManagedPath in $installManagedPaths) {
 Acquire-InstallLock
 try {
 Recover-IncompleteInstallTransactions $installManagedPaths
+# Check the env file before any dependency step or managed file changes.
+Assert-ClaudexEnvFileReadable
 Start-InstallTransaction $installManagedPaths
 
 if (-not $skipDependencies) {
@@ -612,7 +936,10 @@ if (-not $skipDependencies) {
         Ensure-PrivateDirectory $installerDirectory
         $installer = Join-Path $installerDirectory 'install.ps1'
         try {
-            Receive-FileWithRetry 'https://claude.ai/install.ps1' $installer 180
+            # Fetched only over HTTPS from the official host; see
+            # docs/installation.md for why this tracks the latest release.
+            try { Receive-FileWithRetry 'https://claude.ai/install.ps1' $installer 180 -RequireHttps }
+            catch { Fail "could not download Claude Code's native installer from https://claude.ai/install.ps1: $($_.Exception.Message)" }
             & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File $installer
             if ($LASTEXITCODE -ne 0) { Fail "Claude Code's native installer failed with exit code $LASTEXITCODE" }
         } finally { Remove-Item -LiteralPath $installerDirectory -Recurse -Force -ErrorAction SilentlyContinue }
@@ -623,6 +950,15 @@ if (-not $skipDependencies) {
         }
     }
     if ((Get-ProxyVersion $managedProxy) -notlike "*Version: $proxyVersion*") { Install-Proxy }
+} elseif ((Get-ProxyVersion $managedProxy) -notlike "*Version: $proxyVersion*" -and
+    @(Get-ChildItem -LiteralPath $managedBinDir -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -eq 'cliproxyapi.exe' -or $_.Name -match '^cliproxyapi-\d+\.\d+\.\d+\.exe$' }).Count -gt 0) {
+    # Archive self updates skip third party dependency installs, but this
+    # release pins the managed compatibility service at a versioned path. When
+    # an earlier managed copy exists, install the pinned one so the launcher
+    # configuration never points at a missing or superseded binary.
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    Install-Proxy
 }
 
 $nodeMajor = Get-NodeMajorVersion
@@ -668,12 +1004,24 @@ $existingVariables = [ordered]@{}
 $existingLines = @()
 if (Test-Path -LiteralPath $envFile -PathType Leaf) {
     foreach ($line in [IO.File]::ReadAllLines($envFile)) {
-        if ($line -match '^([A-Za-z_][A-Za-z0-9_]*)=(.*)$') {
+        if ($line -match '^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$') {
             $name = $Matches[1]
-            $value = ConvertFrom-ClaudexEnvValue $Matches[2]
+            $rawValue = $Matches[2].Trim()
+            # A legacy proxy token keeps the literal value earlier releases
+            # read; the managed line is rewritten quoted, so the launcher then
+            # reads the same value. Any other unreadable line stopped the
+            # install earlier; if the file changed since, stop and roll back.
+            $parsedValue = if (Test-LegacyProxyTokenLine $line) { $rawValue -replace '\\ ', ' ' } else { ConvertFrom-ClaudexEnvValue $rawValue }
+            if ($null -eq $parsedValue) {
+                Fail "$envFile ($name) has an unterminated quote or text after a closing quote; write NAME=value or NAME=`"value`", put comments on their own line, then run the installer again."
+            }
+            $value = [string] $parsedValue
+            if (-not ($rawValue.StartsWith("'") -or $rawValue.StartsWith('"'))) { $value = Expand-ClaudexEnvHome $value }
             $existingVariables[$name] = $value
         }
-        if ($line -notmatch '^(CLAUDEX_PROXY_TOKEN|CLAUDEX_PROXY_URL|CLAUDEX_PROXY_CONFIG|CLAUDEX_PROXY_BIN|CLAUDEX_CODEX_AUTH_DIR)=') { $existingLines += $line }
+        # Managed lines are rewritten below, whether or not they carried an
+        # export prefix, so a stale copy can never override the new value.
+        if ($line -notmatch '^\s*(?:export\s+)?(CLAUDEX_PROXY_TOKEN|CLAUDEX_PROXY_URL|CLAUDEX_PROXY_CONFIG|CLAUDEX_PROXY_BIN|CLAUDEX_CODEX_AUTH_DIR)\s*=') { $existingLines += $line }
     }
 }
 $proxyToken = if ($env:CLAUDEX_PROXY_TOKEN) { $env:CLAUDEX_PROXY_TOKEN } elseif ($existingVariables['CLAUDEX_PROXY_TOKEN']) { $existingVariables['CLAUDEX_PROXY_TOKEN'] } else { '' }
@@ -765,13 +1113,33 @@ Write-TextAtomic $settingsTarget ($settings | ConvertTo-Json -Depth 100)
 $packageManifest = Get-Content -LiteralPath (Join-Path $root 'package.json') -Raw | ConvertFrom-Json
 $installVersion = [string] $packageManifest.version
 if ($installVersion -notmatch '^\d+\.\d+\.\d+$') { Fail 'package.json contains an invalid Claudex version' }
-$installMethod = if ($env:CLAUDEX_INSTALL_METHOD) { $env:CLAUDEX_INSTALL_METHOD } elseif (Test-Path -LiteralPath (Join-Path $root '.git') -PathType Container) { 'git' } else { 'archive' }
+$installMethod = if ($env:CLAUDEX_INSTALL_METHOD) { $env:CLAUDEX_INSTALL_METHOD } elseif (Test-Path -LiteralPath (Join-Path $root '.git')) { 'git' } else { 'archive' }
 if ($installMethod -notin @('homebrew', 'scoop', 'winget', 'archive', 'git')) { Fail "unsupported CLAUDEX_INSTALL_METHOD: $installMethod" }
-$receipt = [ordered]@{ schema = 1; version = $installVersion; method = $installMethod; binDir = $binDir; repository = 'BeamoINT/Claudex' }
+# Updaters released before the move to BeamoTech run this installer and then
+# reject any receipt that does not name BeamoINT/Claudex, which would roll the
+# update back on every attempt. Keep that legacy spelling when the existing
+# receipt uses it; current updaters accept both and always resolve releases
+# through BeamoTech/Claudex.
+$receiptRepository = 'BeamoTech/Claudex'
+try {
+    if (Test-Path -LiteralPath $installReceiptTarget -PathType Leaf) {
+        $existingReceipt = [IO.File]::ReadAllText($installReceiptTarget) | ConvertFrom-Json
+        $existingRepository = $existingReceipt.PSObject.Properties['repository']
+        if ($null -ne $existingRepository -and [string] $existingRepository.Value -ceq 'BeamoINT/Claudex') { $receiptRepository = 'BeamoINT/Claudex' }
+    }
+} catch { $receiptRepository = 'BeamoTech/Claudex' }
+$receipt = [ordered]@{ schema = 1; version = $installVersion; method = $installMethod; binDir = $binDir; repository = $receiptRepository }
 Write-TextAtomic $installReceiptTarget (($receipt | ConvertTo-Json -Compress) + "`n")
 
-$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-$userEntries = if ($userPath) { @($userPath -split [regex]::Escape([string] $separator)) } else { @() }
+$userPathState = Get-UserPathValue
+$userPath = $userPathState.Value
+$userEntries = @()
+if ($userPath) {
+    foreach ($userEntry in @($userPath -split [regex]::Escape([string] $separator))) {
+        $userEntries += $userEntry
+        $userEntries += [Environment]::ExpandEnvironmentVariables($userEntry)
+    }
+}
 foreach ($pathToAdd in @(
     $codexInstalledBinDir,
     $claudeInstalledBinDir,
@@ -781,10 +1149,13 @@ foreach ($pathToAdd in @(
     if ($pathToAdd -notin $userEntries) {
         $userPath = if ($userPath) { "$pathToAdd$separator$userPath" } else { $pathToAdd }
         $userEntries += $pathToAdd
+        $userPathChanged = $true
         [Console]::WriteLine("Added to your user PATH: $pathToAdd")
     }
 }
-[Environment]::SetEnvironmentVariable('Path', $userPath, 'User')
+if ($userPathChanged) {
+    Set-UserPathValue ([pscustomobject]@{ Exists = $true; Value = $userPath; Kind = $userPathState.Kind })
+}
 
 [Console]::WriteLine("Installed Claudex launcher: $cmdTarget")
 [Console]::WriteLine("Installed isolated config: $configDir")
@@ -813,7 +1184,7 @@ Complete-InstallTransaction
 } finally {
     if ($null -ne $script:installTransaction) {
         Restore-InstallTransaction $installManagedPaths
-        [Environment]::SetEnvironmentVariable('Path', $userPathBeforeInstall, 'User')
+        if ($userPathChanged) { Set-UserPathValue $userPathBeforeInstall }
     }
     Release-InstallLock
 }

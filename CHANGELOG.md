@@ -5,6 +5,197 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-14
+
+### Changed
+
+- Moved managed sessions to the GPT-6 model family. GPT-6.3 Astra is the new
+  default and `--astra` selector, GPT-6.2 Sol backs `--sol`, auto mode, the
+  Fableplan implementer and the `Sol (high)` agent, GPT-6.1 Terra backs
+  `--terra`, and GPT-6 Luna backs `--luna`, the background classifier and the
+  `Luna (medium)` agent.
+- Renamed the combined plan mode to Astraplan (`--astraplan`), where Astra
+  plans and Sol implements; `/model astraplan` selects it inside a session,
+  and `--solplan` and `/model solplan` remain aliases.
+- Lowered the default context window to 272k tokens with automatic compaction
+  at 200k to match GPT-6.3 Astra.
+- Retired GPT-5.6 model IDs in private configuration now move to their GPT-6
+  successor with a notice, retired picker rows are removed, and an explicit
+  `--model gpt-5.6-*` fails with the successor named.
+- Upgraded the verified CLIProxyAPI dependency to 8.1.27 with independently
+  hashed macOS, Linux, and Windows x64 and ARM64 assets.
+- Fell back to the public latest release redirect when the GitHub API rate
+  limit is reached, so update checks keep working on shared networks.
+- Showed readable UTC times, the next scheduled check, the last applied
+  release, and the release an error applies to in
+  `claudex self-update --status` on both platforms.
+- Pinned the fallback Node.js runtime to 22.24.0 with SHA-256 digests for every
+  macOS, Linux, and Windows archive the installers download, instead of
+  trusting a checksum file served from the same moving location as the archive.
+
+### Fixed
+
+- Kept automatic updates working for Windows installs of 1.6.4 and earlier.
+  Their updater rejects a receipt that does not name `BeamoINT/Claudex` after
+  it runs the new installer, so every update rolled back; installers now keep
+  that receipt spelling when it is already present.
+- Made `CLAUDEX_AUTO_UPDATE=notify` tell you about a newer release, and
+  reported an applied or failed background update once at the next launch on
+  both platforms. Background results were previously visible only through
+  `--status`.
+- Reported that another update is already running when
+  `claudex self-update --check` or `--apply` finds the lock held on Unix,
+  instead of exiting silently with success.
+- Retried failed Unix update checks once their backoff expires instead of
+  waiting a full day, and stopped the check before each apply from resetting
+  the failure count, so repeated apply failures back off as intended.
+- Recorded failed Homebrew, Scoop, package setup, and archive extraction steps
+  on Unix with a clear message, instead of exiting without a recorded error
+  and leaving staged files behind.
+- Restored files after a failed update or install by renaming a complete copy
+  into place, so a running Unix launcher is never rewritten in place.
+- Stopped invoking WinGet for a WinGet receipt, which is not a Claudex channel;
+  both platforms now fail with a clear message.
+- Treated a stable release older than the installed one as nothing to install
+  on Windows, as on Unix, instead of recording an error with backoff.
+
+- Kept private Windows state repair working for non elevated users whose files
+  already carry a protected access list.
+- Kept only the newest five installer backup generations after a successful
+  reinstall instead of letting them accumulate without bound.
+- Stopped a second installer from deleting a newer live install lock when both
+  judged the same abandoned lock stale. A stale lock is now removed only when it
+  is exactly the lock that was judged stale.
+- Made a Unix rollback rename each previous file into place, so restoring a
+  running compatibility service no longer fails with a busy text file.
+- Refused a Claude Code installer download on Windows whose redirects left
+  HTTPS, and named the failing step when the Claude Code installer cannot be
+  downloaded or exits with an error.
+- Stopped the status line from showing the plan label after the model was
+  switched away from the plan pair.
+- Refreshed the managed compatibility service during archive self updates so a
+  new pin is installed instead of leaving the previous binary in place, or on
+  Windows, pointing the launcher at a missing versioned binary.
+- Preserved expandable user PATH entries on Windows; installs no longer rewrite
+  the user PATH as a literal string, and test runs no longer touch it.
+- Recovered Windows installs interrupted under an earlier compatibility
+  service pin instead of failing every later install.
+- Recorded failed Unix update applies so `claudex self-update --status` shows
+  the reason, matching Windows.
+- Fixed skill bridge snapshot retention for live sessions, collision suffixes,
+  frontmatter fences with trailing spaces, exact `SKILL.md` publication,
+  locale dependent names under Turkish and other locales, and credential
+  filtering through symbolic links.
+- Kept typed input in sync after a lone Escape or application cursor keys, kept
+  the welcome plan label intact across split writes, and stopped rewriting
+  `/model solplan` on a continuation line.
+- Kept the caller's umask for the Unix Fableplan planner and implementer, so
+  files written in the project are no longer private to the user.
+- Passed the Fableplan task after `--`, so a task that starts with a dash is
+  never parsed as a Claude Code option, and validated the managed Unix
+  configuration before the planner runs.
+- Rejected numeric settings with leading zeros, signs, whitespace, or
+  overflowing values on both platforms instead of accepting them on Unix.
+- Rejected unmanaged `--fallback-model` values on Unix, as on Windows.
+- Kept maintenance commands such as `claudex mcp add` on the isolated Claudex
+  profile when they run from a shell inside a managed session.
+- Stopped Windows proxy recovery and `--doctor` from requiring the configured
+  default model, released the proxy startup lock after a failed recovery, and
+  normalized a trailing slash in `CLAUDEX_PROXY_URL`.
+- Applied the same exact loopback host allowlist on Windows as on Unix.
+- Restored launch only environment variables after an in process PowerShell
+  launch, suppressed the leader prompt for `--agent`, and routed
+  `ultrareview` after global options to the first party profile on Windows.
+- Passed literal percent signs to `.cmd` Claude Code shims unchanged, and
+  preserved `--` and `-name:value` arguments when PowerShell starts the
+  launcher directly.
+- Stopped a usage refresh waiting on another one from restoring the other
+  refresher's released lock, which left a stale lock behind and made the next
+  refresh wait or give up.
+- Kept Windows usage refreshes from the Codex app server when one window has
+  no duration; that window is dropped, as on Unix, instead of discarding the
+  whole snapshot.
+- Passed literal percent signs unchanged to `.cmd` updater shims during
+  Windows self update, matching the launcher.
+- Stopped a credential synchronization waiting on another one from restoring
+  the other owner's released lock, which kept the lock held by the auth
+  watcher for the rest of the session and made later synchronizations time out.
+- Accepted current Codex `auth.json` files that omit `auth_mode` or
+  `tokens.account_id`; the account now comes from the ID token, while API key
+  and malformed files, and files with no account in either place, are still
+  rejected.
+- Cleared cached usage and the usage account selection when a different member
+  of the same ChatGPT workspace signs in, not only when the workspace changes.
+- Retried an invalid `auth.json` with exponential backoff instead of
+  resynchronizing it on every watcher poll.
+- Kept `last_refresh` as its original text when PowerShell 7 synchronizes the
+  bridge credential.
+- Made `claudex --usage-limit --json`, `--cached`, and `--refresh` work on
+  Windows; the options were bound to the wrong parameter.
+- Computed the status line context fallback from the current request instead
+  of the cumulative session input total.
+- Showed a usage window without a reported percentage as unknown instead of
+  100% left, and accepted code review or additional limits that report no
+  windows on Windows.
+- Returned from the Unix app server usage fallback as soon as its response
+  arrives instead of after the full timeout.
+- Kept Windows PowerShell 5.1 from garbling the usage summary separator and
+  warning sign.
+- Matched Claudex and Claude Code options case sensitively on Windows, as on
+  Unix, so `--SOL` and other unknown spellings pass through to Claude Code
+  unchanged, and uppercase model names and configuration values such as
+  `CLAUDEX_USAGE_DISPLAY=ON` are rejected on both platforms.
+- Classified Claude Code arguments with one shared grammar on Windows and Unix,
+  including variadic options such as `--tools`, `--allowedTools`, and
+  `--add-dir`, so values after them are no longer mistaken for maintenance
+  commands or prompts on Windows.
+- Read `export NAME=value`, quoted values followed by a comment, and a
+  leading `~` in the Windows private configuration file, and named the line
+  of an unterminated quote instead of reading the rest of the line as the
+  value. The Windows installer now reads values the same way, so a reinstall
+  replaces managed lines written with `export` instead of leaving a stale
+  local key that overrides the new one, and quotes a proxy token that an
+  earlier installer wrote with a leading quote, keeping the literal value
+  earlier releases read, instead of writing a line the launcher rejects or
+  reads differently. Any other unterminated quote stops the Windows install
+  before any dependency step and names the line, so a self update keeps the
+  working release; the Unix installer likewise stops when sourcing such a
+  file fails.
+- Gave the leader on Windows the same capacity, task, Codex, and plan guidance
+  as on Unix, so Agent Teams and ordinary delegation behave alike on both
+  platforms.
+- Named the requested and fallback models when the signed in Codex account
+  advertises none of them, and suggested a model to start with and
+  `claudex --doctor`; missing compatibility service and `jq` errors now
+  point to the installer, and Windows reports a missing Codex or Claude Code
+  CLI with the same text as Unix.
+- Stopped a usage refresh or credential synchronization from restoring a lock
+  whose owner was still releasing it after a slow start, which left a stale
+  lock behind on slower hosts.
+- Found the resume summary for a Unix project whose path contains non ASCII
+  characters, matching the folder name Claude Code uses.
+- Kept Windows test runs from leaving a PowerShell module analysis cache in
+  the checkout, and from failing when another Claudex test run on the same
+  machine creates Fableplan workspaces in the shared temporary directory.
+- Cleared cached usage and the usage account selection when switching between
+  Codex credentials that carry no account or member identity.
+- Kept a completed Unix credential synchronization successful when its lock
+  cannot be released; the next synchronization recovers that lock as stale.
+- Kept the reason an automatic update failed separate from later check
+  errors, announced a failed update only when that release is newer than the
+  installed one, kept an announced failure from hiding a newer release in
+  notify mode, and never announced the same failure twice.
+- Reported a retired model setting once during Fableplan instead of twice.
+
+### Security
+
+- Removed the bearer token curl configuration even when a Unix usage refresh is
+  interrupted, and swept leftovers from a refresh that was killed outright.
+- Resolved releases, receipts, and project links through the canonical
+  BeamoTech repository. The former BeamoINT owner name is no longer
+  controlled by the project; legacy receipts remain trusted but never select
+  the release source, and Homebrew upgrades keep using an existing tap name.
+
 ## [1.6.4] - 2026-09-27
 
 ### Fixed
@@ -510,29 +701,30 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
 - Claude in Chrome first party profile support.
 - Cross platform regression coverage in GitHub Actions.
 
-[Unreleased]: https://github.com/BeamoINT/Claudex/compare/v1.6.4...HEAD
-[1.6.4]: https://github.com/BeamoINT/Claudex/compare/v1.6.3...v1.6.4
-[1.6.3]: https://github.com/BeamoINT/Claudex/compare/v1.6.2...v1.6.3
-[1.6.2]: https://github.com/BeamoINT/Claudex/compare/v1.6.1...v1.6.2
-[1.6.1]: https://github.com/BeamoINT/Claudex/compare/v1.6.0...v1.6.1
-[1.6.0]: https://github.com/BeamoINT/Claudex/compare/v1.5.8...v1.6.0
-[1.5.8]: https://github.com/BeamoINT/Claudex/compare/v1.5.7...v1.5.8
-[1.5.7]: https://github.com/BeamoINT/Claudex/compare/v1.5.6...v1.5.7
-[1.5.6]: https://github.com/BeamoINT/Claudex/compare/v1.5.5...v1.5.6
-[1.5.5]: https://github.com/BeamoINT/Claudex/compare/v1.5.4...v1.5.5
-[1.5.4]: https://github.com/BeamoINT/Claudex/compare/v1.5.3...v1.5.4
-[1.5.3]: https://github.com/BeamoINT/Claudex/compare/v1.5.1...v1.5.3
-[1.5.1]: https://github.com/BeamoINT/Claudex/compare/v1.5.0...v1.5.1
-[1.5.0]: https://github.com/BeamoINT/Claudex/compare/v1.4.5...v1.5.0
-[1.4.5]: https://github.com/BeamoINT/Claudex/compare/v1.4.4...v1.4.5
-[1.4.4]: https://github.com/BeamoINT/Claudex/compare/v1.4.3...v1.4.4
-[1.4.3]: https://github.com/BeamoINT/Claudex/compare/v1.4.2...v1.4.3
-[1.4.2]: https://github.com/BeamoINT/Claudex/compare/v1.4.1...v1.4.2
-[1.4.1]: https://github.com/BeamoINT/Claudex/compare/v1.4.0...v1.4.1
-[1.4.0]: https://github.com/BeamoINT/Claudex/compare/v1.3.1...v1.4.0
-[1.3.1]: https://github.com/BeamoINT/Claudex/compare/v1.3.0...v1.3.1
-[1.3.0]: https://github.com/BeamoINT/Claudex/compare/v1.2.0...v1.3.0
-[1.2.0]: https://github.com/BeamoINT/Claudex/compare/v1.1.1...v1.2.0
-[1.1.1]: https://github.com/BeamoINT/Claudex/compare/v1.1.0...v1.1.1
-[1.1.0]: https://github.com/BeamoINT/Claudex/compare/v1.0.0...v1.1.0
-[1.0.0]: https://github.com/BeamoINT/Claudex/releases/tag/v1.0.0
+[Unreleased]: https://github.com/BeamoTech/Claudex/compare/v1.7.0...HEAD
+[1.7.0]: https://github.com/BeamoTech/Claudex/compare/v1.6.4...v1.7.0
+[1.6.4]: https://github.com/BeamoTech/Claudex/compare/v1.6.3...v1.6.4
+[1.6.3]: https://github.com/BeamoTech/Claudex/compare/v1.6.2...v1.6.3
+[1.6.2]: https://github.com/BeamoTech/Claudex/compare/v1.6.1...v1.6.2
+[1.6.1]: https://github.com/BeamoTech/Claudex/compare/v1.6.0...v1.6.1
+[1.6.0]: https://github.com/BeamoTech/Claudex/compare/v1.5.8...v1.6.0
+[1.5.8]: https://github.com/BeamoTech/Claudex/compare/v1.5.7...v1.5.8
+[1.5.7]: https://github.com/BeamoTech/Claudex/compare/v1.5.6...v1.5.7
+[1.5.6]: https://github.com/BeamoTech/Claudex/compare/v1.5.5...v1.5.6
+[1.5.5]: https://github.com/BeamoTech/Claudex/compare/v1.5.4...v1.5.5
+[1.5.4]: https://github.com/BeamoTech/Claudex/compare/v1.5.3...v1.5.4
+[1.5.3]: https://github.com/BeamoTech/Claudex/compare/v1.5.1...v1.5.3
+[1.5.1]: https://github.com/BeamoTech/Claudex/compare/v1.5.0...v1.5.1
+[1.5.0]: https://github.com/BeamoTech/Claudex/compare/v1.4.5...v1.5.0
+[1.4.5]: https://github.com/BeamoTech/Claudex/compare/v1.4.4...v1.4.5
+[1.4.4]: https://github.com/BeamoTech/Claudex/compare/v1.4.3...v1.4.4
+[1.4.3]: https://github.com/BeamoTech/Claudex/compare/v1.4.2...v1.4.3
+[1.4.2]: https://github.com/BeamoTech/Claudex/compare/v1.4.1...v1.4.2
+[1.4.1]: https://github.com/BeamoTech/Claudex/compare/v1.4.0...v1.4.1
+[1.4.0]: https://github.com/BeamoTech/Claudex/compare/v1.3.1...v1.4.0
+[1.3.1]: https://github.com/BeamoTech/Claudex/compare/v1.3.0...v1.3.1
+[1.3.0]: https://github.com/BeamoTech/Claudex/compare/v1.2.0...v1.3.0
+[1.2.0]: https://github.com/BeamoTech/Claudex/compare/v1.1.1...v1.2.0
+[1.1.1]: https://github.com/BeamoTech/Claudex/compare/v1.1.0...v1.1.1
+[1.1.0]: https://github.com/BeamoTech/Claudex/compare/v1.0.0...v1.1.0
+[1.0.0]: https://github.com/BeamoTech/Claudex/releases/tag/v1.0.0

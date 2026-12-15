@@ -9,8 +9,17 @@ $fakeBin = Join-Path $temporary 'bin'
 $utf8 = New-Object Text.UTF8Encoding($false)
 $isWindowsPlatform = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
 $script:trackedTestProcesses = @()
+$script:trackedTestProcessLogs = @{}
 $script:testSuiteWatchdog = $null
 $script:testStageFile = Join-Path $temporary 'test-stage.txt'
+# Windows PowerShell writes its module analysis cache under the local
+# application data folder. Under a fake USERPROFILE without AppData\Local that
+# folder resolves to an empty string and the cache lands relative to the child's
+# working directory, which is the checkout. Fake homes therefore carry
+# AppData\Local, children get a private copy of the cache (see below), and the
+# suite proves the checkout stays clean at the end.
+$checkoutModuleAnalysisCache = Join-Path $root 'Microsoft\Windows\PowerShell\ModuleAnalysisCache'
+$checkoutModuleAnalysisCacheExisted = Test-Path -LiteralPath $checkoutModuleAnalysisCache
 
 function Assert-True([bool] $Condition, [string] $Message) {
     if (-not $Condition) { throw "assertion failed: $Message" }
@@ -21,12 +30,14 @@ function Write-TestStage([string] $Message) {
     [Console]::WriteLine("test.ps1: $Message")
 }
 
-function Wait-ForTestPath([string] $Path, [string] $Message, [int] $TimeoutMilliseconds = 20000) {
+# Child PowerShell processes can take many seconds to start on a busy machine,
+# so waits for them are generous; each still asserts the same outcome.
+function Wait-ForTestPath([string] $Path, [string] $Message, [int] $TimeoutMilliseconds = 60000, [string] $PathType = 'Any') {
     $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMilliseconds)
-    while (-not (Test-Path -LiteralPath $Path) -and [DateTime]::UtcNow -lt $deadline) {
+    while (-not (Test-Path -LiteralPath $Path -PathType $PathType) -and [DateTime]::UtcNow -lt $deadline) {
         Start-Sleep -Milliseconds 20
     }
-    Assert-True (Test-Path -LiteralPath $Path) $Message
+    Assert-True (Test-Path -LiteralPath $Path -PathType $PathType) $Message
 }
 
 function Start-TrackedTestProcess([string] $FilePath, [object[]] $ArgumentList, [string] $Label) {
@@ -34,14 +45,42 @@ function Start-TrackedTestProcess([string] $FilePath, [object[]] $ArgumentList, 
     $process = Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -PassThru -WindowStyle Hidden `
         -RedirectStandardOutput ($logBase + '.stdout.log') -RedirectStandardError ($logBase + '.stderr.log')
     $script:trackedTestProcesses += $process
+    $script:trackedTestProcessLogs[$process.Id] = $logBase
     return $process
 }
 
-function Wait-ForTestProcess([Diagnostics.Process] $Process, [string] $Message, [int] $TimeoutMilliseconds = 20000) {
+# A contender that waits on a live lock retries for a bounded time; on a busy
+# machine that, plus PowerShell startup, can take well over 20 seconds. Wait
+# long enough not to fail on load, and show what the process printed when it
+# really does not finish.
+function Wait-ForTestProcess([Diagnostics.Process] $Process, [string] $Message, [int] $TimeoutMilliseconds = 60000) {
     if ($Process.WaitForExit($TimeoutMilliseconds)) { return }
     try { $Process.Kill() } catch { }
     try { $null = $Process.WaitForExit(5000) } catch { }
-    throw "assertion failed: $Message"
+    $details = ''
+    $logBase = $script:trackedTestProcessLogs[$Process.Id]
+    if ($logBase) {
+        foreach ($stream in @('stdout', 'stderr')) {
+            $text = (Read-TestTextShared ($logBase + ".$stream.log")).Trim()
+            if ($text.Length -gt 2000) { $text = $text.Substring($text.Length - 2000) }
+            $details += " $stream=[$text]"
+        }
+    }
+    throw "assertion failed: $Message (no exit after $([int] ($TimeoutMilliseconds / 1000)) s;$details)"
+}
+
+function Read-TestTextShared([string] $Path) {
+    # Detached workers may still hold a file they append to; share the handle
+    # and treat a transient lock or a missing file as empty so polling retries.
+    try {
+        $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+        try {
+            $reader = New-Object IO.StreamReader($stream)
+            try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
+        } finally { $stream.Dispose() }
+    } catch [IO.IOException], [UnauthorizedAccessException] {
+        return ''
+    }
 }
 
 function Remove-TestPathWithRetry([string] $Path, [int] $TimeoutMilliseconds = 5000) {
@@ -54,9 +93,45 @@ function Remove-TestPathWithRetry([string] $Path, [int] $TimeoutMilliseconds = 5
     return -not (Test-Path -LiteralPath $Path)
 }
 
+# Installer runs must never modify the real user PATH. Redirect them to a
+# scratch HKCU key seeded with an expandable PATH entry.
+$testUserEnvironmentKey = "Software\ClaudexTest\Environment-$([guid]::NewGuid().ToString('N'))"
+# With USERPROFILE pointed at a fake home, Windows PowerShell resolves the local
+# application data folder to an empty path, so child shells would write their
+# module analysis cache into the current directory (the repository root). Give
+# them a private copy of the existing cache instead. A cache path that holds no
+# cache adds about two seconds to every child shell, which defeats the timing
+# windows of the lock race tests, so without a cache to copy keep the default.
+$savedModuleAnalysisCachePath = $env:PSModuleAnalysisCachePath
+$moduleAnalysisCacheSource = $env:PSModuleAnalysisCachePath
+if (-not $moduleAnalysisCacheSource) {
+    $localApplicationData = [Environment]::GetFolderPath('LocalApplicationData')
+    if ($localApplicationData) { $moduleAnalysisCacheSource = Join-Path $localApplicationData 'Microsoft\Windows\PowerShell\ModuleAnalysisCache' }
+}
+if ($moduleAnalysisCacheSource -and (Test-Path -LiteralPath $moduleAnalysisCacheSource -PathType Leaf)) {
+    [IO.Directory]::CreateDirectory($temporary) | Out-Null
+    Copy-Item -LiteralPath $moduleAnalysisCacheSource -Destination (Join-Path $temporary 'ModuleAnalysisCache')
+    $env:PSModuleAnalysisCachePath = Join-Path $temporary 'ModuleAnalysisCache'
+}
+$env:CLAUDEX_TEST_USER_ENVIRONMENT_KEY = $testUserEnvironmentKey
+if ($isWindowsPlatform) {
+    $seededEnvironmentKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($testUserEnvironmentKey)
+    try { $seededEnvironmentKey.SetValue('Path', '%USERPROFILE%\claudex-existing-tool', [Microsoft.Win32.RegistryValueKind]::ExpandString) }
+    finally { $seededEnvironmentKey.Dispose() }
+}
 try {
     & (Join-Path $root 'tests/bootstrap-windows.test.ps1')
+    & (Join-Path $root 'tests/installer-hardening.ps1')
+    & (Join-Path $root 'tests/windows-private-acl.test.ps1')
+    & (Join-Path $root 'tests/proxy-recovery-powershell.test.ps1')
+    & (Join-Path $root 'tests/helper-audit-regressions.ps1')
+    & (Join-Path $root 'tests/self-update-hardening.test.ps1')
+    & (Join-Path $root 'tests/self-update-release-upgrade.test.ps1')
+    & node (Join-Path $root 'tests/powershell-encoding.test.cjs')
+    Assert-True ($LASTEXITCODE -eq 0) 'PowerShell scripts are ASCII only or carry a UTF-8 byte order mark'
     [IO.Directory]::CreateDirectory($testConfig) | Out-Null
+    [IO.Directory]::CreateDirectory((Join-Path $testHome 'AppData\Local')) | Out-Null
+    [IO.Directory]::CreateDirectory((Join-Path $testHome 'AppData\Roaming')) | Out-Null
     [IO.Directory]::CreateDirectory($fakeBin) | Out-Null
     if ($isWindowsPlatform -and $env:CI) {
         $testSuiteTimeoutSeconds = 600
@@ -141,7 +216,7 @@ public static class ClaudexTestCurl
             !File.ReadAllText(headerFile).Contains("Authorization: Bearer test-token")) return 91;
         string models = Environment.GetEnvironmentVariable("FAKE_PROXY_MODELS_JSON");
         Console.WriteLine(String.IsNullOrEmpty(models)
-            ? @"{""data"":[{""id"":""gpt-5.6-sol""},{""id"":""gpt-5.6-terra""},{""id"":""gpt-5.6-luna""}]}"
+            ? @"{""data"":[{""id"":""gpt-6.3-astra""},{""id"":""gpt-6.2-sol""},{""id"":""gpt-6.1-terra""},{""id"":""gpt-6-luna""}]}"
             : models);
         return 0;
     }
@@ -427,6 +502,7 @@ if not "%FAKE_CLAUDE_MAINTENANCE_LOG%"=="" (
   >>"%FAKE_CLAUDE_MAINTENANCE_LOG%" echo BUN=%BUN_OPTIONS%
   >>"%FAKE_CLAUDE_MAINTENANCE_LOG%" echo BASE=%ANTHROPIC_BASE_URL%
   >>"%FAKE_CLAUDE_MAINTENANCE_LOG%" echo MANAGED=%CLAUDEX_MANAGED_SESSION%
+  >>"%FAKE_CLAUDE_MAINTENANCE_LOG%" echo CONFIG=%CLAUDE_CONFIG_DIR%
 )
 echo BUN=%BUN_OPTIONS%
 echo BASE=%ANTHROPIC_BASE_URL%
@@ -509,7 +585,7 @@ if ($arg1 -eq 'update') {
 }
 if ($env:FAKE_FABLEPLAN_PLANNER_TASK_FILE -and $arg1 -eq '--safe-mode') {
     [IO.File]::WriteAllLines($env:FAKE_FABLEPLAN_PLANNER_ARGS_FILE, $arguments)
-    [IO.File]::WriteAllText($env:FAKE_FABLEPLAN_PLANNER_TASK_FILE, [string] $arguments[10])
+    [IO.File]::WriteAllText($env:FAKE_FABLEPLAN_PLANNER_TASK_FILE, [string] $arguments[11])
     [IO.File]::WriteAllLines($env:FAKE_FABLEPLAN_PLANNER_ENV_FILE, [string[]] @(
         "PROXY=$env:ANTHROPIC_BASE_URL", "AUTH=$env:ANTHROPIC_AUTH_TOKEN", "CONFIG=$env:CLAUDE_CONFIG_DIR"
     ))
@@ -561,7 +637,8 @@ if ($env:FAKE_CLAUDE_MAINTENANCE_LOG) {
     $arg4 = if ($arguments.Count -gt 3) { $arguments[3] } else { '' }
     [IO.File]::WriteAllLines($env:FAKE_CLAUDE_MAINTENANCE_LOG, [string[]] @(
         "ARG1=$arg1", "ARG2=$arg2", "ARG3=$arg3", "ARG4=$arg4",
-        "BUN=$env:BUN_OPTIONS", "BASE=$env:ANTHROPIC_BASE_URL", "MANAGED=$env:CLAUDEX_MANAGED_SESSION"
+        "BUN=$env:BUN_OPTIONS", "BASE=$env:ANTHROPIC_BASE_URL", "MANAGED=$env:CLAUDEX_MANAGED_SESSION",
+        "CONFIG=$env:CLAUDE_CONFIG_DIR"
     ))
 }
 Write-Output "BUN=$env:BUN_OPTIONS"
@@ -586,7 +663,7 @@ for argument in "$@"; do
     */wham/usage*) [ "${FAKE_USAGE_FAIL:-0}" != 1 ] || exit 22; printf '%s\n' '{"user_id":"private-user","account_id":"private-account","email":"private@example.com","plan_type":"pro","rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":82,"limit_window_seconds":604800,"reset_after_seconds":565127,"reset_at":1784666240},"secondary_window":null},"code_review_rate_limit":null,"additional_rate_limits":[{"limit_name":"GPT-5.3-Codex-Spark","metered_feature":"codex_bengalfox","rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0,"limit_window_seconds":604800,"reset_after_seconds":604800,"reset_at":1784705933},"secondary_window":null}}],"credits":{"has_credits":false,"unlimited":false,"overage_limit_reached":false,"balance":"0"},"spend_control":{"reached":false,"individual_limit":null},"rate_limit_reached_type":null,"rate_limit_reset_credits":{"available_count":1}}'; exit 0 ;;
   esac
 done
-printf '%s\n' '{"data":[{"id":"gpt-5.6-sol"},{"id":"gpt-5.6-terra"},{"id":"gpt-5.6-luna"}]}'
+printf '%s\n' '{"data":[{"id":"gpt-6.3-astra"},{"id":"gpt-6.2-sol"},{"id":"gpt-6.1-terra"},{"id":"gpt-6-luna"}]}'
 '@, $utf8)
         [IO.File]::WriteAllText((Join-Path $fakeBin 'claude'), @'
 #!/bin/sh
@@ -822,11 +899,12 @@ exit 43
                 Assert-True ($maintenanceExit -eq 0) "Windows $maintenanceCommand bypasses missing Claudex configuration"
                 Assert-True (Test-Path -LiteralPath $maintenanceLog -PathType Leaf) "Windows $maintenanceCommand reaches Claude"
                 $maintenanceLines = @([IO.File]::ReadAllLines($maintenanceLog))
-                Assert-True ($maintenanceLines.Count -eq 7) "Windows $maintenanceCommand writes one maintenance launch record"
+                Assert-True ($maintenanceLines.Count -eq 8) "Windows $maintenanceCommand writes one maintenance launch record"
                 Assert-True ($maintenanceLines[0] -eq "ARG1=$maintenanceCommand" -and $maintenanceLines[1] -eq 'ARG2=maintenance-sentinel' -and $maintenanceLines[2] -eq 'ARG3=' -and $maintenanceLines[3] -eq 'ARG4=') "Windows $maintenanceCommand preserves exact Claude argv without managed flags"
                 Assert-True ($maintenanceLines[4] -eq 'BUN=--preload C:/user/preload.cjs') "Windows $maintenanceCommand preserves caller owned Bun options"
                 Assert-True ($maintenanceLines[5] -eq 'BASE=') "Windows $maintenanceCommand clears the managed proxy URL"
                 Assert-True ($maintenanceLines[6] -eq 'MANAGED=') "Windows $maintenanceCommand clears the managed session marker"
+                Assert-True ($maintenanceLines[7] -eq "CONFIG=$missingMaintenanceConfig") "Windows $maintenanceCommand inside a managed session targets the isolated Claudex profile"
             }
             Remove-Item -LiteralPath $maintenanceLog -Force -ErrorAction SilentlyContinue
             $maintenanceSavedPath = $env:PATH
@@ -1005,7 +1083,7 @@ switch ($Action) {
         if ($isWindowsPlatform) {
             # Windows uses an in-process function/executable fixture whose
             # success stream is captured by the containing PowerShell pipeline.
-            $interactiveAuthOutput = (& (Join-Path $root 'claudex.ps1') --terra auth-recovery-test 2>&1 | Out-String)
+            $interactiveAuthOutput = (& (Join-Path $root 'claudex.ps1') --sol auth-recovery-test 2>&1 | Out-String)
         } else {
             # Exercise the Unix launcher through the same process boundary as an
             # installed `claudex` command. The native executable fixture inherits
@@ -1013,11 +1091,11 @@ switch ($Action) {
             # capture can be empty even though Claude ran successfully.
             $authRecoveryShell = (Get-Process -Id $PID).Path
             $interactiveAuthOutput = (& $authRecoveryShell -NoLogo -NoProfile -ExecutionPolicy Bypass `
-                -File (Join-Path $root 'claudex.ps1') --terra auth-recovery-test 2>&1 | Out-String)
+                -File (Join-Path $root 'claudex.ps1') --sol auth-recovery-test 2>&1 | Out-String)
         }
         $windowsLauncherSource = Get-Content -LiteralPath (Join-Path $root 'claudex.ps1') -Raw
         Assert-True ($windowsLauncherSource.Contains('Codex sign-in is required. Opening the official Codex browser login')) 'interactive startup explains official Codex login'
-        Assert-True ($interactiveAuthOutput.Contains('AUTO=gpt-5.6-terra')) 'interactive startup retries after Codex login'
+        Assert-True ($interactiveAuthOutput.Contains('AUTO=gpt-6.2-sol')) 'interactive startup retries after Codex login'
         $interactiveAuthActions = @(Get-Content -LiteralPath $authRecoveryLog)
         Assert-True (@($interactiveAuthActions | Where-Object { $_ -eq 'sync' }).Count -eq 2) 'interactive startup retries auth synchronization once'
         Assert-True (@($interactiveAuthActions | Where-Object { $_ -eq 'login' }).Count -eq 1) 'interactive startup opens one login flow'
@@ -1046,8 +1124,8 @@ switch ($Action) {
         $env:ANTHROPIC_BASE_URL = 'https://managed.invalid'
         $env:ANTHROPIC_AUTH_TOKEN = 'managed-secret'
         $env:CLAUDEX_PROXY_TOKEN = 'managed-proxy-secret'
-        $env:ANTHROPIC_DEFAULT_OPUS_MODEL = 'gpt-5.6-sol'
-        $env:CLAUDE_CODE_AUTO_MODE_MODEL = 'gpt-5.6-terra'
+        $env:ANTHROPIC_DEFAULT_OPUS_MODEL = 'gpt-6.3-astra'
+        $env:CLAUDE_CODE_AUTO_MODE_MODEL = 'gpt-6.2-sol'
         $env:CLAUDEX_INTERACTIVE_TUI = '1'
         $env:CLAUDEX_MANAGED_SESSION = '1'
         $env:BUN_OPTIONS = "$nativeManagedPreload --preload C:/user/preload.cjs"
@@ -1055,7 +1133,7 @@ switch ($Action) {
         Assert-True ($env:CLAUDE_CONFIG_DIR -eq 'Z:\managed-profile') 'native Claude route restores the caller Claude profile'
         Assert-True ($env:ANTHROPIC_BASE_URL -eq 'https://managed.invalid' -and $env:ANTHROPIC_AUTH_TOKEN -eq 'managed-secret') 'native Claude route restores caller provider state'
         Assert-True ($env:CLAUDEX_PROXY_TOKEN -eq 'managed-proxy-secret') 'native Claude route restores the caller proxy token after child exit'
-        Assert-True ($env:ANTHROPIC_DEFAULT_OPUS_MODEL -eq 'gpt-5.6-sol' -and $env:CLAUDE_CODE_AUTO_MODE_MODEL -eq 'gpt-5.6-terra') 'native Claude route restores caller model routing'
+        Assert-True ($env:ANTHROPIC_DEFAULT_OPUS_MODEL -eq 'gpt-6.3-astra' -and $env:CLAUDE_CODE_AUTO_MODE_MODEL -eq 'gpt-6.2-sol') 'native Claude route restores caller model routing'
         Assert-True ($env:CLAUDEX_INTERACTIVE_TUI -eq '1' -and $env:CLAUDEX_MANAGED_SESSION -eq '1' -and $env:BUN_OPTIONS -eq "$nativeManagedPreload --preload C:/user/preload.cjs") 'native Claude route restores caller session and Bun state'
     } finally {
         foreach ($nativeName in $nativeSavedEnvironment.Keys) {
@@ -1067,8 +1145,8 @@ switch ($Action) {
     Assert-True ($nativeClaudeOutput.Contains('BASE=') -and -not $nativeClaudeOutput.Contains('BASE=https://managed.invalid')) 'native Claude route removes the compatibility provider'
     Assert-True ($nativeClaudeOutput.Contains('AUTH_TOKEN=') -and -not $nativeClaudeOutput.Contains('AUTH_TOKEN=managed-secret')) 'native Claude route removes the compatibility provider credential'
     Assert-True ($nativeClaudeOutput.Contains('PROXY_TOKEN=') -and -not $nativeClaudeOutput.Contains('PROXY_TOKEN=managed-proxy-secret')) 'native Claude route never exposes the Claudex proxy token'
-    Assert-True ($nativeClaudeOutput.Contains('OPUS=') -and -not $nativeClaudeOutput.Contains('OPUS=gpt-5.6-sol')) 'native Claude route removes managed model aliases'
-    Assert-True ($nativeClaudeOutput.Contains('AUTO=') -and -not $nativeClaudeOutput.Contains('AUTO=gpt-5.6-terra')) 'native Claude route removes managed classifier routing'
+    Assert-True ($nativeClaudeOutput.Contains('OPUS=') -and -not $nativeClaudeOutput.Contains('OPUS=gpt-6.3-astra')) 'native Claude route removes managed model aliases'
+    Assert-True ($nativeClaudeOutput.Contains('AUTO=') -and -not $nativeClaudeOutput.Contains('AUTO=gpt-6.2-sol')) 'native Claude route removes managed classifier routing'
     Assert-True ($nativeClaudeOutput.Contains('BUN=--preload C:/user/preload.cjs')) 'native Claude route preserves non-Claudex Bun options'
     Assert-True ($nativeClaudeOutput.Contains('INTERACTIVE=') -and -not $nativeClaudeOutput.Contains('INTERACTIVE=1')) 'native Claude route removes Claudex session state'
 
@@ -1151,10 +1229,10 @@ process.stdout.write(JSON.stringify({ addDirs: [], pluginDirs: [], instructions:
         $env:CLAUDEX_SKILL_BRIDGE_HELPER = $instructionBridgeProbe
         $env:CLAUDEX_TEST_INSTRUCTION_BRIDGE_LOG = $instructionBridgeLog
         Remove-Item Env:CLAUDEX_INSTRUCTION_BRIDGE -ErrorAction SilentlyContinue
-        & (Join-Path $root 'claudex.ps1') --terra instruction-default-test | Out-Null
+        & (Join-Path $root 'claudex.ps1') --sol instruction-default-test | Out-Null
         Assert-True ([IO.File]::ReadAllText($instructionBridgeLog) -eq 'on') 'instruction bridge defaults to on and is passed to the bridge child'
         $env:CLAUDEX_INSTRUCTION_BRIDGE = 'off'
-        & (Join-Path $root 'claudex.ps1') --terra instruction-disabled-test | Out-Null
+        & (Join-Path $root 'claudex.ps1') --sol instruction-disabled-test | Out-Null
         Assert-True ([IO.File]::ReadAllText($instructionBridgeLog) -eq 'off') 'instruction bridge passes an explicit off value to the bridge child'
         if ($isWindowsPlatform) {
             $savedErrorPreference = $ErrorActionPreference
@@ -1195,12 +1273,12 @@ process.stdout.write(JSON.stringify({ addDirs: [], pluginDirs: [], instructions:
     $env:FAKE_CLAUDE_ARGUMENT_LOG = $classifierClaudeLog
     $env:FAKE_CODEX_AUTH_ARGS_LOG = $classifierCodexLog
     try {
-        $output = (& (Join-Path $root 'claudex.ps1') --terra test-prompt | Out-String)
+        $output = (& (Join-Path $root 'claudex.ps1') --sol test-prompt | Out-String)
     } finally {
         Remove-Item Env:FAKE_CLAUDE_ARGUMENT_LOG -ErrorAction SilentlyContinue
         Remove-Item Env:FAKE_CODEX_AUTH_ARGS_LOG -ErrorAction SilentlyContinue
     }
-    if (-not $output.Contains('AUTO=gpt-5.6-terra')) {
+    if (-not $output.Contains('AUTO=gpt-6.2-sol')) {
         $proxyRecoveryLog = Join-Path $testConfig 'logs\proxy-recovery.log'
         $proxyRecoveryDetail = if (Test-Path -LiteralPath $proxyRecoveryLog -PathType Leaf) {
             Get-Content -LiteralPath $proxyRecoveryLog -Raw
@@ -1229,30 +1307,30 @@ process.stdout.write(JSON.stringify({ addDirs: [], pluginDirs: [], instructions:
         $directCodexStatusExit = $LASTEXITCODE
         throw "assertion failed: auto classifier; resolved Claude commands: $claudeResolution; Claude argv: $classifierClaudeArguments; Codex argv: $classifierCodexArguments; direct Codex status exit: $directCodexStatusExit; source auth exists: $(Test-Path -LiteralPath (Join-Path $testCodexDir 'auth.json') -PathType Leaf); sanitized output: $safeOutput; proxy diagnostics: $proxyRecoveryDetail"
     }
-    Assert-True ($output.Contains('BG=gpt-5.6-luna')) 'background classifier'
-    Assert-True ($output.Contains('SUBAGENT=') -and -not $output.Contains('SUBAGENT=gpt-5.6-terra')) 'native Claude subagent routing is not globally overridden'
+    Assert-True ($output.Contains('BG=gpt-6-luna')) 'background classifier'
+    Assert-True ($output.Contains('SUBAGENT=') -and -not $output.Contains('SUBAGENT=gpt-6.2-sol')) 'native Claude subagent routing is not globally overridden'
     Assert-True ($output.Contains('ADDITIONAL_DIR_MD=1')) 'generated overlay CLAUDE.md files are enabled for additional directories'
     Assert-True ($output.Contains('CONCURRENCY=3')) 'tool concurrency'
     Assert-True ($output.Contains('RETRIES=15')) 'bounded retries cover bridge recovery'
-    Assert-True ($output.Contains('CONTEXT=400000')) 'context window'
-    Assert-True ($output.Contains('COMPACT=280000')) 'compaction window'
+    Assert-True ($output.Contains('CONTEXT=272000')) 'context window'
+    Assert-True ($output.Contains('COMPACT=200000')) 'compaction window'
     Assert-True ($output.Contains('NO_FLICKER=1')) 'stable rendering'
     Assert-True ($output.Contains('ACCESSIBILITY=1')) 'native terminal cursor'
     Assert-True ($output.Contains('DISABLE_1M=1')) 'proxied sessions hide the unsupported Anthropic 1M selector'
-    Assert-True ($output.Contains('FABLE=gpt-5.6-sol')) 'Fable selector routes to Sol'
-    Assert-True ($output.Contains('FABLE_NAME=GPT-5.6 Sol')) 'Fable selector exposes the Sol display name'
-    Assert-True ($output.Contains('OPUS=gpt-5.6-sol')) 'single Sol alias'
-    Assert-True ($output.Contains('OPUS_NAME=GPT-5.6 Sol')) 'friendly name'
+    Assert-True ($output.Contains('FABLE=gpt-6.3-astra')) 'Fable selector routes to Sol'
+    Assert-True ($output.Contains('FABLE_NAME=GPT-6.3 Astra')) 'Fable selector exposes the Sol display name'
+    Assert-True ($output.Contains('OPUS=gpt-6.3-astra')) 'single Sol alias'
+    Assert-True ($output.Contains('OPUS_NAME=GPT-6.3 Astra')) 'friendly name'
     Assert-True ($output.Contains('BUN=--preload')) 'proxied session preload'
     Assert-True ($output.Contains('INTERACTIVE=') -and -not $output.Contains('INTERACTIVE=1')) 'non-interactive output filter remains available'
     Assert-True ($output.Contains('POWERSHELL_TOOL=1')) 'native PowerShell tool'
     Assert-True ($output.Contains('--permission-mode auto')) 'auto permissions'
-    Assert-True ($output.Contains('--model gpt-5.6-terra')) 'startup model'
+    Assert-True ($output.Contains('--model gpt-6.2-sol')) 'startup model'
     Assert-True ($output.Contains('--add-dir')) 'Claude and Codex skill overlay forwarded'
     Assert-True ($output.Contains('Do not spawn or delegate to additional agents')) 'nested agent guard'
     Assert-True ($output.Contains('Unless you are a teammate in a native Agent Team that the user explicitly requested')) 'team-compatible subagent task ownership'
-    Assert-True ($output.Contains('Native Agent Teams may be created only when the user explicitly requests')) 'explicit Agent Teams remain available within the managed capacity'
-    Assert-True ($output.Contains('for ordinary Agent delegation, the Sol leader owns')) 'ordinary delegation retains Sol task ownership'
+    Assert-True ($output.Contains('Create a native Agent Team only when the user explicitly requests one')) 'explicit Agent Teams remain available within the managed capacity'
+    Assert-True ($output.Contains('for ordinary Agent delegation, the leader owns')) 'ordinary delegation retains Sol task ownership'
     Assert-True ($output.Contains('Before every final answer, call TaskList and reconcile every entry')) 'leader task reconciliation'
     Assert-True ($output.Contains('Never leave stale in_progress tasks after their work is done')) 'stale task guard'
     Assert-True ($output.Contains('operate as a Codex coding agent inside Claude Code')) 'Codex tuning guard'
@@ -1260,13 +1338,13 @@ process.stdout.write(JSON.stringify({ addDirs: [], pluginDirs: [], instructions:
     Assert-True ($output.Contains('Never repeat a question the user already answered')) 'no-repeat question guard'
     Assert-True ($output.Contains('claudex-codex-skill-references')) 'Codex skill reference compatibility plugin forwarded'
     Assert-True ($output.Contains('Do not call EnterPlanMode')) 'conservative plan mode guard'
-    Assert-True ($output.Contains('"Terra (high)"')) 'Terra agent name includes its configured effort'
+    Assert-True ($output.Contains('"Sol (high)"')) 'Terra agent name includes its configured effort'
     Assert-True ($output.Contains('"Luna (medium)"')) 'Luna agent name includes its configured effort'
-    Assert-True ($output.Contains('Terra (high) - Audit JSON parser bugs')) 'model, effort, and task activity label guidance'
+    Assert-True ($output.Contains('Sol (high) - Audit JSON parser bugs')) 'model, effort, and task activity label guidance'
     Assert-True (-not $output.Contains('"claudex-deep"')) 'legacy deep alias removed'
     Assert-True (-not $output.Contains('"claudex-builder"')) 'legacy builder alias removed'
     Assert-True (-not $output.Contains('"claudex-fast"')) 'legacy fast alias removed'
-    Assert-True (-not $output.Contains('"model":"gpt-5.6-sol"')) 'leader model is not delegated'
+    Assert-True (-not $output.Contains('"model":"gpt-6.3-astra"')) 'leader model is not delegated'
 
     $managedProviderEnvironment = @{}
     foreach ($managedProviderName in @('CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY', 'ANTHROPIC_BEDROCK_BASE_URL', 'ANTHROPIC_VERTEX_BASE_URL', 'ANTHROPIC_FOUNDRY_BASE_URL', 'ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_CUSTOM_HEADERS', 'ANTHROPIC_MODEL', 'ANTHROPIC_CUSTOM_MODEL_OPTION')) {
@@ -1289,8 +1367,8 @@ process.stdout.write(JSON.stringify({ addDirs: [], pluginDirs: [], instructions:
 
     $trailingBareOutput = (& (Join-Path $root 'claudex.ps1') literal-prompt --bare --print | Out-String)
     Assert-True (-not $trailingBareOutput.Contains('--agents') -and -not $trailingBareOutput.Contains('--append-system-prompt') -and -not $trailingBareOutput.Contains('--permission-mode auto')) 'valid globals after a positional prompt still control managed injection'
-    $trailingModelOutput = (& (Join-Path $root 'claudex.ps1') literal-prompt --model gpt-5.6-luna | Out-String)
-    Assert-True ($trailingModelOutput.Contains('literal-prompt --model gpt-5.6-luna') -and -not $trailingModelOutput.Contains('--model gpt-5.6-sol literal-prompt --model gpt-5.6-luna')) 'model after a positional prompt suppresses default injection'
+    $trailingModelOutput = (& (Join-Path $root 'claudex.ps1') literal-prompt --model gpt-6-luna | Out-String)
+    Assert-True ($trailingModelOutput.Contains('literal-prompt --model gpt-6-luna') -and -not $trailingModelOutput.Contains('--model gpt-6.3-astra literal-prompt --model gpt-6-luna')) 'model after a positional prompt suppresses default injection'
 
     try {
         $env:FAKE_CLAUDE_HELP_PROSE_ONLY = '1'
@@ -1347,7 +1425,7 @@ process.stdout.write(JSON.stringify({ addDirs: [], pluginDirs: [], instructions:
     $savedUserSubagentModel = [Environment]::GetEnvironmentVariable('CLAUDE_CODE_SUBAGENT_MODEL', 'Process')
     try {
         $env:CLAUDE_CODE_SUBAGENT_MODEL = 'caller-owned-subagent'
-        $userSubagentOutput = (& (Join-Path $root 'claudex.ps1') --terra explicit-subagent-test | Out-String)
+        $userSubagentOutput = (& (Join-Path $root 'claudex.ps1') --sol explicit-subagent-test | Out-String)
         Assert-True ($env:CLAUDE_CODE_SUBAGENT_MODEL -eq 'caller-owned-subagent') 'managed launch restores the caller subagent model'
     } finally {
         if ($null -eq $savedUserSubagentModel) { Remove-Item Env:CLAUDE_CODE_SUBAGENT_MODEL -ErrorAction SilentlyContinue }
@@ -1358,13 +1436,13 @@ process.stdout.write(JSON.stringify({ addDirs: [], pluginDirs: [], instructions:
     if ($isWindowsPlatform) {
         $env:FAKE_CLAUDE_TAIL_ARGS = '1'
         try {
-            $delimiterOutput = (& (Join-Path $root 'claudex.cmd') --terra '--' --safe-mode --agents --permission-mode --model literal-prompt-token 2>&1 | Out-String)
+            $delimiterOutput = (& (Join-Path $root 'claudex.cmd') --sol '--' --safe-mode --agents --permission-mode --model literal-prompt-token 2>&1 | Out-String)
             $delimiterExit = $LASTEXITCODE
         } finally { Remove-Item Env:FAKE_CLAUDE_TAIL_ARGS -ErrorAction SilentlyContinue }
         Assert-True ($delimiterExit -eq 0) "installed Windows delimiter route exits successfully; output=$delimiterOutput"
-        Assert-True ($delimiterOutput.Contains('"Terra (high)"')) "flag like prompt text after the delimiter does not disable managed agents; output=$delimiterOutput"
+        Assert-True ($delimiterOutput.Contains('"Sol (high)"')) "flag like prompt text after the delimiter does not disable managed agents; output=$delimiterOutput"
         Assert-True ($delimiterOutput.Contains("TAIL1=--permission-mode`r`nTAIL2=auto")) "flag like prompt text after the delimiter does not disable managed permissions; output=$delimiterOutput"
-        Assert-True ($delimiterOutput.Contains("TAIL3=--model`r`nTAIL4=gpt-5.6-terra")) "flag like model text after the delimiter does not replace the selected startup model; output=$delimiterOutput"
+        Assert-True ($delimiterOutput.Contains("TAIL3=--model`r`nTAIL4=gpt-6.2-sol")) "flag like model text after the delimiter does not replace the selected startup model; output=$delimiterOutput"
         Assert-True ($delimiterOutput.Contains("TAIL5=--`r`nTAIL6=--safe-mode`r`nTAIL7=--agents")) "installed Windows launcher preserves the delimiter and following prompt tokens; output=$delimiterOutput"
     }
 
@@ -1383,21 +1461,184 @@ process.stdout.write(JSON.stringify({ addDirs: [], pluginDirs: [], instructions:
     $inlinePermissionOutput = (& (Join-Path $root 'claudex.ps1') --permission-mode=manual inline-permission-test | Out-String)
     Assert-True ($inlinePermissionOutput.Contains('--permission-mode=manual') -and -not $inlinePermissionOutput.Contains('--permission-mode auto')) 'inline permission mode suppresses the managed permission override'
     $inlineAgentsOutput = (& (Join-Path $root 'claudex.ps1') --agents='{}' inline-agents-test | Out-String)
-    Assert-True (-not $inlineAgentsOutput.Contains('"Terra (high)"')) 'inline agents definition suppresses managed agent definitions'
+    Assert-True (-not $inlineAgentsOutput.Contains('"Sol (high)"')) 'inline agents definition suppresses managed agent definitions'
     $inlineAgentOutput = (& (Join-Path $root 'claudex.ps1') --agent=reviewer inline-agent-test | Out-String)
-    Assert-True (-not $inlineAgentOutput.Contains('"Terra (high)"')) 'inline current-agent selection suppresses managed agent definitions'
+    Assert-True (-not $inlineAgentOutput.Contains('"Sol (high)"')) 'inline current-agent selection suppresses managed agent definitions'
+    Assert-True (-not $inlineAgentOutput.Contains('Claudex capacity rule')) 'inline current-agent selection suppresses the managed leader guard, as on Unix'
+    $agentLeaderOutput = (& (Join-Path $root 'claudex.ps1') --agent reviewer agent-leader-test | Out-String)
+    Assert-True (-not $agentLeaderOutput.Contains('Claudex capacity rule')) 'current-agent selection suppresses the managed leader guard, as on Unix'
+    $agentsLeaderOutput = (& (Join-Path $root 'claudex.ps1') --agents '{}' agents-leader-test | Out-String)
+    Assert-True ($agentsLeaderOutput.Contains('Claudex capacity rule')) 'an agents definition alone keeps the managed leader guard'
+
+    function Invoke-LauncherCapturingError([object[]] $LauncherArguments) {
+        $previousError = [Console]::Error
+        $capturedError = New-Object IO.StringWriter
+        [Console]::SetError($capturedError)
+        try {
+            $standardOutput = (& (Join-Path $root 'claudex.ps1') @LauncherArguments 2>&1 | Out-String)
+            $exitCode = $LASTEXITCODE
+        } finally {
+            [Console]::SetError($previousError)
+            $errorText = $capturedError.ToString()
+            $capturedError.Dispose()
+        }
+        return [pscustomobject]@{ ExitCode = $exitCode; Output = $standardOutput + $errorText }
+    }
+    # Launcher parity with Unix: Claude Code matches option names case
+    # sensitively, so a differently cased Claudex shortcut is a Claude argument.
+    $casedShortcutOutput = (& (Join-Path $root 'claudex.ps1') --SOL cased-shortcut-test | Out-String)
+    Assert-True ($casedShortcutOutput.Contains('--model gpt-6.3-astra') -and $casedShortcutOutput.Contains('--SOL cased-shortcut-test')) "a differently cased shortcut passes through unchanged; output=$casedShortcutOutput"
+    $casedModel = Invoke-LauncherCapturingError @('--model', 'GPT-6.2-SOL', 'cased-model-test')
+    $casedModelOutput = $casedModel.Output
+    Assert-True ($casedModel.ExitCode -eq 2 -and $casedModelOutput.Contains('--model must select a managed Codex model or alias; got GPT-6.2-SOL.')) "model IDs are case sensitive, as on Unix; output=$casedModelOutput"
+    # Variadic tool options consume every following value, as Claude Code does.
+    $variadicToolsOutput = (& (Join-Path $root 'claudex.ps1') --tools Read Agent TaskList --print variadic-tools-test | Out-String)
+    Assert-True ($variadicToolsOutput.Contains('Before every final answer, call TaskList')) "variadic --tools values keep lifecycle tools; output=$variadicToolsOutput"
+    $variadicDenialOutput = (& (Join-Path $root 'claudex.ps1') --disallowedTools Bash Agent --print variadic-deny-test | Out-String)
+    Assert-True (-not $variadicDenialOutput.Contains('Before every final answer, call TaskList')) 'a later variadic --disallowedTools value still suppresses lifecycle requirements'
+    $variadicDirectoryOutput = (& (Join-Path $root 'claudex.ps1') --add-dir one two update | Out-String)
+    Assert-True ($variadicDirectoryOutput.Contains('Claudex capacity rule')) "a subcommand name inside variadic --add-dir values is data, not a maintenance command; output=$variadicDirectoryOutput"
+    # Both launchers send the same leader guard text, joined with LF.
+    $leaderGuardLog = Join-Path $temporary 'leader-guard-arguments.log'
+    $env:FAKE_CLAUDE_ARGUMENT_LOG = $leaderGuardLog
+    try { & (Join-Path $root 'claudex.ps1') leader-guard-test | Out-Null }
+    finally { Remove-Item Env:FAKE_CLAUDE_ARGUMENT_LOG -ErrorAction SilentlyContinue }
+    $expectedLeaderGuard = [IO.File]::ReadAllText((Join-Path $root 'tests\fixtures\leader-guard.txt')).Replace("`r", '').TrimEnd("`n")
+    $leaderGuardText = [IO.File]::ReadAllText($leaderGuardLog)
+    Assert-True ($leaderGuardText.Contains('--append-system-prompt' + [Environment]::NewLine + $expectedLeaderGuard + [Environment]::NewLine)) 'Windows leader guard matches the shared Unix text exactly'
+    # An unadvertised model names its routes and the next step, as on Unix.
+    $env:FAKE_PROXY_MODELS_JSON = '{"data":[{"id":"gpt-6-luna"}]}'
+    try { $unavailableModel = Invoke-LauncherCapturingError @('--sol', '--fallback-model', 'sonnet', 'unavailable-model-test') }
+    finally { Remove-Item Env:FAKE_PROXY_MODELS_JSON -ErrorAction SilentlyContinue }
+    Assert-True ($unavailableModel.ExitCode -ne 0 -and $unavailableModel.Output.Contains('claudex: the signed in Codex account does not advertise any requested model route (gpt-6.2-sol). Start with a model your plan includes, such as claudex --luna, or run claudex --doctor to list the advertised models.')) "an unadvertised model names its routes and the next step; output=$($unavailableModel.Output)"
+    # Config values are case sensitive on both platforms.
+    $env:CLAUDEX_USAGE_DISPLAY = 'ON'
+    try { $casedConfig = Invoke-LauncherCapturingError @('cased-config-test'); $casedConfigOutput = $casedConfig.Output; $casedConfigExit = $casedConfig.ExitCode }
+    finally { Remove-Item Env:CLAUDEX_USAGE_DISPLAY -ErrorAction SilentlyContinue }
+    Assert-True ($casedConfigExit -eq 2 -and $casedConfigOutput.Contains('CLAUDEX_USAGE_DISPLAY must be on or off.')) "uppercase config values are rejected, as on Unix; output=$casedConfigOutput"
+    # The private env file accepts an export prefix, a comment after a quoted
+    # or unquoted value (as Unix sourcing does) and a leading ~, and reports
+    # broken quoting clearly.
+    $envSyntaxFile = Join-Path $testConfig 'env'
+    $envSyntaxBackup = [IO.File]::ReadAllText($envSyntaxFile)
+    try {
+        [IO.File]::WriteAllText($envSyntaxFile, $envSyntaxBackup + "export CLAUDEX_MODEL=gpt-6.2-sol`r`nCLAUDEX_PLAN_MODE_POLICY=`"normal`" # a comment after a quoted value`r`nCLAUDEX_PROXY_CONFIG=~\tilde #1.yaml`r`n", $utf8)
+        $envSyntaxOutput = (& (Join-Path $root 'claudex.ps1') env-syntax-test | Out-String)
+        Assert-True ($envSyntaxOutput.Contains('--model gpt-6.2-sol')) "an export prefixed env line is applied; output=$envSyntaxOutput"
+        Assert-True ($envSyntaxOutput.Contains('Claudex capacity rule') -and -not $envSyntaxOutput.Contains('Claudex plan mode rule')) 'a quoted env value may be followed by a comment'
+        Assert-True ($envSyntaxOutput.Contains("PROXY_CONFIG=$testHome\tilde #1.yaml")) "a leading ~ names the home directory and an unquoted value keeps every character to the end of the line; output=$envSyntaxOutput"
+        [IO.File]::WriteAllText($envSyntaxFile, $envSyntaxBackup + "CLAUDEX_MODEL=`"`n", $utf8)
+        $brokenQuote = Invoke-LauncherCapturingError @('broken-quote-test')
+        $brokenQuoteOutput = $brokenQuote.Output
+        Assert-True ($brokenQuote.ExitCode -eq 2 -and $brokenQuoteOutput.Contains('has an unterminated quote')) "a lone quote in the env file fails clearly; output=$brokenQuoteOutput"
+    } finally { [IO.File]::WriteAllText($envSyntaxFile, $envSyntaxBackup, $utf8) }
+
+    # PowerShell's binder removes `--` and splits `-p:x` for an in-process
+    # call. The launcher recovers the typed argv from the invocation.
+    $inProcessDelimiterOutput = (& (Join-Path $root 'claudex.ps1') --print -- --terra -p:colon-value 'two words' | Out-String)
+    Assert-True ($inProcessDelimiterOutput.Contains('--model gpt-6.3-astra --print -- --terra -p:colon-value two words')) "in-process launch preserves the delimiter and colon arguments; output=$inProcessDelimiterOutput"
+    $inProcessLeadingDelimiterOutput = (& (Join-Path $root 'claudex.ps1') -- --terra | Out-String)
+    Assert-True ($inProcessLeadingDelimiterOutput.Contains('--model gpt-6.3-astra -- --terra')) "in-process leading delimiter keeps flag-like prompt text out of Claudex shortcuts; output=$inProcessLeadingDelimiterOutput"
+    $inProcessSpacedColonOutput = (& (Join-Path $root 'claudex.ps1') --print -q: spaced | Out-String)
+    Assert-True ($inProcessSpacedColonOutput.Contains('--print -q: spaced')) "in-process spaced colon parameter stays two arguments; output=$inProcessSpacedColonOutput"
+    $variablePrompt = '-- variable prompt'
+    $inProcessVariableOutput = (& (Join-Path $root 'claudex.ps1') --print $variablePrompt | Out-String)
+    Assert-True ($inProcessVariableOutput.Contains('--print -- variable prompt')) "in-process variable arguments keep PowerShell binding; output=$inProcessVariableOutput"
+
+    # Values set only for the Claude child must not leak into the caller's
+    # PowerShell session after an in-process launch.
+    $launchOnlyNames = @(
+        'CLAUDE_CODE_NO_FLICKER', 'CLAUDE_CODE_ACCESSIBILITY', 'CLAUDE_CODE_USE_POWERSHELL_TOOL',
+        'CLAUDEX_USAGE_DISPLAY', 'CLAUDEX_USAGE_REFRESH_SECONDS', 'CLAUDEX_USAGE_TIMEOUT_SECONDS',
+        'CLAUDEX_USAGE_MAX_STALE_SECONDS', 'CLAUDEX_USAGE_SOURCE', 'CLAUDEX_USAGE_ALERT_PERCENT'
+    )
+    $savedLaunchOnly = @{}
+    foreach ($launchOnlyName in $launchOnlyNames) { $savedLaunchOnly[$launchOnlyName] = [Environment]::GetEnvironmentVariable($launchOnlyName, 'Process') }
+    try {
+        foreach ($launchOnlyName in $launchOnlyNames) { Remove-Item -LiteralPath "Env:$launchOnlyName" -ErrorAction SilentlyContinue }
+        $env:CLAUDEX_USAGE_SOURCE = 'web'
+        $launchOnlyOutput = (& (Join-Path $root 'claudex.ps1') --print launch-only-environment-test | Out-String)
+        Assert-True ($launchOnlyOutput.Contains('NO_FLICKER=1') -and $launchOnlyOutput.Contains('POWERSHELL_TOOL=1')) 'managed launch gives Claude its launch-only settings'
+        foreach ($launchOnlyName in @($launchOnlyNames | Where-Object { $_ -ne 'CLAUDEX_USAGE_SOURCE' })) {
+            Assert-True ($null -eq [Environment]::GetEnvironmentVariable($launchOnlyName, 'Process')) "in-process launch does not leak $launchOnlyName into the caller session"
+        }
+        Assert-True ($env:CLAUDEX_USAGE_SOURCE -eq 'web') 'in-process launch restores a caller-owned launch setting'
+    } finally {
+        foreach ($launchOnlyName in $launchOnlyNames) {
+            $savedLaunchOnlyValue = $savedLaunchOnly[$launchOnlyName]
+            if ($null -eq $savedLaunchOnlyValue) { Remove-Item -LiteralPath "Env:$launchOnlyName" -ErrorAction SilentlyContinue }
+            else { [Environment]::SetEnvironmentVariable($launchOnlyName, $savedLaunchOnlyValue, 'Process') }
+        }
+    }
+
+    if ($isWindowsPlatform) {
+    $savedValidationErrorPreference = $ErrorActionPreference
+    # Child stderr must stay data, not a terminating PowerShell 5.1 error.
+    $ErrorActionPreference = 'Continue'
+    try {
+    $validationShell = (Get-Process -Id $PID).Path
+    $validationLauncher = Join-Path $root 'claudex.ps1'
+    # Numeric settings accept canonical decimal integers only, as on Unix.
+    foreach ($invalidNumericSetting in @(
+        @('CLAUDEX_CONTEXT_WINDOW', '0400000'), @('CLAUDEX_MAX_RETRIES', '015'), @('CLAUDEX_MAX_RETRIES', '+5'),
+        @('CLAUDEX_USAGE_REFRESH_SECONDS', ' 300'), @('CLAUDEX_MAX_TOOL_USE_CONCURRENCY', '2147483648')
+    )) {
+        $savedNumericValue = [Environment]::GetEnvironmentVariable($invalidNumericSetting[0], 'Process')
+        try {
+            [Environment]::SetEnvironmentVariable($invalidNumericSetting[0], $invalidNumericSetting[1], 'Process')
+            $numericOutput = (& $validationShell -NoLogo -NoProfile -ExecutionPolicy Bypass -File $validationLauncher --print numeric-validation-test 2>&1 | Out-String)
+            $numericExit = $LASTEXITCODE
+        } finally { [Environment]::SetEnvironmentVariable($invalidNumericSetting[0], $savedNumericValue, 'Process') }
+        Assert-True ($numericExit -eq 2 -and $numericOutput.Contains("$($invalidNumericSetting[0]) must be an integer")) "$($invalidNumericSetting[0])='$($invalidNumericSetting[1])' is rejected; output=$numericOutput"
+    }
+
+    # Loopback detection uses the same exact host allowlist as Unix.
+    $savedProxyUrlForLoopback = [Environment]::GetEnvironmentVariable('CLAUDEX_PROXY_URL', 'Process')
+    try {
+        $env:CLAUDEX_PROXY_URL = 'http://127.0.0.2:8318'
+        $loopbackAliasOutput = (& $validationShell -NoLogo -NoProfile -ExecutionPolicy Bypass -File $validationLauncher --print loopback-alias-test 2>&1 | Out-String)
+        $loopbackAliasExit = $LASTEXITCODE
+    } finally {
+        if ($null -eq $savedProxyUrlForLoopback) { Remove-Item Env:CLAUDEX_PROXY_URL -ErrorAction SilentlyContinue } else { $env:CLAUDEX_PROXY_URL = $savedProxyUrlForLoopback }
+    }
+    Assert-True ($loopbackAliasExit -eq 2 -and $loopbackAliasOutput.Contains('non-loopback HTTP endpoint')) "a 127.0.0.0/8 alias other than 127.0.0.1 is not treated as loopback; output=$loopbackAliasOutput"
+
+    # Only the first positional can name a first-party Claude subcommand, even
+    # after global options, matching the Unix launcher.
+    $prefixedUltrareviewLog = Join-Path $temporary 'prefixed-ultrareview.log'
+    $savedFirstParty = @{}
+    foreach ($firstPartyName in @('ANTHROPIC_BASE_URL', 'CLAUDE_CODE_USE_BEDROCK', 'FAKE_CLAUDE_NATIVE_LOG')) {
+        $savedFirstParty[$firstPartyName] = [Environment]::GetEnvironmentVariable($firstPartyName, 'Process')
+    }
+    try {
+        $env:ANTHROPIC_BASE_URL = 'https://caller-provider.invalid'
+        $env:CLAUDE_CODE_USE_BEDROCK = '1'
+        $env:FAKE_CLAUDE_NATIVE_LOG = $prefixedUltrareviewLog
+        & $validationShell -NoLogo -NoProfile -ExecutionPolicy Bypass -File $validationLauncher --verbose ultrareview review-target 2>&1 | Out-Null
+    } finally {
+        foreach ($firstPartyName in $savedFirstParty.Keys) {
+            [Environment]::SetEnvironmentVariable($firstPartyName, $savedFirstParty[$firstPartyName], 'Process')
+        }
+    }
+    $prefixedUltrareviewLines = @([IO.File]::ReadAllLines($prefixedUltrareviewLog))
+    Assert-True ($prefixedUltrareviewLines[0] -eq 'ARG1=--verbose' -and $prefixedUltrareviewLines[1] -eq 'ARG2=ultrareview' -and $prefixedUltrareviewLines[2] -eq 'ARG3=review-target') 'prefixed ultrareview preserves exact Claude argv'
+    Assert-True ($prefixedUltrareviewLines[3] -eq 'BASE=' -and $prefixedUltrareviewLines[8] -eq 'PROVIDERS=|||||') "prefixed ultrareview uses the first-party provider boundary; log=$($prefixedUltrareviewLines -join '|')"
+    $fileColonOutput = (& $validationShell -NoLogo -NoProfile -ExecutionPolicy Bypass -File $validationLauncher --print -p:file-colon 2>&1 | Out-String)
+    Assert-True ($fileColonOutput.Contains('--print -p:file-colon')) "a -File launch preserves colon arguments exactly; output=$fileColonOutput"
+    } finally { $ErrorActionPreference = $savedValidationErrorPreference }
+    }
 
     $arityAgentsOutput = (& (Join-Path $root 'claudex.ps1') --plugin-dir --agents arity-agent-value-test | Out-String)
-    Assert-True ($arityAgentsOutput.Contains('"Terra (high)"')) 'an option value resembling --agents does not suppress managed agents'
+    Assert-True ($arityAgentsOutput.Contains('"Sol (high)"')) 'an option value resembling --agents does not suppress managed agents'
     $arityPermissionOutput = (& (Join-Path $root 'claudex.ps1') --plugin-dir --permission-mode arity-permission-value-test | Out-String)
     Assert-True ($arityPermissionOutput.Contains('--permission-mode auto')) 'an option value resembling --permission-mode does not suppress managed permissions'
     $arityModelOutput = (& (Join-Path $root 'claudex.ps1') --settings --model arity-model-value-test | Out-String)
-    Assert-True ($arityModelOutput.Contains('--model gpt-5.6-sol') -and $arityModelOutput.Contains('--settings --model')) 'an option value resembling --model does not replace the managed primary model'
+    Assert-True ($arityModelOutput.Contains('--model gpt-6.3-astra') -and $arityModelOutput.Contains('--settings --model')) 'an option value resembling --model does not replace the managed primary model'
 
     $forwardedModelLog = Join-Path $temporary 'forwarded-model-arguments.log'
     try {
         $env:FAKE_CLAUDE_ARGUMENT_LOG = $forwardedModelLog
-        & (Join-Path $root 'claudex.ps1') --model gpt-5.6-luna explicit-model-test | Out-Null
+        & (Join-Path $root 'claudex.ps1') --model gpt-6-luna explicit-model-test | Out-Null
     } finally { Remove-Item Env:FAKE_CLAUDE_ARGUMENT_LOG -ErrorAction SilentlyContinue }
     $forwardedModelArguments = [string[]] [IO.File]::ReadAllLines($forwardedModelLog)
     $forwardedModelIndexes = @(
@@ -1407,12 +1648,12 @@ process.stdout.write(JSON.stringify({ addDirs: [], pluginDirs: [], instructions:
     )
     Assert-True ($forwardedModelIndexes.Count -eq 1) "explicit native --model suppresses default model injection; args=$($forwardedModelArguments -join '|')"
     $forwardedModelIndex = $forwardedModelIndexes[0]
-    Assert-True ($forwardedModelIndex + 1 -lt $forwardedModelArguments.Count -and $forwardedModelArguments[$forwardedModelIndex + 1] -eq 'gpt-5.6-luna') "explicit native --model reaches Claude unchanged; args=$($forwardedModelArguments -join '|')"
-    $env:FAKE_PROXY_MODELS_JSON = '{"data":[{"id":"gpt-5.6-terra"}]}'
+    Assert-True ($forwardedModelIndex + 1 -lt $forwardedModelArguments.Count -and $forwardedModelArguments[$forwardedModelIndex + 1] -eq 'gpt-6-luna') "explicit native --model reaches Claude unchanged; args=$($forwardedModelArguments -join '|')"
+    $env:FAKE_PROXY_MODELS_JSON = '{"data":[{"id":"gpt-6.2-sol"}]}'
     try {
-        $fallbackModelOutput = (& (Join-Path $root 'claudex.ps1') --model gpt-5.6-sol --fallback-model=gpt-5.6-terra fallback-model-test | Out-String)
+        $fallbackModelOutput = (& (Join-Path $root 'claudex.ps1') --model gpt-6.3-astra --fallback-model=gpt-6.2-sol fallback-model-test | Out-String)
     } finally { Remove-Item Env:FAKE_PROXY_MODELS_JSON -ErrorAction SilentlyContinue }
-    Assert-True ($fallbackModelOutput.Contains('--model gpt-5.6-sol') -and $fallbackModelOutput.Contains('--fallback-model=gpt-5.6-terra')) 'available fallback model allows launch when the primary route is unavailable'
+    Assert-True ($fallbackModelOutput.Contains('--model gpt-6.3-astra') -and $fallbackModelOutput.Contains('--fallback-model=gpt-6.2-sol')) 'available fallback model allows launch when the primary route is unavailable'
     $warningBridge = Join-Path $temporary 'warning-skill-bridge.cjs'
     [IO.File]::WriteAllText($warningBridge, @'
 process.stdout.write(JSON.stringify({
@@ -1428,10 +1669,10 @@ process.stdout.write(JSON.stringify({
     $warningConsoleError = New-Object IO.StringWriter
     [Console]::SetError($warningConsoleError)
     try {
-        $warningBridgeOutput = (& (Join-Path $root 'claudex.ps1') --terra warning-test | Out-String)
+        $warningBridgeOutput = (& (Join-Path $root 'claudex.ps1') --sol warning-test | Out-String)
         $warningBridgeOutput += $warningConsoleError.ToString()
         $warningConsoleError.GetStringBuilder().Clear() | Out-Null
-        $warningBridgeSecondOutput = (& (Join-Path $root 'claudex.ps1') --terra warning-test-two | Out-String)
+        $warningBridgeSecondOutput = (& (Join-Path $root 'claudex.ps1') --sol warning-test-two | Out-String)
         $warningBridgeSecondOutput += $warningConsoleError.ToString()
     } finally {
         [Console]::SetError($previousConsoleError)
@@ -1442,14 +1683,56 @@ process.stdout.write(JSON.stringify({
     Assert-True ($warningBridgeOutput.Contains('claudex: skill bridge warning: Skill refresh failed; using the last known good snapshot. Review the rejected skill.')) 'ordinary Windows launch surfaces skill bridge warnings on one line'
     Assert-True (-not $warningBridgeOutput.Contains([string][char]27) -and -not $warningBridgeOutput.Contains([string][char]7) -and -not $warningBridgeOutput.Contains([string][char]0x202e)) 'skill bridge warnings strip terminal and bidi controls'
     Assert-True (-not $warningBridgeSecondOutput.Contains('claudex: skill bridge warning:')) 'identical skill bridge warnings are throttled'
-    Assert-True ($warningBridgeOutput.Contains('AUTO=gpt-5.6-terra')) 'skill bridge warning does not prevent launch'
+    Assert-True ($warningBridgeOutput.Contains('AUTO=gpt-6.2-sol')) 'skill bridge warning does not prevent launch'
     Assert-True ($warningBridgeOutput.Contains('ADDITIONAL_DIR_MD=inherited')) 'launches without bridged instructions preserve the caller additional-directory setting'
-    $env:CLAUDEX_MODEL = 'gpt-5.6-luna'
+    $astraLaunch = (& (Join-Path $root 'claudex.ps1') --astra test-prompt | Out-String)
+    Assert-True ($astraLaunch.Contains('--model gpt-6.3-astra')) 'Astra shortcut selects GPT-6.3 Astra'
+    $terraLaunch = (& (Join-Path $root 'claudex.ps1') --terra test-prompt | Out-String)
+    Assert-True ($terraLaunch.Contains('--model gpt-6.1-terra')) 'Terra shortcut selects GPT-6.1 Terra'
+    $astraplanLaunch = (& (Join-Path $root 'claudex.ps1') --astraplan test-prompt | Out-String)
+    Assert-True ($astraplanLaunch.Contains('--model opusplan')) 'Astraplan shortcut selects the plan route'
+    $previousMigrationError = [Console]::Error
+    $migrationError = New-Object IO.StringWriter
+    [Console]::SetError($migrationError)
+    $env:CLAUDEX_MODEL = 'gpt-5.6-sol'
+    $env:CLAUDEX_BACKGROUND_MODEL = 'gpt-5.6-luna'
+    try {
+        $retiredLaunch = (& (Join-Path $root 'claudex.ps1') test-prompt | Out-String)
+        $retiredLaunchError = $migrationError.ToString()
+        $migrationError.GetStringBuilder().Clear() | Out-Null
+        Remove-Item Env:CLAUDEX_MODEL, Env:CLAUDEX_BACKGROUND_MODEL -ErrorAction SilentlyContinue
+        $null = (& (Join-Path $root 'claudex.ps1') --model gpt-5.6-terra test-prompt | Out-String)
+        $retiredForwardedExit = $LASTEXITCODE
+        $retiredForwardedError = $migrationError.ToString()
+    } finally {
+        [Console]::SetError($previousMigrationError)
+        $migrationError.Dispose()
+        Remove-Item Env:CLAUDEX_MODEL, Env:CLAUDEX_BACKGROUND_MODEL -ErrorAction SilentlyContinue
+    }
+    Assert-True ($retiredLaunch.Contains('--model gpt-6.3-astra')) 'retired configured model moves to its successor'
+    Assert-True ($retiredLaunch.Contains('BG=gpt-6-luna')) 'retired background model moves to its successor'
+    Assert-True ($retiredLaunchError.Contains('CLAUDEX_MODEL=gpt-5.6-sol is retired; using gpt-6.3-astra.')) 'retired configured model migration is reported'
+    Assert-True ($retiredForwardedExit -eq 2 -and $retiredForwardedError.Contains('--model gpt-5.6-terra is retired; use --model gpt-6.2-sol.')) 'retired explicit model is rejected with its successor'
+    # The Fableplan parent reports retired settings before it starts the Sol
+    # implementer, which reads the same file; the implementer gets a marker
+    # that silences the repeat and is consumed before anything else runs.
+    $env:CLAUDEX_MODEL = 'gpt-5.6-sol'
+    $env:CLAUDEX_INTERNAL_RETIRED_NOTICES_SHOWN = '1'
+    try { $quietMigration = Invoke-LauncherCapturingError @('quiet-migration-test') }
+    finally {
+        $retiredMarkerAfterLaunch = $env:CLAUDEX_INTERNAL_RETIRED_NOTICES_SHOWN
+        Remove-Item Env:CLAUDEX_MODEL, Env:CLAUDEX_INTERNAL_RETIRED_NOTICES_SHOWN -ErrorAction SilentlyContinue
+    }
+    Assert-True ($quietMigration.Output.Contains('--model gpt-6.3-astra') -and -not $quietMigration.Output.Contains('is retired')) "the Fableplan implementer does not repeat retired model notices; output=$($quietMigration.Output)"
+    Assert-True ($null -eq $retiredMarkerAfterLaunch) 'the retired notice marker is consumed by the launcher'
+    $fableplanChildSource = [IO.File]::ReadAllText((Join-Path $root 'claudex.ps1'))
+    Assert-True ($fableplanChildSource.Contains("`$env:CLAUDEX_INTERNAL_RETIRED_NOTICES_SHOWN = '1'")) 'the Fableplan parent marks its Sol implementer'
+    $env:CLAUDEX_MODEL = 'gpt-6-luna'
     try {
         $configuredModel = (& (Join-Path $root 'claudex.ps1') test-prompt | Out-String)
-        Assert-True ($configuredModel.Contains('--model gpt-5.6-luna')) 'configured default model routes the launch'
-        $configuredModelOverride = (& (Join-Path $root 'claudex.ps1') --terra test-prompt | Out-String)
-        Assert-True ($configuredModelOverride.Contains('--model gpt-5.6-terra')) 'explicit model shortcut overrides configured default'
+        Assert-True ($configuredModel.Contains('--model gpt-6-luna')) 'configured default model routes the launch'
+        $configuredModelOverride = (& (Join-Path $root 'claudex.ps1') --sol test-prompt | Out-String)
+        Assert-True ($configuredModelOverride.Contains('--model gpt-6.2-sol')) 'explicit model shortcut overrides configured default'
         $env:CLAUDE_CODE_DISABLE_1M_CONTEXT = 'inherited'
         $env:CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD = 'inherited'
         $directChromeSettings = Join-Path $temporary 'direct-chrome-settings.json'
@@ -1465,19 +1748,19 @@ process.stdout.write(JSON.stringify({
             Remove-Item Env:CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD -ErrorAction SilentlyContinue
             Remove-Item Env:CLAUDEX_SETTINGS_FILE -ErrorAction SilentlyContinue
         }
-        Assert-True (-not $configuredChrome.Contains('--model gpt-5.6-luna')) 'direct Chrome ignores managed default model'
+        Assert-True (-not $configuredChrome.Contains('--model gpt-6-luna')) 'direct Chrome ignores managed default model'
         Assert-True (-not $configuredChrome.Contains('--settings') -and -not $configuredChrome.Contains($directChromeSettings)) 'direct Chrome ignores Claudex custom settings injection'
         Assert-True ($configuredChrome.Contains('ADDITIONAL_DIR_MD=inherited')) 'direct Chrome preserves the caller additional-directory instruction setting'
         Assert-True ($configuredChrome.Contains('DISABLE_1M=') -and -not $configuredChrome.Contains('DISABLE_1M=inherited')) 'direct Chrome clears managed 1M override'
     } finally { Remove-Item Env:CLAUDEX_MODEL -ErrorAction SilentlyContinue }
     $env:CLAUDEX_TEST_TTY_OUTPUT = '1'
-    try { $interactiveWrapperOutput = (& (Join-Path $root 'claudex.ps1') --terra interactive-render-test | Out-String) }
+    try { $interactiveWrapperOutput = (& (Join-Path $root 'claudex.ps1') --sol interactive-render-test | Out-String) }
     finally { Remove-Item Env:CLAUDEX_TEST_TTY_OUTPUT -ErrorAction SilentlyContinue }
     Assert-True ($interactiveWrapperOutput.Contains('INTERACTIVE=1')) 'interactive wrapper disables TUI output rewriting'
     Assert-True ($interactiveWrapperOutput.Contains('CHATGPT_PLAN=ChatGPT Pro')) 'interactive wrapper exposes the detected ChatGPT plan'
     [IO.File]::WriteAllText((Join-Path $testConfig 'usage-cache\limits.json'), '{malformed', $utf8)
     $env:CLAUDEX_TEST_TTY_OUTPUT = '1'
-    try { $repairedPlanOutput = (& (Join-Path $root 'claudex.ps1') --terra repaired-plan-cache-test | Out-String) }
+    try { $repairedPlanOutput = (& (Join-Path $root 'claudex.ps1') --sol repaired-plan-cache-test | Out-String) }
     finally { Remove-Item Env:CLAUDEX_TEST_TTY_OUTPUT -ErrorAction SilentlyContinue }
     Assert-True ($repairedPlanOutput.Contains('CHATGPT_PLAN=ChatGPT Pro')) 'interactive wrapper refreshes a malformed plan cache'
     $repairedPlanCache = Get-Content -LiteralPath (Join-Path $testConfig 'usage-cache\limits.json') -Raw | ConvertFrom-Json
@@ -1497,7 +1780,7 @@ process.stdout.write(JSON.stringify({
     Assert-True ($managedHardDeny[0].Contains('public destination') -and $managedHardDeny[0].Contains('credentials or secrets') -and $managedHardDeny[0].Contains('different host')) 'hard-deny exception retains protected destinations and data'
     Assert-True (@($composedSettings.autoMode.hard_deny | Where-Object { $_ -eq 'User custom hard deny rule' }).Count -eq 1) 'user hard deny preserved'
     $env:FAKE_AUTO_MODE_DEFAULT_VERSION = '2'
-    try { & (Join-Path $root 'claudex.ps1') --terra test-prompt | Out-Null }
+    try { & (Join-Path $root 'claudex.ps1') --sol test-prompt | Out-Null }
     finally { Remove-Item Env:FAKE_AUTO_MODE_DEFAULT_VERSION -ErrorAction SilentlyContinue }
     $updatedSettings = Get-Content -LiteralPath (Join-Path $testConfig 'settings.json') -Raw | ConvertFrom-Json
     Assert-True (@($updatedSettings.autoMode.allow | Where-Object { $_ -eq 'Default allow rule' }).Count -eq 0) 'removed upstream allow default does not persist'
@@ -1523,7 +1806,7 @@ process.stdout.write(JSON.stringify({
         $savedErrorPreference = $ErrorActionPreference
         try {
             $ErrorActionPreference = 'Continue'
-            $remoteRejectedOutput = & $shellPath -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'claudex.ps1') --terra remote-rejection-test 2>&1
+            $remoteRejectedOutput = & $shellPath -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'claudex.ps1') --sol remote-rejection-test 2>&1
             $remoteRejectedExit = $LASTEXITCODE
         } finally {
             $ErrorActionPreference = $savedErrorPreference
@@ -1542,7 +1825,7 @@ process.stdout.write(JSON.stringify({
         $savedErrorPreference = $ErrorActionPreference
         try {
             $ErrorActionPreference = 'Continue'
-            $unmanaged401Output = & $shellPath -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'claudex.ps1') --terra unmanaged-401-test 2> $unmanaged401ErrorLog
+            $unmanaged401Output = & $shellPath -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'claudex.ps1') --sol unmanaged-401-test 2> $unmanaged401ErrorLog
             $unmanaged401Exit = $LASTEXITCODE
         } finally {
             $ErrorActionPreference = $savedErrorPreference
@@ -1633,7 +1916,7 @@ process.stdout.write(JSON.stringify({
         $savedErrorPreference = $ErrorActionPreference
         try {
             $ErrorActionPreference = 'Continue'
-            & $shellPath -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'claudex.ps1') --terra never-ready-test 2>&1 | Out-Null
+            & $shellPath -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'claudex.ps1') --sol never-ready-test 2>&1 | Out-Null
             $neverReadyExit = $LASTEXITCODE
         } finally {
             $ErrorActionPreference = $savedErrorPreference
@@ -1688,13 +1971,13 @@ process.stdout.write(JSON.stringify({
     Assert-True ($directChrome.Contains('PROXY_CONFIG=') -and -not $directChrome.Contains('C:\managed\proxy.yaml') -and $directChrome.Contains('CODEX_AUTH_DIR=') -and -not $directChrome.Contains('C:\managed\auth')) 'direct Chrome clears proxy config and Codex auth paths'
     Assert-True ($directChrome.Contains('PROVIDERS=|||||')) 'direct Chrome clears alternate provider selectors and base URLs'
 
-    $flagPrompt = (& (Join-Path $root 'claudex.ps1') --print --terra | Out-String)
-    Assert-True ($flagPrompt.Contains('--print --terra')) 'flag-shaped prompt preserved'
-    Assert-True (-not $flagPrompt.Contains('--model gpt-5.6-terra')) 'flag-shaped prompt not consumed'
+    $flagPrompt = (& (Join-Path $root 'claudex.ps1') --print --sol | Out-String)
+    Assert-True ($flagPrompt.Contains('--print --sol')) 'flag-shaped prompt preserved'
+    Assert-True (-not $flagPrompt.Contains('--model gpt-6.2-sol')) 'flag-shaped prompt not consumed'
     $flagValue = (& (Join-Path $root 'claudex.ps1') --permission-mode --manual | Out-String)
     Assert-True ($flagValue.Contains('--permission-mode --manual')) 'flag-shaped option value preserved'
 
-    $ultracode = (& (Join-Path $root 'claudex.ps1') --ultracode --sol test-prompt | Out-String)
+    $ultracode = (& (Join-Path $root 'claudex.ps1') --ultracode --astra test-prompt | Out-String)
     Assert-True ($ultracode.Contains('MODE=ultracode')) 'ultracode session label'
     Assert-True ($ultracode.Contains('--effort xhigh')) 'ultracode xhigh effort'
     Assert-True ($ultracode.Contains('"ultracode":true')) 'ultracode setting'
@@ -1706,8 +1989,8 @@ process.stdout.write(JSON.stringify({
 
     $solplan = (& (Join-Path $root 'claudex.ps1') --solplan test-prompt | Out-String)
     Assert-True ($solplan.Contains('--model opusplan')) 'Solplan built-in selector'
-    Assert-True ($solplan.Contains('OPUS=gpt-5.6-sol')) 'Solplan planning model'
-    Assert-True ($solplan.Contains('SUBAGENT=') -and -not $solplan.Contains('SUBAGENT=gpt-5.6-terra')) 'Solplan leaves native implementation-family routing available'
+    Assert-True ($solplan.Contains('OPUS=gpt-6.3-astra')) 'Solplan planning model'
+    Assert-True ($solplan.Contains('SUBAGENT=') -and -not $solplan.Contains('SUBAGENT=gpt-6.2-sol')) 'Solplan leaves native implementation-family routing available'
 
     # This fixture exercises Windows-only DACL and child-process behavior. The
     # Unix Fableplan implementation is covered by test.sh.
@@ -1740,12 +2023,12 @@ process.stdout.write(JSON.stringify({
         $env:ANTHROPIC_API_KEY = 'native-api-key'
         $env:CLAUDE_CODE_OAUTH_TOKEN = 'native-oauth-token'
         $env:CLAUDE_CONFIG_DIR = Join-Path $temporary 'native claude profile'
-        $fableplanTask = 'preserve $HOME; `ticks`; "quotes"; & | < > (group)'
+        $fableplanTask = '--help preserve $HOME; `ticks`; "quotes"; & | < > (group)'
         & (Join-Path $root 'claudex.ps1') --fableplan $fableplanTask | Out-Null
         Assert-True ($LASTEXITCODE -eq 0) 'Fableplan returns the Terra implementer exit code'
         Assert-True ([IO.File]::ReadAllText($env:FAKE_FABLEPLAN_PLANNER_TASK_FILE) -eq $fableplanTask) 'Fableplan preserves task metacharacters for native Fable'
         $plannerArguments = @([IO.File]::ReadAllLines($env:FAKE_FABLEPLAN_PLANNER_ARGS_FILE))
-        $expectedPlannerArguments = @('--safe-mode', '--model', 'fable', '--permission-mode', 'plan', '--tools', 'Read', 'Glob', 'Grep', '--print', $fableplanTask)
+        $expectedPlannerArguments = @('--safe-mode', '--model', 'fable', '--permission-mode', 'plan', '--tools', 'Read', 'Glob', 'Grep', '--print', '--', $fableplanTask)
         $argumentSeparator = [string] [char] 31
         Assert-True (($plannerArguments -join $argumentSeparator) -eq ($expectedPlannerArguments -join $argumentSeparator)) 'Fableplan uses the exact restricted native planner argv'
         $plannerEnvironment = @([IO.File]::ReadAllLines($env:FAKE_FABLEPLAN_PLANNER_ENV_FILE))
@@ -1770,32 +2053,42 @@ process.stdout.write(JSON.stringify({
         Assert-True (-not (Test-Path -LiteralPath $env:FAKE_FABLEPLAN_TERRA_PROMPT_FILE)) 'Fableplan never starts Terra after planner failure'
 
         Remove-Item Env:FAKE_FABLEPLAN_PLANNER_EXIT -ErrorAction SilentlyContinue
+        # Count workspaces in a private temporary directory: another Claudex suite
+        # running on the same machine creates its own claudex-fableplan folders in
+        # the shared temporary directory.
+        $fableplanTemporary = Join-Path $temporary 'fableplan temp'
+        [IO.Directory]::CreateDirectory($fableplanTemporary) | Out-Null
         foreach ($rejectedOutput in @('empty', 'nul', 'invalid', 'oversized')) {
             Remove-Item -LiteralPath $env:FAKE_FABLEPLAN_TERRA_PROMPT_FILE -Force -ErrorAction SilentlyContinue
             $beforeTemporaryDirectories = @(
-                Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Directory -Filter 'claudex-fableplan.*' -ErrorAction SilentlyContinue |
+                Get-ChildItem -LiteralPath $fableplanTemporary -Directory -Filter 'claudex-fableplan.*' -ErrorAction SilentlyContinue |
                     ForEach-Object { $_.FullName }
             )
             $env:FAKE_FABLEPLAN_OUTPUT = $rejectedOutput
             $savedErrorActionPreference = $ErrorActionPreference
+            $savedTemporaryVariables = @{ TMP = $env:TMP; TEMP = $env:TEMP }
             try {
                 $ErrorActionPreference = 'Continue'
+                $env:TMP = $fableplanTemporary
+                $env:TEMP = $fableplanTemporary
                 $rejectedMessage = (& $shellPath -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'claudex.ps1') --fableplan "rejected $rejectedOutput" 2>&1 | Out-String)
                 $rejectedExitCode = $LASTEXITCODE
             } finally {
                 $ErrorActionPreference = $savedErrorActionPreference
+                $env:TMP = $savedTemporaryVariables.TMP
+                $env:TEMP = $savedTemporaryVariables.TEMP
             }
             Assert-True ($rejectedExitCode -eq 1) "Fableplan rejects $rejectedOutput planner output"
             $expectedRejection = switch ($rejectedOutput) {
-                'empty' { 'Fable planner returned an empty plan; Terra was not started.' }
-                'nul' { 'Fable planner returned a NUL byte; Terra was not started.' }
-                'invalid' { 'Fable planner returned invalid UTF-8; Terra was not started.' }
-                'oversized' { 'Fable planner output exceeded the 1048576 byte limit; Terra was not started.' }
+                'empty' { 'Fable planner returned an empty plan; Sol was not started.' }
+                'nul' { 'Fable planner returned a NUL byte; Sol was not started.' }
+                'invalid' { 'Fable planner returned invalid UTF-8; Sol was not started.' }
+                'oversized' { 'Fable planner output exceeded the 1048576 byte limit; Sol was not started.' }
             }
             Assert-True ($rejectedMessage.Contains($expectedRejection)) "Fableplan reports the $rejectedOutput planner output boundary"
             Assert-True (-not (Test-Path -LiteralPath $env:FAKE_FABLEPLAN_TERRA_PROMPT_FILE)) "Fableplan never starts Terra for $rejectedOutput planner output"
             $afterTemporaryDirectories = @(
-                Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Directory -Filter 'claudex-fableplan.*' -ErrorAction SilentlyContinue |
+                Get-ChildItem -LiteralPath $fableplanTemporary -Directory -Filter 'claudex-fableplan.*' -ErrorAction SilentlyContinue |
                     ForEach-Object { $_.FullName }
             )
             Assert-True (@($afterTemporaryDirectories | Where-Object { $_ -notin $beforeTemporaryDirectories }).Count -eq 0) "Fableplan cleans its workspace after $rejectedOutput planner output"
@@ -1832,7 +2125,7 @@ process.stdout.write(JSON.stringify({
     $watchLoopEnd = $windowsLauncher.IndexOf('function Start-ProxyWatcher', $watchLoopStart)
     $watchLoopSource = $windowsLauncher.Substring($watchLoopStart, $watchLoopEnd - $watchLoopStart)
     Assert-True ($watchLoopSource.Contains('Ensure-Proxy') -and -not $watchLoopSource.Contains('Ensure-ProxyForLaunch')) 'background proxy recovery remains prompt-free'
-    Assert-True ($windowsLauncher.Contains("if (`$routeCandidate -eq 'opusplan') { @('gpt-5.6-sol', 'gpt-5.6-terra') }")) 'Solplan health checks its two concrete backing models'
+    Assert-True ($windowsLauncher.Contains("if (`$routeCandidate -eq 'opusplan') { @('gpt-6.3-astra', 'gpt-6.2-sol') }")) 'Solplan health checks its two concrete backing models'
     Assert-True ($windowsLauncher.Contains('ConvertTo-WindowsCommandLineArgument')) 'Windows native argv serializer is installed'
     Assert-True ($windowsLauncher.Contains('function Acquire-OwnedLock')) 'Windows state and update locks publish owned generations'
     Assert-True ($windowsLauncher.Contains("Join-Path (Join-Path `$configDir 'run') 'auto-mode.lock'")) 'Windows auto-mode composition is serialized'
@@ -1847,32 +2140,30 @@ process.stdout.write(JSON.stringify({
     Assert-True ($windowsLauncher.Contains('if ($null -eq $Value -or $Value.Length -eq 0) { return ''""'' }')) 'Windows native argv serializer preserves empty arguments'
     Assert-True ($windowsLauncher.Contains('if ($character -eq ''"'')')) 'Windows native argv serializer escapes embedded quotes'
     Assert-True ($windowsLauncher.Contains("`$earlyRuntimeBypass = `$true")) 'maintenance and direct Chrome recovery bypass is installed'
-    $earlyMaintenanceSource = [regex]::Match($windowsLauncher, '(?m)^\$earlyMaintenanceCommands = .+$').Value
-    $maintenanceSource = [regex]::Match($windowsLauncher, '(?m)^\$maintenanceCommands = .+$').Value
+    $maintenanceSource = [regex]::Match($windowsLauncher, '(?ms)^\$claudeMaintenanceCommands = @\(.+?^\)').Value
     foreach ($maintenanceCommand in @('doctor', 'attach', 'respawn', 'stop', 'kill', 'rm', 'logs')) {
-        Assert-True ($earlyMaintenanceSource.Contains("'$maintenanceCommand'")) "Windows $maintenanceCommand bypasses configuration validation"
-        Assert-True ($maintenanceSource.Contains("'$maintenanceCommand'")) "Windows $maintenanceCommand suppresses managed launch injection"
+        Assert-True ($maintenanceSource.Contains("'$maintenanceCommand'")) "Windows $maintenanceCommand bypasses configuration validation and managed launch injection"
     }
     $nativeRouteStart = $windowsLauncher.IndexOf('$nativeHarness = ''''')
     $configImportStart = $windowsLauncher.IndexOf('if (Test-Path -LiteralPath $configFile -PathType Leaf)')
     Assert-True ($nativeRouteStart -ge 0 -and $nativeRouteStart -lt $configImportStart) 'native and hosted routes are selected before Claudex config import'
     Assert-True ($windowsLauncher.Contains('Remove-Item Env:CLAUDEX_PROXY_TOKEN -ErrorAction SilentlyContinue')) 'native children always lose the Claudex proxy bearer'
     Assert-True ($windowsLauncher.Contains('$forceFirstPartyClaude = $true')) 'hosted Claude features force a first-party provider boundary'
-    Assert-True ($windowsLauncher.Contains("`$nativeScanOption -in @('--remote-control', '--rc')")) 'Remote Control aliases use the native hosted route'
+    Assert-True ($windowsLauncher.Contains("if (`$token -cin @('--remote-control', '--rc')) { `$result.FirstPartyRoute = `$true }")) 'Remote Control aliases use the native hosted route'
     Assert-True ($windowsLauncher.Contains('Protect-PrivatePath $headerFile $false')) 'proxy bearer header receives a private Windows DACL'
     Assert-True ($windowsLauncher.Contains("Env-OrDefault 'CLAUDEX_INSTRUCTION_BRIDGE' 'on'")) 'instruction bridge defaults to on'
     Assert-True ($windowsLauncher.Contains("CLAUDEX_INSTRUCTION_BRIDGE must be on or off")) 'instruction bridge mode is validated'
     Assert-True ($windowsLauncher.Contains('$env:CLAUDEX_INSTRUCTION_BRIDGE = $instructionBridgeMode')) 'validated instruction bridge mode is passed to the bridge child'
     Assert-True ($windowsLauncher.Contains("'--allowedTools', '--allowed-tools'")) 'forwarded scanner supports camel and kebab allowed-tools forms'
     Assert-True ($windowsLauncher.Contains("'--disallowedTools', '--disallowed-tools'")) 'forwarded scanner supports camel and kebab disallowed-tools forms'
-    Assert-True ($windowsLauncher.Contains("`$scanOption -eq '--tools'")) 'tools override is evaluated against lifecycle tool availability'
-    Assert-True ($windowsLauncher.Contains("`$scanOption -in @('--disallowedTools', '--disallowed-tools')")) 'disallowed-tools suppresses lifecycle guidance only through explicit denial parsing'
-    Assert-True ($windowsLauncher.Contains("'--add-dir', '--agent', '--agents'")) 'forwarded scanner tracks required-value option arity'
+    Assert-True ($windowsLauncher.Contains("if (-not (Test-ToolValueAllowsLifecycle `$toolValues))")) 'tools override is evaluated against lifecycle tool availability'
+    Assert-True ($windowsLauncher.Contains("if (Test-ToolValueMentionsLifecycle `$toolValues)")) 'disallowed-tools suppresses lifecycle guidance only through explicit denial parsing'
+    Assert-True ($windowsLauncher.Contains("'--add-dir', '--allowedTools', '--allowed-tools', '--betas'")) 'forwarded scanner treats Claude variadic options as variadic'
     Assert-True (-not $windowsLauncher.Contains('Remove-Item Env:CLAUDE_CODE_SUBAGENT_MODEL -ErrorAction SilentlyContinue')) 'managed launch preserves an explicit subagent model'
     Assert-True ($windowsLauncher.Contains("'--bg', '--background'")) 'background launches suppress synchronous resume footer attribution'
     Assert-True ($windowsLauncher.Contains('Ensure-ProxyForLaunch $requiredProxyModels')) 'primary and fallback model routes share preflight'
-    Assert-True ($windowsLauncher.Contains('$earlyOption -in $claudeRequiredValueOptions')) 'early maintenance recognition uses the shared option arity table'
-    Assert-True ($windowsLauncher.Contains('$maintenanceCommandDetected = $true')) 'maintenance commands can follow documented global options'
+    Assert-True ($windowsLauncher.Contains('$earlyRuntimeBypass = [bool] (Get-ClaudeArgvClassification')) 'early maintenance recognition uses the shared option grammar'
+    Assert-True ($windowsLauncher.Contains('$maintenanceCommandDetected = [bool] $forwardClassification.MaintenanceCommand')) 'maintenance commands can follow documented global options'
     foreach ($proxyEnvironmentName in @('CLAUDEX_PROXY_TOKEN', 'CLAUDEX_PROXY_URL', 'CLAUDEX_PROXY_CONFIG', 'CLAUDEX_PROXY_BIN')) {
         Assert-True ($windowsLauncher.Contains("'$proxyEnvironmentName'")) "first-party Chrome route tracks $proxyEnvironmentName for scrubbing"
     }
@@ -1902,7 +2193,7 @@ process.stdout.write(JSON.stringify({
         (Get-Item -LiteralPath $modelLock).LastWriteTimeUtc = [DateTime]::Parse('2000-01-01T00:00:00Z').ToUniversalTime()
         $shellPath = (Get-Process -Id $PID).Path
         $modelLockLauncherBaseArguments = @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
-            ('"' + (Join-Path $root 'claudex.ps1') + '"'), '--terra')
+            ('"' + (Join-Path $root 'claudex.ps1') + '"'), '--sol')
         $liveOwnerProcess = Start-TrackedTestProcess $shellPath @($modelLockLauncherBaseArguments + 'windows-lock-fallback-test') 'windows-lock-live-owner'
         Assert-True ($liveOwnerProcess.WaitForExit(20000)) 'Windows old live state owner contender exits'
         Assert-True (([IO.File]::ReadAllText((Join-Path $modelLock 'owner'))).Contains('nonce=live-windows-state-owner')) 'Windows old live state owner is not stolen'
@@ -1922,7 +2213,9 @@ process.stdout.write(JSON.stringify({
 
         $env:CLAUDEX_TEST_FORCE_PUBLICATION_FAILURE = '1'
         $publicationFailureProcess = Start-TrackedTestProcess $shellPath @($modelLockLauncherBaseArguments + 'windows-lock-forced-publication-failure-test') 'windows-lock-publication-failure'
-        Assert-True ($publicationFailureProcess.WaitForExit(20000)) 'Windows forced publication failure contender exits'
+        # Every publication fails, so the launcher exhausts 100 attempts on each
+        # state lock before continuing; slower hosts need more than 20 seconds.
+        Assert-True ($publicationFailureProcess.WaitForExit(60000)) 'Windows forced publication failure contender exits'
         Remove-Item Env:CLAUDEX_TEST_FORCE_PUBLICATION_FAILURE
         Assert-True (-not (Test-Path -LiteralPath $modelLock)) 'Windows publication failure removes its incomplete lock'
         Assert-True (@(Get-ChildItem -LiteralPath $runDirectory -Directory -Filter 'model-display.lock.quarantine.*' -ErrorAction SilentlyContinue).Count -eq 0) 'Windows publication failure leaves no quarantine barrier'
@@ -1943,11 +2236,13 @@ process.stdout.write(JSON.stringify({
         Wait-ForTestPath (Join-Path $temporary 'windows-aba-b-publish') 'Windows publication ABA replacement publishes before nonce capture'
         $abaBNonce = ([IO.File]::ReadAllLines((Join-Path $modelLock 'owner')) | Where-Object { $_.StartsWith('nonce=') })[0]
         [IO.File]::WriteAllText((Join-Path $temporary 'windows-aba-a-continue'), "continue`n", $utf8)
+        $abaAWait = [Diagnostics.Stopwatch]::StartNew()
         Wait-ForTestProcess $abaA 'Windows publication ABA creator exits'
+        $abaAWait.Stop()
         Assert-True (([IO.File]::ReadAllText((Join-Path $modelLock 'owner'))).Contains($abaBNonce)) 'Windows paused creator cannot overwrite B generation'
         [IO.File]::WriteAllText((Join-Path $temporary 'windows-aba-b-continue'), "continue`n", $utf8)
         Wait-ForTestProcess $abaB 'Windows publication ABA owner exits'
-        Write-TestStage 'model lock publication ABA regression passed'
+        Write-TestStage "model lock publication ABA regression passed (creator exited $([int] $abaAWait.Elapsed.TotalSeconds) s after release)"
 
         Remove-Item -LiteralPath $modelLock -Recurse -Force -ErrorAction SilentlyContinue
         [IO.Directory]::CreateDirectory($modelLock) | Out-Null
@@ -2155,10 +2450,14 @@ process.stdout.write(JSON.stringify({
             $env:CLAUDEX_TEST_UPDATE_WORKER_ATTEMPT_FILE = $updateAttempt
             $liveUpdateContender = Start-TrackedTestProcess $shellPath $updateLauncherArguments 'windows-live-update-contender'
             Wait-ForTestProcess $liveUpdateContender 'Windows live update owner contender launcher exits'
-            for ($attempt = 0; $attempt -lt 200 -and
-                (-not (Test-Path -LiteralPath $updateAttempt) -or
-                 -not ([IO.File]::ReadAllText($updateAttempt).Contains('blocked '))); $attempt++) { Start-Sleep -Milliseconds 20 }
-            Assert-True ([IO.File]::ReadAllText($updateAttempt).Contains('blocked ')) 'Windows live owner contender reaches a deterministic blocked result'
+            $blockedSeen = $false
+            # The detached worker records its attempt after the launcher exits;
+            # allow a loaded machine up to 30 seconds.
+            for ($attempt = 0; $attempt -lt 1500 -and -not $blockedSeen; $attempt++) {
+                $blockedSeen = (Read-TestTextShared $updateAttempt).Contains('blocked ')
+                if (-not $blockedSeen) { Start-Sleep -Milliseconds 20 }
+            }
+            Assert-True $blockedSeen "Windows live owner contender reaches a deterministic blocked result; attempts=[$((Read-TestTextShared $updateAttempt).Trim())]"
             Remove-Item Env:CLAUDEX_TEST_UPDATE_WORKER_ATTEMPT_FILE
             Assert-True (@(Get-Content -LiteralPath $updateLog).Count -eq 1) 'Windows old live update owner is not stolen'
             [IO.File]::WriteAllText($updateRelease, "release`n", $utf8)
@@ -2187,10 +2486,14 @@ process.stdout.write(JSON.stringify({
             Remove-Item -LiteralPath @('Env:FAKE_UPDATE_WAIT_FILE', 'Env:FAKE_UPDATE_READY_FILE', 'Env:FAKE_UPDATE_DONE_FILE') -ErrorAction SilentlyContinue
             $legacyUpdateContender = Start-TrackedTestProcess $shellPath $updateLauncherArguments 'windows-legacy-update-contender'
             Wait-ForTestProcess $legacyUpdateContender 'Windows legacy ownerless update contender launcher exits'
-            for ($attempt = 0; $attempt -lt 200 -and
-                (-not (Test-Path -LiteralPath $legacyAttempt) -or
-                 -not ([IO.File]::ReadAllText($legacyAttempt).Contains('blocked '))); $attempt++) { Start-Sleep -Milliseconds 20 }
-            Assert-True ([IO.File]::ReadAllText($legacyAttempt).Contains('blocked ')) 'Windows recent legacy ownerless update lock blocks a duplicate worker'
+            $blockedSeen = $false
+            # The detached worker records its attempt after the launcher exits;
+            # allow a loaded machine up to 30 seconds.
+            for ($attempt = 0; $attempt -lt 1500 -and -not $blockedSeen; $attempt++) {
+                $blockedSeen = (Read-TestTextShared $legacyAttempt).Contains('blocked ')
+                if (-not $blockedSeen) { Start-Sleep -Milliseconds 20 }
+            }
+            Assert-True $blockedSeen "Windows recent legacy ownerless update lock blocks a duplicate worker; attempts=[$((Read-TestTextShared $legacyAttempt).Trim())]"
             Assert-True (Test-Path -LiteralPath (Join-Path $updateDirectory 'lock') -PathType Container) 'Windows legacy ownerless lock is preserved for the transition hour'
             Assert-True (-not (Test-Path -LiteralPath $updateLog)) 'Windows legacy ownerless lock prevents duplicate update execution'
             Remove-Item Env:CLAUDEX_TEST_UPDATE_WORKER_ATTEMPT_FILE
@@ -2422,7 +2725,7 @@ process.stdout.write(JSON.stringify({
 
     $explicitAgents = (& (Join-Path $root 'claudex.ps1') --agents '{}' test-prompt | Out-String)
     Assert-True ($explicitAgents.Contains('--agents {}')) 'explicit custom agents preserved'
-    Assert-True (-not $explicitAgents.Contains('"Terra (high)"')) 'managed agents suppressed by explicit custom agents'
+    Assert-True (-not $explicitAgents.Contains('"Sol (high)"')) 'managed agents suppressed by explicit custom agents'
     Assert-True ($explicitAgents.Contains('Ask as few questions as possible')) 'custom agents retain low-question leader guard'
     Assert-True ($explicitAgents.Contains('Never repeat a question the user already answered')) 'custom agents retain no-repeat question guard'
     Assert-True ($explicitAgents.Contains("Treat the user's explicit approval as decisive")) 'custom agents retain explicit-approval guard'
@@ -2437,20 +2740,29 @@ process.stdout.write(JSON.stringify({
     Assert-True (-not $maintenance.Contains('--agents')) 'maintenance command bypasses session injection'
     Assert-True ($maintenance.Contains('DISABLE_1M=') -and -not $maintenance.Contains('DISABLE_1M=inherited')) 'maintenance command clears managed 1M override'
 
+    # Releases before GPT-6 seeded GPT-5.6 picker rows; a managed launch must drop them.
+    $seededState = Get-Content -LiteralPath (Join-Path $testConfig '.claude.json') -Raw | ConvertFrom-Json
+    $seededState.additionalModelOptionsCache = @($seededState.additionalModelOptionsCache) + @(
+        [pscustomobject]@{ value = 'gpt-5.6-sol'; label = 'GPT-5.6 Sol'; description = 'retired' }
+    )
+    [IO.File]::WriteAllText((Join-Path $testConfig '.claude.json'), ($seededState | ConvertTo-Json -Depth 100), $utf8)
+    $null = (& (Join-Path $root 'claudex.ps1') --luna cache-refresh | Out-String)
     $state = Get-Content -LiteralPath (Join-Path $testConfig '.claude.json') -Raw | ConvertFrom-Json
     $stateIds = @($state.additionalModelOptionsCache | ForEach-Object { $_.value })
-    Assert-True (@($stateIds | Where-Object { $_ -eq 'gpt-5.6-sol' }).Count -eq 1) 'one Sol cache entry'
-    Assert-True (@($stateIds | Where-Object { $_ -eq 'gpt-5.6-terra' }).Count -eq 1) 'one Terra cache entry'
-    Assert-True (@($stateIds | Where-Object { $_ -eq 'gpt-5.6-luna' }).Count -eq 1) 'one Luna cache entry'
+    Assert-True (@($stateIds | Where-Object { $_ -eq 'gpt-6.3-astra' }).Count -eq 1) 'one Astra cache entry'
+    Assert-True (@($stateIds | Where-Object { $_ -eq 'gpt-6.2-sol' }).Count -eq 1) 'one Sol cache entry'
+    Assert-True (@($stateIds | Where-Object { $_ -eq 'gpt-6.1-terra' }).Count -eq 1) 'one Terra cache entry'
+    Assert-True (@($stateIds | Where-Object { $_ -eq 'gpt-6-luna' }).Count -eq 1) 'one Luna cache entry'
+    Assert-True (@($stateIds | Where-Object { $_ -like 'gpt-5.6-*' }).Count -eq 0) 'retired GPT-5.6 picker entries are removed'
     Assert-True (@($stateIds | Where-Object { $_ -eq 'opusplan' }).Count -eq 1) 'one Solplan cache entry'
     Assert-True (-not (Test-Path -LiteralPath (Join-Path (Join-Path $testConfig 'run') 'model-display.lock'))) 'model cache lock released'
 
     $doctor = (& (Join-Path $root 'claudex.ps1') --doctor | Out-String)
     Assert-True ($doctor.Contains('CLIProxyAPI: CLIProxyAPI test')) 'proxy version first line'
     Assert-True (-not $doctor.Contains('extra version detail')) 'proxy version extra lines hidden'
-    Assert-True ($doctor.Contains('Automatic compaction window: 280000 tokens')) 'doctor compaction'
-    Assert-True ($doctor.Contains('Task lifecycle: owned by Sol with final response reconciliation')) 'doctor task lifecycle'
-    Assert-True ($doctor.Contains('Managed agents: Terra (high), Luna (medium)')) 'doctor managed agent efforts'
+    Assert-True ($doctor.Contains('Automatic compaction window: 200000 tokens')) 'doctor compaction'
+    Assert-True ($doctor.Contains('Task lifecycle: owned by the leader with final response reconciliation')) 'doctor task lifecycle'
+    Assert-True ($doctor.Contains('Managed agents: Sol (high), Luna (medium)')) 'doctor managed agent efforts'
     Assert-True ($doctor.Contains('Context status: stable session')) 'doctor context stabilization'
     Assert-True ($doctor.Contains('Codex usage: status line refresh every 300s')) 'doctor usage refresh'
     Assert-True ($doctor.Contains('Rendering: stable mode with native terminal cursor')) 'doctor rendering hardening'
@@ -2458,7 +2770,54 @@ process.stdout.write(JSON.stringify({
     Assert-True ($doctor.Contains('Claude Code updates: on')) 'doctor auto updates'
     Assert-True ($doctor.Contains('Claudex updates: on')) 'doctor Claudex self-updates'
     Assert-True ($doctor.Contains('Plan mode policy: conservative')) 'doctor plan policy'
-    Assert-True ($doctor.Contains('gpt-5.6-terra: advertised')) 'doctor models'
+    Assert-True ($doctor.Contains('gpt-6.2-sol: advertised')) 'doctor models'
+
+    if ($isWindowsPlatform) {
+        # --doctor reports the account catalog even when the account does not
+        # advertise CLAUDEX_MODEL, as on Unix, instead of failing recovery.
+        $doctorShell = (Get-Process -Id $PID).Path
+        $savedDoctorErrorPreference = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+        $env:FAKE_PROXY_MODELS_JSON = '{"data":[{"id":"gpt-6.1-terra"}]}'
+        try {
+            $partialCatalogDoctor = (& $doctorShell -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'claudex.ps1') --doctor 2>&1 | Out-String)
+            $partialCatalogExit = $LASTEXITCODE
+        } finally { Remove-Item Env:FAKE_PROXY_MODELS_JSON -ErrorAction SilentlyContinue }
+        Assert-True ($partialCatalogExit -eq 1) "doctor reports a missing catalog model with exit 1; output=$partialCatalogDoctor"
+        Assert-True ($partialCatalogDoctor.Contains('gpt-6.1-terra: advertised') -and $partialCatalogDoctor.Contains('gpt-6.3-astra: not advertised')) "doctor lists the partial account catalog; output=$partialCatalogDoctor"
+        Assert-True (-not $partialCatalogDoctor.Contains('does not advertise any requested model route')) "doctor proxy recovery does not require CLAUDEX_MODEL; output=$partialCatalogDoctor"
+
+        # A trailing slash in CLAUDEX_PROXY_URL must not produce //v1/models.
+        $slashCurlLog = Join-Path $temporary 'trailing-slash-curl.log'
+        $savedSlashProxyUrl = [Environment]::GetEnvironmentVariable('CLAUDEX_PROXY_URL', 'Process')
+        try {
+            $env:CLAUDEX_PROXY_URL = 'http://127.0.0.1:8318/'
+            $env:FAKE_CURL_CALL_LOG = $slashCurlLog
+            & (Join-Path $root 'claudex.ps1') --print trailing-slash-test | Out-Null
+        } finally {
+            Remove-Item Env:FAKE_CURL_CALL_LOG -ErrorAction SilentlyContinue
+            if ($null -eq $savedSlashProxyUrl) { Remove-Item Env:CLAUDEX_PROXY_URL -ErrorAction SilentlyContinue } else { $env:CLAUDEX_PROXY_URL = $savedSlashProxyUrl }
+        }
+        $slashCurlCalls = [IO.File]::ReadAllText($slashCurlLog)
+        Assert-True ($slashCurlCalls.Contains('http://127.0.0.1:8318/v1/models') -and -not $slashCurlCalls.Contains('8318//v1/models')) "health checks normalize a trailing proxy URL slash; calls=$slashCurlCalls"
+
+        # A cmd shim receives literal percent signs exactly; %% only collapses
+        # inside batch files, and %NAME% must never expand into an argument.
+        $cmdOnlyClaudeBin = Join-Path $temporary 'cmd-only-claude'
+        [IO.Directory]::CreateDirectory($cmdOnlyClaudeBin) | Out-Null
+        Copy-Item -LiteralPath (Join-Path $fakeBin 'claude.cmd') -Destination (Join-Path $cmdOnlyClaudeBin 'claude.cmd')
+        $savedCmdOnlyClaudePath = $env:PATH
+        try {
+            $env:PATH = "$cmdOnlyClaudeBin$([IO.Path]::PathSeparator)$savedCmdOnlyClaudePath"
+            $percentOutput = (& $doctorShell -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'claudex.ps1') --safe-mode --print '100% done' '%PATH%' 2>&1 | Out-String)
+            $percentExit = $LASTEXITCODE
+        } finally { $env:PATH = $savedCmdOnlyClaudePath }
+        Assert-True ($percentExit -eq 0) "cmd shim launch succeeds; output=$percentOutput"
+        # The launcher quotes every cmd argument, including option names.
+        Assert-True ($percentOutput.Contains('"--print" "100% done" "%PATH%"') -and -not $percentOutput.Contains('%%') -and -not $percentOutput.Contains('cd:~')) "cmd shim receives literal percent arguments; output=$percentOutput"
+        } finally { $ErrorActionPreference = $savedDoctorErrorPreference }
+    }
 
     $bridgeAuthFile = Join-Path $testAuthDir 'codex-claudex-managed.json'
     [IO.Directory]::CreateDirectory((Join-Path $testConfig 'usage-cache')) | Out-Null
@@ -2794,12 +3153,11 @@ process.stdout.write(JSON.stringify({
         $emptyCreator = $null
         try {
             $emptyCreator = Start-Process -FilePath $shellPath -ArgumentList @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $quotedUsageHelper, '-RefreshCache') -PassThru
-            for ($attempt = 0; $attempt -lt 100 -and -not (Test-Path -LiteralPath $emptyReady -PathType Leaf); $attempt++) { Start-Sleep -Milliseconds 20 }
-            Assert-True (Test-Path -LiteralPath $emptyReady -PathType Leaf) 'new usage creator pauses before the empty replacement test'
+            Wait-ForTestPath $emptyReady 'new usage creator pauses before the empty replacement test' -PathType Leaf
             Remove-Item -LiteralPath $usageRefreshLock -Recurse -Force
             [IO.Directory]::CreateDirectory($usageRefreshLock) | Out-Null
             [IO.File]::WriteAllText($emptyContinue, "continue`n", $utf8)
-            Assert-True ($emptyCreator.WaitForExit(10000)) 'usage creator terminates after an empty replacement'
+            Assert-True ($emptyCreator.WaitForExit(60000)) 'usage creator terminates after an empty replacement'
             Assert-True ($emptyCreator.ExitCode -ne 0) 'usage creator rejects an empty replacement directory'
         } finally {
             Remove-Item Env:CLAUDEX_TEST_MODE -ErrorAction SilentlyContinue
@@ -2821,13 +3179,12 @@ process.stdout.write(JSON.stringify({
         $oldCreator = $null
         try {
             $oldCreator = Start-Process -FilePath $shellPath -ArgumentList @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $quotedUsageHelper, '-RefreshCache') -PassThru
-            for ($attempt = 0; $attempt -lt 100 -and -not (Test-Path -LiteralPath $oldReady -PathType Leaf); $attempt++) { Start-Sleep -Milliseconds 20 }
-            Assert-True (Test-Path -LiteralPath $oldReady -PathType Leaf) 'new usage creator pauses after mkdir for mixed-version replacement test'
+            Wait-ForTestPath $oldReady 'new usage creator pauses after mkdir for mixed-version replacement test' -PathType Leaf
             Remove-Item -LiteralPath $usageRefreshLock -Recurse -Force
             [IO.Directory]::CreateDirectory($usageRefreshLock) | Out-Null
             [IO.File]::WriteAllText((Join-Path $usageRefreshLock 'owner-pid'), "$legacyLiveRecord`n", $utf8)
             [IO.File]::WriteAllText($oldContinue, "continue`n", $utf8)
-            Assert-True ($oldCreator.WaitForExit(10000)) 'mixed-version usage creator terminates after replacement'
+            Assert-True ($oldCreator.WaitForExit(60000)) 'mixed-version usage creator terminates after replacement'
             Assert-True ($oldCreator.ExitCode -ne 0) 'mixed-version usage creator does not enter over legacy owner'
         } finally {
             Remove-Item Env:CLAUDEX_TEST_MODE -ErrorAction SilentlyContinue
@@ -2914,9 +3271,9 @@ process.stdout.write(JSON.stringify({
         finally { Remove-Item Env:CLAUDEX_USAGE_SOURCE -ErrorAction SilentlyContinue }
     }
 
-    $statusJson = '{"session_id":"stable-session","model":{"id":"gpt-5.6-sol"},"effort":{"level":"xhigh"},"context_window":{"used_percentage":42.9,"total_input_tokens":171600,"context_window_size":400000}}'
+    $statusJson = '{"session_id":"stable-session","model":{"id":"gpt-6.3-astra"},"effort":{"level":"xhigh"},"context_window":{"used_percentage":42.9,"total_input_tokens":171600,"context_window_size":400000}}'
     $status = ($statusJson | & (Join-Path $root 'statusline.ps1') | Out-String)
-    Assert-True ($status.Contains('GPT-5.6 Sol')) 'status model'
+    Assert-True ($status.Contains('GPT-6.3 Astra')) 'status model'
     Assert-True ($status.Contains('xhigh effort')) 'status effort'
     Assert-True ($status.Contains('42% context')) 'status context'
     Assert-True ($status.Contains('Codex 7d 18% left')) 'status usage limits'
@@ -2945,7 +3302,7 @@ process.stdout.write(JSON.stringify({
     $expectedSafeUnicodeStatus = "$([char]27)[38;5;81mClaudex$([char]27)[0m $statusSeparator $([char]27)[1m$safeUnicodeModel$([char]27)[0m $statusSeparator future-tier effort $statusSeparator 6% context"
     Assert-True ($safeUnicodeStatus.TrimEnd() -ceq $expectedSafeUnicodeStatus) 'status label sanitizer preserves safe Unicode, future effort labels, and owned SGR'
 
-    $suffixOnlyStatusJson = '{"session_id":"suffix-only-session","model":{"id":"\u001b]0;ignored\u0007gpt-5.6-sol","display_name":"safe fallback"},"effort":{"level":"\u001b]0;ignored\u0007max"},"context_window":{"used_percentage":7}}'
+    $suffixOnlyStatusJson = '{"session_id":"suffix-only-session","model":{"id":"\u001b]0;ignored\u0007gpt-6.3-astra","display_name":"safe fallback"},"effort":{"level":"\u001b]0;ignored\u0007max"},"context_window":{"used_percentage":7}}'
     $env:CLAUDEX_USAGE_DISPLAY = 'off'
     try { $suffixOnlyStatus = ($suffixOnlyStatusJson | & (Join-Path $root 'statusline.ps1') | Out-String) }
     finally { Remove-Item Env:CLAUDEX_USAGE_DISPLAY -ErrorAction SilentlyContinue }
@@ -2959,7 +3316,7 @@ process.stdout.write(JSON.stringify({
     $savedStatuslineColumns = [Environment]::GetEnvironmentVariable('CLAUDEX_STATUSLINE_COLUMNS', 'Process')
     $env:CLAUDEX_STATUSLINE_COLUMNS = '1000'
     try {
-        $hostileCacheStatus = ('{"session_id":"hostile-cache","model":{"id":"gpt-5.6-sol"},"context_window":{"used_percentage":5}}' | & (Join-Path $root 'statusline.ps1') | Out-String)
+        $hostileCacheStatus = ('{"session_id":"hostile-cache","model":{"id":"gpt-6.3-astra"},"context_window":{"used_percentage":5}}' | & (Join-Path $root 'statusline.ps1') | Out-String)
     } finally {
         if ($null -eq $savedStatuslineColumns) { Remove-Item Env:CLAUDEX_STATUSLINE_COLUMNS -ErrorAction SilentlyContinue }
         else { $env:CLAUDEX_STATUSLINE_COLUMNS = $savedStatuslineColumns }
@@ -3003,7 +3360,7 @@ $pendingLog = "$env:STATUS_REFRESH_PRIVATE_ENV_LOG.$PID.pending"
             $env:ANTHROPIC_VERTEX_PROJECT_ID = 'private-vertex-project'
             $env:ANTHROPIC_FOUNDRY_RESOURCE = 'private-foundry-resource'
             $env:ANTHROPIC_FOUNDRY_API_KEY = 'private-foundry-secret'
-            '{"session_id":"private-refresh","model":{"id":"gpt-5.6-sol"},"context_window":{"used_percentage":5}}' | & (Join-Path $root 'statusline.ps1') | Out-Null
+            '{"session_id":"private-refresh","model":{"id":"gpt-6.3-astra"},"context_window":{"used_percentage":5}}' | & (Join-Path $root 'statusline.ps1') | Out-Null
             $statusRefreshLines = @()
             $statusRefreshDeadline = [DateTime]::UtcNow.AddSeconds(20)
             while ($statusRefreshLines.Count -lt 4 -and [DateTime]::UtcNow -lt $statusRefreshDeadline) {
@@ -3031,7 +3388,7 @@ $pendingLog = "$env:STATUS_REFRESH_PRIVATE_ENV_LOG.$PID.pending"
     finally { Remove-Item Env:CLAUDEX_STATUSLINE_COLUMNS -ErrorAction SilentlyContinue }
     $narrowPlain = [regex]::Replace($narrowStatus, "$([char]27)\[[0-9;]*m", '')
     Assert-True ($narrowPlain.Length -le 40) 'narrow status stays within the available columns'
-    Assert-True ($narrowPlain.Contains('GPT-5.6 Sol') -and $narrowPlain.Contains('42% context')) 'narrow status preserves model and context'
+    Assert-True ($narrowPlain.Contains('GPT-6.3 Astra') -and $narrowPlain.Contains('42% context')) 'narrow status preserves model and context'
     Assert-True (-not $narrowPlain.Contains('Extra-long-capacity-window')) 'narrow status drops the long usage tail'
     Assert-True ($narrowStatus.Contains("$([char]27)[38;5;81mClaudex$([char]27)[0m")) 'narrow status preserves ANSI boundaries'
 
@@ -3044,18 +3401,22 @@ $pendingLog = "$env:STATUS_REFRESH_PRIVATE_ENV_LOG.$PID.pending"
     $env:CLAUDEX_MODEL_MODE = 'solplan'
     $solplanStatus = ($statusJson | & (Join-Path $root 'statusline.ps1') | Out-String)
     Remove-Item Env:CLAUDEX_MODEL_MODE
-    Assert-True ($solplanStatus.Contains('GPT-5.6 Solplan')) 'Solplan status model'
+    Assert-True ($solplanStatus.Contains('GPT-6.3 Astraplan')) 'Astraplan status model'
+    $env:CLAUDEX_MODEL_MODE = 'solplan'
+    $switchedPlanStatus = ('{"session_id":"switched-plan-session","model":{"id":"gpt-6-luna"},"context_window":{"used_percentage":12}}' | & (Join-Path $root 'statusline.ps1') | Out-String)
+    Remove-Item Env:CLAUDEX_MODEL_MODE
+    Assert-True ($switchedPlanStatus.Contains('GPT-6 Luna') -and -not $switchedPlanStatus.Contains('Astraplan')) 'a mid-session model switch replaces the stale plan label'
 
-    $transientJson = '{"session_id":"stable-session","model":{"id":"gpt-5.6-sol"},"context_window":{"used_percentage":0,"total_input_tokens":0,"context_window_size":400000,"current_usage":null}}'
+    $transientJson = '{"session_id":"stable-session","model":{"id":"gpt-6.3-astra"},"context_window":{"used_percentage":0,"total_input_tokens":0,"context_window_size":400000,"current_usage":null}}'
     $transientStatus = ($transientJson | & (Join-Path $root 'statusline.ps1') | Out-String)
     Assert-True ($transientStatus.Contains('42% context')) 'transient zero uses session cache'
     Assert-True (-not $transientStatus.Contains('0% context')) 'transient zero is hidden'
 
-    $freshJson = '{"session_id":"fresh-session","model":{"id":"gpt-5.6-sol"},"context_window":{"used_percentage":0,"total_input_tokens":0,"context_window_size":400000,"current_usage":null}}'
+    $freshJson = '{"session_id":"fresh-session","model":{"id":"gpt-6.3-astra"},"context_window":{"used_percentage":0,"total_input_tokens":0,"context_window_size":400000,"current_usage":null}}'
     $freshStatus = ($freshJson | & (Join-Path $root 'statusline.ps1') | Out-String)
     Assert-True (-not $freshStatus.Contains('% context')) 'fresh zero is omitted'
 
-    $smallJson = '{"session_id":"small-session","model":{"id":"gpt-5.6-sol"},"context_window":{"used_percentage":0,"total_input_tokens":100,"context_window_size":400000}}'
+    $smallJson = '{"session_id":"small-session","model":{"id":"gpt-6.3-astra"},"context_window":{"used_percentage":0,"total_input_tokens":250000,"context_window_size":400000,"current_usage":{"input_tokens":40,"cache_creation_input_tokens":30,"cache_read_input_tokens":30}}}'
     $smallStatus = ($smallJson | & (Join-Path $root 'statusline.ps1') | Out-String)
     Assert-True ($smallStatus.Contains('<1% context')) 'real sub-percent usage is labeled accurately'
 
@@ -3069,6 +3430,8 @@ $pendingLog = "$env:STATUS_REFRESH_PRIVATE_ENV_LOG.$PID.pending"
     Assert-True ($LASTEXITCODE -eq 0) 'skill contract regressions'
     & node (Join-Path $root 'tests\skill-security.test.cjs')
     Assert-True ($LASTEXITCODE -eq 0) 'skill security regressions'
+    & node (Join-Path $root 'tests\argv-classification-parity.test.cjs')
+    Assert-True ($LASTEXITCODE -eq 0) 'Bash and PowerShell argument classification parity'
     $env:CLAUDEX_TEST_TTY_INPUT = '1'
     $inputAlias = & node -e 'const p=require(process.argv[1]);process.stdout.write(Buffer.from(p.rewriteSolplanInput(process.argv[2]+String.fromCharCode(13))).toString(process.argv[3]))' (Join-Path $root 'preload.cjs') '/model solplan' hex
     Remove-Item Env:CLAUDEX_TEST_TTY_INPUT
@@ -3093,11 +3456,13 @@ $pendingLog = "$env:STATUS_REFRESH_PRIVATE_ENV_LOG.$PID.pending"
     Assert-True ($selfUpdateScriptSource.Contains("CLAUDEX_ALLOW_NODE_INSTALL = '1'")) 'archive updater authorizes the Node dependency migration'
     Assert-True ($selfUpdateScriptSource.Contains("CLAUDEX_SKIP_DEPENDENCY_INSTALL = '1'")) 'archive updater still blocks unrelated dependency changes'
     Assert-True ($selfUpdateScriptSource.Contains('function ConvertTo-CmdArgument')) 'Windows updater has a CMD-specific argument serializer'
-    Assert-True ($selfUpdateScriptSource.Contains(".Replace('%', '%%')")) 'Windows updater neutralizes CMD percent expansion'
+    Assert-True ($selfUpdateScriptSource.Contains(".Replace('%', '%%cd:~,%')")) 'Windows updater neutralizes CMD percent expansion'
     Assert-True ($selfUpdateScriptSource.Contains("'/d /s /v:off /c `"'")) 'Windows updater disables delayed expansion for CMD shims'
 
     $installHome = Join-Path $temporary 'install home'
     [IO.Directory]::CreateDirectory((Join-Path $installHome '.codex')) | Out-Null
+    [IO.Directory]::CreateDirectory((Join-Path $installHome 'AppData\Local')) | Out-Null
+    [IO.Directory]::CreateDirectory((Join-Path $installHome 'AppData\Roaming')) | Out-Null
     Copy-Item -LiteralPath (Join-Path $testCodexDir 'auth.json') -Destination (Join-Path $installHome '.codex\auth.json')
     $env:USERPROFILE = $installHome
     $env:CLAUDEX_CONFIG_DIR = Join-Path $installHome '.config\claudex'
@@ -3131,6 +3496,63 @@ $pendingLog = "$env:STATUS_REFRESH_PRIVATE_ENV_LOG.$PID.pending"
     Assert-True ($installedProxyConfig.Contains('request-retry: 3')) 'proxy retries transient upstream failures before surfacing an API error'
     Assert-True ($installedProxyConfig.Contains('transient-error-cooldown-seconds: 1')) 'proxy transient cooldown stays bounded'
     Assert-True ($installedProxyConfig.Contains('bootstrap-retries: 2')) 'proxy retries pre-stream failures'
+    if ($isWindowsPlatform) {
+        $installedEnvironmentKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($testUserEnvironmentKey)
+        try {
+            $installedPathKind = $installedEnvironmentKey.GetValueKind('Path')
+            $installedPathRaw = [string] $installedEnvironmentKey.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        } finally { $installedEnvironmentKey.Dispose() }
+        $installedPathEntries = @($installedPathRaw -split ';')
+        Assert-True ($installedPathKind -eq [Microsoft.Win32.RegistryValueKind]::ExpandString) 'Windows installer keeps the user PATH expandable'
+        Assert-True ($installedPathEntries -ccontains '%USERPROFILE%\claudex-existing-tool') 'Windows installer preserves unexpanded user PATH references'
+        Assert-True ($installedPathEntries -contains $env:CLAUDEX_BIN_DIR) 'Windows installer adds its launcher directory to the user PATH'
+        & (Join-Path $root 'install.ps1') | Out-Null
+        $reinstalledEnvironmentKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($testUserEnvironmentKey)
+        try { $reinstalledPathRaw = [string] $reinstalledEnvironmentKey.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) }
+        finally { $reinstalledEnvironmentKey.Dispose() }
+        Assert-True ($reinstalledPathRaw -ceq $installedPathRaw) 'Windows reinstall leaves an already complete user PATH untouched'
+    }
+
+    # Archive self updates skip third party dependency installs, but a release
+    # can pin a newer managed compatibility service at a new versioned path. An
+    # earlier managed copy must trigger the pinned, checksum verified download,
+    # and a mismatched download must roll back the update.
+    $pinnedProxyVersion = [regex]::Match($installScriptSource, "(?m)^\`$proxyVersion = '([0-9.]+)'").Groups[1].Value
+    Assert-True ($pinnedProxyVersion -match '^\d+\.\d+\.\d+$') 'Windows installer exposes its pinned compatibility service version'
+    $proxyRefreshLog = Join-Path $temporary 'proxy-refresh-download.log'
+    $proxyRefreshWrapper = Join-Path $temporary 'proxy-refresh-install.ps1'
+    $proxyRefreshInstaller = (Join-Path $root 'install.ps1').Replace("'", "''")
+    [IO.File]::WriteAllText($proxyRefreshWrapper, @"
+function Invoke-WebRequest { param([switch] `$UseBasicParsing, [string] `$Uri, [string] `$OutFile, [int] `$TimeoutSec)
+    [IO.File]::AppendAllText(`$env:CLAUDEX_TEST_DOWNLOAD_LOG, `$Uri + "``n")
+    [IO.File]::WriteAllText(`$OutFile, 'not the pinned archive')
+}
+& '$proxyRefreshInstaller'
+exit `$LASTEXITCODE
+"@, $utf8)
+    $env:CLAUDEX_TEST_DOWNLOAD_LOG = $proxyRefreshLog
+    $refreshShell = (Get-Process -Id $PID).Path
+    $savedRefreshErrorPreference = $ErrorActionPreference
+    $staleManagedProxy = Join-Path $env:CLAUDEX_CONFIG_DIR 'bin\cliproxyapi-7.2.80.exe'
+    try {
+        $ErrorActionPreference = 'Continue'
+        $null = & $refreshShell -NoLogo -NoProfile -ExecutionPolicy Bypass -File $proxyRefreshWrapper 2>&1
+        Assert-True ($LASTEXITCODE -eq 0 -and -not (Test-Path -LiteralPath $proxyRefreshLog)) 'Windows dependency skip fetches nothing without a managed compatibility service'
+        [IO.File]::WriteAllText($staleManagedProxy, 'previous managed compatibility service', $utf8)
+        $refreshEnvBefore = Get-Content -LiteralPath (Join-Path $env:CLAUDEX_CONFIG_DIR 'env') -Raw
+        $refreshOutput = & $refreshShell -NoLogo -NoProfile -ExecutionPolicy Bypass -File $proxyRefreshWrapper 2>&1
+        $refreshExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $savedRefreshErrorPreference
+        Remove-Item Env:CLAUDEX_TEST_DOWNLOAD_LOG -ErrorAction SilentlyContinue
+    }
+    $refreshArch = if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -eq 'Arm64') { 'aarch64' } else { 'amd64' }
+    $refreshRequests = @([IO.File]::ReadAllLines($proxyRefreshLog) | Where-Object { $_ })
+    Assert-True ($refreshRequests.Count -eq 1 -and $refreshRequests[0] -ceq "https://github.com/router-for-me/CLIProxyAPI/releases/download/v$pinnedProxyVersion/CLIProxyAPI_${pinnedProxyVersion}_windows_$refreshArch.zip") 'Windows update refreshes a superseded managed compatibility service from the pinned release'
+    Assert-True ($refreshExit -eq 1 -and ($refreshOutput | Out-String).Contains('compatibility service checksum mismatch')) 'Windows compatibility service refresh verifies its checksum'
+    Assert-True ((Get-Content -LiteralPath (Join-Path $env:CLAUDEX_CONFIG_DIR 'env') -Raw) -ceq $refreshEnvBefore) 'Windows failed compatibility service refresh restores env'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $env:CLAUDEX_CONFIG_DIR "bin\cliproxyapi-$pinnedProxyVersion.exe"))) 'Windows failed compatibility service refresh leaves no unverified binary'
+    Remove-Item -LiteralPath $staleManagedProxy, $proxyRefreshLog, $proxyRefreshWrapper -Force -ErrorAction SilentlyContinue
 
     $primaryInstallerConfig = $env:CLAUDEX_CONFIG_DIR
     $primaryInstallerBin = $env:CLAUDEX_BIN_DIR
@@ -3173,11 +3595,110 @@ $pendingLog = "$env:STATUS_REFRESH_PRIVATE_ENV_LOG.$PID.pending"
     $tokenLine = [IO.File]::ReadAllLines((Join-Path $env:CLAUDEX_CONFIG_DIR 'env')) | Where-Object { $_.StartsWith('CLAUDEX_PROXY_TOKEN=') } | Select-Object -First 1
     Assert-True ($tokenLine.Substring('CLAUDEX_PROXY_TOKEN='.Length) -ceq $specialInstallerToken) 'Windows installer token round-trips exactly through env serialization'
 
+    # The installer reads existing values as the launcher does: an unquoted
+    # value runs to the end of the line, a quoted one may carry a comment, a
+    # broken quote is unreadable, and a leading ~ names the home directory.
+    # Values it cannot write unquoted are quoted.
+    $installerSource = [IO.File]::ReadAllText((Join-Path $root 'install.ps1'))
+    function Fail([string] $Message) { throw $Message }
+    foreach ($installerFunction in @('ConvertFrom-ClaudexEnvValue', 'Expand-ClaudexEnvHome', 'ConvertTo-ClaudexEnvLine')) {
+        $functionMatch = [regex]::Match($installerSource, "(?ms)^function $installerFunction\b.*?^\}")
+        Assert-True $functionMatch.Success "install.ps1 defines $installerFunction"
+        Invoke-Expression $functionMatch.Value
+    }
+    $installerEnvCases = [ordered]@{
+        ' value # note' = 'value # note'; 'C:\Work #2\auth' = 'C:\Work #2\auth'; 'abc#def' = 'abc#def'
+        '"quoted # kept" # note' = 'quoted # kept'; "'single'" = 'single'
+    }
+    foreach ($installerEnvCase in $installerEnvCases.Keys) {
+        $installerEnvValue = ConvertFrom-ClaudexEnvValue $installerEnvCase
+        Assert-True ($installerEnvValue -ceq $installerEnvCases[$installerEnvCase]) "install.ps1 reads [$installerEnvCase] as [$($installerEnvCases[$installerEnvCase])], got [$installerEnvValue]"
+    }
+    Assert-True ((Expand-ClaudexEnvHome '~\codex-auth') -ceq ($env:USERPROFILE + '\codex-auth')) 'install.ps1 expands a leading ~ in an existing value'
+    Assert-True ((Expand-ClaudexEnvHome 'C:\a~b') -ceq 'C:\a~b') 'install.ps1 expands ~ only at the start of a value'
+    Assert-True ($null -eq (ConvertFrom-ClaudexEnvValue '"abc')) 'install.ps1 treats a broken quote as unreadable, as the launcher does'
+    Assert-True ((ConvertTo-ClaudexEnvLine 'CLAUDEX_PROXY_CONFIG' 'C:\Work #2\auth') -ceq 'CLAUDEX_PROXY_CONFIG=C:\Work #2\auth') 'install.ps1 keeps a path with a space and # unquoted, as earlier releases wrote it'
+    Assert-True ((ConvertTo-ClaudexEnvLine 'CLAUDEX_PROXY_TOKEN' '"abc') -ceq 'CLAUDEX_PROXY_TOKEN=""abc"') 'install.ps1 quotes a value that starts with a quote'
+    Assert-True ((ConvertTo-ClaudexEnvLine 'CLAUDEX_PROXY_TOKEN' 'plain-token') -ceq 'CLAUDEX_PROXY_TOKEN=plain-token') 'install.ps1 writes a plain value unquoted'
+
+    # A managed line written with an export prefix is read and replaced, never
+    # kept below the new value where the launcher would apply it last.
+    $exportEnvFile = Join-Path $env:CLAUDEX_CONFIG_DIR 'env'
+    $exportEnvLines = @([IO.File]::ReadAllLines($exportEnvFile) | ForEach-Object { if ($_.StartsWith('CLAUDEX_PROXY_TOKEN=')) { 'export ' + $_ } else { $_ } })
+    [IO.File]::WriteAllText($exportEnvFile, (($exportEnvLines -join "`n") + "`n"), $utf8)
+    Remove-Item Env:CLAUDEX_PROXY_TOKEN
+    try { & (Join-Path $root 'install.ps1') | Out-Null }
+    finally { $env:CLAUDEX_PROXY_TOKEN = $specialInstallerToken }
+    $exportTokenLines = @([IO.File]::ReadAllLines($exportEnvFile) | Where-Object { $_ -match '^\s*(?:export\s+)?CLAUDEX_PROXY_TOKEN\s*=' })
+    Assert-True ($exportTokenLines.Count -eq 1 -and $exportTokenLines[0] -ceq $tokenLine) "Windows reinstall keeps an export prefixed token and leaves one managed token line; lines=$($exportTokenLines -join ' | ')"
+
     $explicitLoginLog = Join-Path $temporary 'explicit-installer-login.log'
     $env:FAKE_CODEX_LOGIN_LOG = $explicitLoginLog
     & (Join-Path $root 'install.ps1') -Login | Out-Null
     Remove-Item Env:FAKE_CODEX_LOGIN_LOG
     Assert-True (@([IO.File]::ReadAllLines($explicitLoginLog)).Count -eq 1) 'explicit -Login runs even for an already-valid Codex session'
+
+    # Installers before 1.7.0 could write a proxy token that starts with a
+    # quote but does not end with it unquoted, and launchers before 1.7.0
+    # read it literally too, so the proxy (and any custom proxy config) uses
+    # that literal key. A reinstall keeps it and writes it quoted, so the
+    # launcher reads the same value and nothing changes.
+    $legacyQuoteEnvPath = Join-Path $env:CLAUDEX_CONFIG_DIR 'env'
+    $legacyQuoteEnvBefore = [IO.File]::ReadAllText($legacyQuoteEnvPath)
+    foreach ($legacyCase in @(
+        @{ Line = 'CLAUDEX_PROXY_TOKEN="legacy token'; Expected = 'CLAUDEX_PROXY_TOKEN=""legacy token"' },
+        @{ Line = "CLAUDEX_PROXY_TOKEN='legacy' #token"; Expected = "CLAUDEX_PROXY_TOKEN=`"'legacy' #token`"" },
+        @{ Line = 'CLAUDEX_PROXY_TOKEN="legacy" # note'; Expected = "CLAUDEX_PROXY_TOKEN='`"legacy`" # note'" }
+    )) {
+        $legacyQuoteLines = @([IO.File]::ReadAllLines($legacyQuoteEnvPath) | ForEach-Object { if ($_.StartsWith('CLAUDEX_PROXY_TOKEN=')) { $legacyCase.Line } else { $_ } })
+        [IO.File]::WriteAllText($legacyQuoteEnvPath, (($legacyQuoteLines -join "`n") + "`n"), $utf8)
+        $savedErrorPreference = $ErrorActionPreference
+        Remove-Item Env:CLAUDEX_PROXY_TOKEN
+        try {
+            $ErrorActionPreference = 'Continue'
+            $legacyQuoteOutput = (& (Get-Process -Id $PID).Path -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'install.ps1') 2>&1 | Out-String -Width 4096) -replace '\s+', ' '
+            $legacyQuoteExit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $savedErrorPreference
+            $env:CLAUDEX_PROXY_TOKEN = $specialInstallerToken
+            $legacyQuoteTokenLines = @([IO.File]::ReadAllLines($legacyQuoteEnvPath) | Where-Object { $_ -match '^\s*(?:export\s+)?CLAUDEX_PROXY_TOKEN\s*=' })
+            [IO.File]::WriteAllText($legacyQuoteEnvPath, $legacyQuoteEnvBefore, $utf8)
+        }
+        Assert-True ($legacyQuoteExit -eq 0 -and $legacyQuoteTokenLines.Count -eq 1 -and $legacyQuoteTokenLines[0] -ceq $legacyCase.Expected) "Windows reinstall reads the legacy value $($legacyCase.Line); exit=$legacyQuoteExit lines=$($legacyQuoteTokenLines -join ' | ') output=$legacyQuoteOutput"
+        Assert-True (-not $legacyQuoteOutput.Contains('legacy')) "Windows reinstall does not print the proxy token to the console; output=$legacyQuoteOutput"
+    }
+
+    # An unterminated quote on any other line, including a managed URL or an
+    # export prefixed token no earlier installer wrote, is a typing mistake
+    # the launcher would refuse. The installer stops before changing anything and
+    # names the line, so a self update keeps the working release.
+    $brokenEnvPath = Join-Path $env:CLAUDEX_CONFIG_DIR 'env'
+    $brokenLauncherPath = Join-Path $env:CLAUDEX_BIN_DIR 'claudex.ps1'
+    [IO.File]::WriteAllText($brokenLauncherPath, 'broken-env-launcher-sentinel', $utf8)
+    $brokenEnvOriginal = [IO.File]::ReadAllText($brokenEnvPath)
+    foreach ($brokenCase in @(
+        @{ Line = 'export CLAUDEX_EFFORT="high'; Name = 'CLAUDEX_EFFORT' },
+        @{ Line = 'CLAUDEX_PROXY_URL="http://127.0.0.1:8318'; Name = 'CLAUDEX_PROXY_URL' },
+        @{ Line = 'export CLAUDEX_PROXY_TOKEN="typed token'; Name = 'CLAUDEX_PROXY_TOKEN' },
+        @{ Line = 'claudex_proxy_token="typed token'; Name = 'claudex_proxy_token' },
+        @{ Line = "CLAUDEX_MODEL='gpt-6.3-astra"; Name = 'CLAUDEX_MODEL' }
+    )) {
+        $brokenEnvLines = @([IO.File]::ReadAllLines($brokenEnvPath) | Where-Object { $_ -notmatch ('^\s*(?:export\s+)?' + $brokenCase.Name + '=') }) + $brokenCase.Line
+        $brokenEnvText = ($brokenEnvLines -join "`n") + "`n"
+        [IO.File]::WriteAllText($brokenEnvPath, $brokenEnvText, $utf8)
+        $savedErrorPreference = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $brokenEnvOutput = (& (Get-Process -Id $PID).Path -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'install.ps1') 2>&1 | Out-String -Width 4096) -replace '\s+', ' '
+            $brokenEnvExit = $LASTEXITCODE
+        } finally { $ErrorActionPreference = $savedErrorPreference }
+        $brokenEnvAfter = [IO.File]::ReadAllText($brokenEnvPath)
+        [IO.File]::WriteAllText($brokenEnvPath, $brokenEnvOriginal, $utf8)
+        Assert-True ($brokenEnvExit -eq 1 -and $brokenEnvOutput.Contains("line $($brokenEnvLines.Count) ($($brokenCase.Name)) has an unterminated quote")) "Windows install stops on a broken $($brokenCase.Name) quote and names the line; exit=$brokenEnvExit output=$brokenEnvOutput"
+        Assert-True ($brokenEnvAfter -ceq $brokenEnvText) "Windows install leaves the env file unchanged on a broken $($brokenCase.Name) quote"
+        Assert-True ([IO.File]::ReadAllText($brokenLauncherPath) -ceq 'broken-env-launcher-sentinel') "Windows install replaces no launcher on a broken $($brokenCase.Name) quote"
+    }
+    & (Join-Path $root 'install.ps1') | Out-Null
 
     $rollbackEnvBefore = Get-Content -LiteralPath (Join-Path $env:CLAUDEX_CONFIG_DIR 'env') -Raw
     $rollbackProxyBefore = Get-Content -LiteralPath (Join-Path $env:CLAUDEX_CONFIG_DIR 'cliproxyapi.yaml') -Raw
@@ -3209,6 +3730,8 @@ $pendingLog = "$env:STATUS_REFRESH_PRIVATE_ENV_LOG.$PID.pending"
         (Join-Path $env:CLAUDEX_BIN_DIR 'claudex.cmd'),
         (Join-Path $env:CLAUDEX_CONFIG_DIR 'env'),
         (Join-Path $env:CLAUDEX_CONFIG_DIR 'cliproxyapi.yaml'),
+        # A transaction interrupted under an earlier release names that
+        # release's versioned proxy; recovery must still accept it.
         (Join-Path $env:CLAUDEX_CONFIG_DIR 'bin\cliproxyapi-7.2.80.exe'),
         (Join-Path $env:CLAUDEX_CONFIG_DIR 'settings.json'),
         (Join-Path $env:CLAUDEX_CONFIG_DIR 'statusline.ps1'),
@@ -3324,7 +3847,15 @@ if ('$installerMode' -eq 'rollback') { exit 23 }
             Assert-True ((Get-Content -LiteralPath (Join-Path $env:CLAUDEX_CONFIG_DIR 'skill-bridge.cjs') -Raw) -eq $originalBridge) 'Windows rollback restores the prior bridge'
 
             New-ArchiveUpdateFixture $fixture '9.9.9' 'success'
-            $success = Invoke-ArchiveUpdateFixture $fixture
+            $updateRequestLog = Join-Path $temporary 'windows-update-requests.log'
+            $env:CLAUDEX_TEST_UPDATE_REQUEST_LOG = $updateRequestLog
+            try { $success = Invoke-ArchiveUpdateFixture $fixture }
+            finally { Remove-Item Env:CLAUDEX_TEST_UPDATE_REQUEST_LOG -ErrorAction SilentlyContinue }
+            $updateRequests = @([IO.File]::ReadAllLines($updateRequestLog) | Where-Object { $_ })
+            # The fixture receipt names the former BeamoINT owner; releases must
+            # still resolve only through the canonical BeamoTech repository.
+            Assert-True ($updateRequests -contains 'https://api.github.com/repos/BeamoTech/Claudex/releases/latest' -and
+                -not ($updateRequests -match 'BeamoINT')) 'Windows updater resolves legacy receipts through the canonical repository'
             Assert-True ($success.ExitCode -eq 0) "Windows archive updater applies a verified release: $($success.Output)"
             Assert-True ((Get-Content -LiteralPath (Join-Path $env:CLAUDEX_CONFIG_DIR 'node-migration.txt') -Raw) -eq '1:1') 'Windows archive updater authorizes only the Node migration path'
             Assert-True ((Get-Content -LiteralPath (Join-Path $env:CLAUDEX_CONFIG_DIR 'install.json') -Raw).Contains('9.9.9')) 'Windows archive updater validates the applied receipt'
@@ -3377,6 +3908,10 @@ exit /b %ERRORLEVEL%
     & node (Join-Path $root 'scripts\check-docs.mjs')
     Assert-True ($LASTEXITCODE -eq 0) 'community and documentation checks'
 
+    if (-not $checkoutModuleAnalysisCacheExisted) {
+        Assert-True (-not (Test-Path -LiteralPath $checkoutModuleAnalysisCache)) 'test children never write a PowerShell module analysis cache into the checkout'
+    }
+
     if ($isWindowsPlatform) { [Console]::WriteLine('all Claudex Windows tests passed') }
     else { [Console]::WriteLine('all Claudex cross-platform PowerShell tests passed') }
 } finally {
@@ -3395,5 +3930,11 @@ exit /b %ERRORLEVEL%
     }
     Remove-Item Function:\global:claude -ErrorAction SilentlyContinue
     Remove-Item Env:CLAUDEX_TEST_FAKE_CLAUDE_PATH -ErrorAction SilentlyContinue
+    if ($isWindowsPlatform) {
+        try { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($testUserEnvironmentKey, $false) } catch { }
+    }
+    Remove-Item Env:CLAUDEX_TEST_USER_ENVIRONMENT_KEY -ErrorAction SilentlyContinue
+    if ($null -eq $savedModuleAnalysisCachePath) { Remove-Item Env:PSModuleAnalysisCachePath -ErrorAction SilentlyContinue }
+    else { $env:PSModuleAnalysisCachePath = $savedModuleAnalysisCachePath }
     if (Test-Path -LiteralPath $temporary) { [void] (Remove-TestPathWithRetry $temporary) }
 }

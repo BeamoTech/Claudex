@@ -53,7 +53,10 @@ readonly self_update_target="$config_dir/self-update"
 readonly install_receipt_target="$config_dir/install.json"
 readonly proxy_config_target="$config_dir/cliproxyapi.yaml"
 readonly launcher_target="$bin_dir/claudex"
-readonly proxy_version="7.2.80"
+readonly proxy_version="8.1.27"
+# Managed Node.js fallback: an exact release with SHA-256 digests pinned below
+# for every archive this installer can download (see install_managed_node).
+readonly managed_node_version="22.24.0"
 readonly proxy_port="${CLAUDEX_PROXY_PORT:-8318}"
 readonly skip_deps="${CLAUDEX_SKIP_DEPENDENCY_INSTALL:-0}"
 readonly skip_service="${CLAUDEX_SKIP_SERVICE_START:-0}"
@@ -76,6 +79,9 @@ caller_proxy_port_set=${CLAUDEX_PROXY_PORT+x}
 login=0
 install_lock_owned=0
 install_lock_nonce=""
+install_lock_generation=""
+install_lock_mode=link
+readonly install_lock="$config_dir/run/install.lock"
 claude_installer=""
 settings_tmp=""
 proxy_config_tmp=""
@@ -197,7 +203,7 @@ node_is_compatible() {
 }
 
 install_managed_node() {
-  local platform architecture archive base_url sums expected actual node_tmp extracted backup="" fixture
+  local platform architecture archive node_sha256 actual node_tmp extracted backup="" fixture
   case "$(uname -s)" in
     Darwin) platform=darwin ;;
     Linux) platform=linux ;;
@@ -217,23 +223,23 @@ install_managed_node() {
     mkdir -p "$extracted"
     cp -R "$fixture/." "$extracted/"
   else
-    base_url='https://nodejs.org/dist/latest-v22.x'
-    sums="$node_tmp/SHASUMS256.txt"
-    curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
-      --connect-timeout 10 --max-time 180 --retry 3 --retry-delay 1 --retry-connrefused \
-      --output "$sums" "$base_url/SHASUMS256.txt"
-    archive=$(awk -v suffix="-$platform-$architecture.tar.gz" '$2 ~ /^node-v[0-9]+\.[0-9]+\.[0-9]+-/ && index($2, suffix) == length($2) - length(suffix) + 1 { print $2 }' "$sums")
-    [[ "$archive" != *$'\n'* && "$archive" =~ ^node-v[0-9]+\.[0-9]+\.[0-9]+-(linux|darwin)-(x64|arm64)\.tar\.gz$ ]] || \
-      fail "official Node.js checksums did not contain one supported $platform archive"
-    expected=$(awk -v name="$archive" '$2 == name { print tolower($1) }' "$sums")
-    [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || fail 'official Node.js checksum is invalid'
-    curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
-      --connect-timeout 10 --max-time 300 --retry 3 --retry-delay 1 --retry-connrefused \
-      --output "$node_tmp/$archive" "$base_url/$archive"
-    if command -v sha256sum >/dev/null 2>&1; then actual=$(sha256sum "$node_tmp/$archive" | awk '{print tolower($1)}')
-    elif command -v shasum >/dev/null 2>&1; then actual=$(shasum -a 256 "$node_tmp/$archive" | awk '{print tolower($1)}')
-    else fail 'sha256sum or shasum is required to verify Node.js'; fi
-    [[ "$actual" == "$expected" ]] || fail 'official Node.js archive checksum mismatch'
+    # Digests of the official nodejs.org archives, hashed independently from
+    # the downloaded files and matched against the signed SHASUMS256.txt.
+    case "$platform-$architecture" in
+      darwin-arm64) node_sha256=3c50870c74752340f1413be9b5005f1b1d71dbbe8e1a890a9425568614a75b5b ;;
+      darwin-x64) node_sha256=c31d8e8e0312aa534472f9bbc08745cc00df11ec32038a29a52c34a486478741 ;;
+      linux-arm64) node_sha256=c43161714546e5d65752727747aa2cec49248b03429bc26d406a8c1b097cee85 ;;
+      linux-x64) node_sha256=041b90ba23e6cdf953295aa9eb437e4eba1e161eb492d52b63c1860ae428a463 ;;
+      *) fail "no pinned Node.js archive for $platform/$architecture" ;;
+    esac
+    archive="node-v$managed_node_version-$platform-$architecture.tar.gz"
+    printf 'Downloading verified Node.js %s for %s/%s...\n' "$managed_node_version" "$platform" "$architecture"
+    download_with_retry "$node_tmp/$archive" "https://nodejs.org/dist/v$managed_node_version/$archive" 300 || \
+      fail "could not download Node.js $managed_node_version from https://nodejs.org/dist/v$managed_node_version/"
+    command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 || \
+      fail 'sha256sum or shasum is required to verify Node.js'
+    actual=$(sha256_file "$node_tmp/$archive")
+    [[ "$actual" == "$node_sha256" ]] || fail "official Node.js archive checksum mismatch for $archive"
     tar -xzf "$node_tmp/$archive" -C "$node_tmp"
     extracted="$node_tmp/${archive%.tar.gz}"
   fi
@@ -265,18 +271,193 @@ install_codex() {
   command -v codex >/dev/null 2>&1 || fail "Codex CLI was installed but 'codex' was not found in $HOME/.local/bin"
 }
 
+# The install lock is run/install.lock. This installer publishes it as a
+# symbolic link to a private generation directory whose owner record ("pid
+# nonce") is complete before the link exists, so a lock is never ownerless.
+# Releases before this one used a plain directory with the same owner record;
+# those are still recognized, and that form remains the fallback where the
+# filesystem has no symbolic links. A stale lock is reclaimed by renaming it to a
+# unique install.lock.quarantine.* barrier and checking that the barrier holds
+# exactly the generation judged stale. A live lock taken by mistake is linked
+# back; while any barrier exists no installer acquires the lock.
 install_lock_mtime() {
-  if stat -f '%m' "$1" >/dev/null 2>&1; then stat -f '%m' "$1"
-  else stat -c '%Y' "$1" 2>/dev/null || printf 0
+  local mtime=""
+  if stat -f '%m' "$1" >/dev/null 2>&1; then mtime=$(stat -f '%m' "$1")
+  else mtime=$(stat -c '%Y' "$1" 2>/dev/null || true)
+  fi
+  [[ "$mtime" =~ ^[0-9]+$ ]] || mtime=0
+  printf '%s\n' "$mtime"
+}
+
+install_lock_age() {
+  local now mtime
+  now=$(date +%s); mtime=$(install_lock_mtime "$1")
+  if (( mtime == 0 )); then printf '%s\n' 0; else printf '%s\n' "$(( now - mtime ))"; fi
+}
+
+install_lock_directory_identity() {
+  local identity=""
+  # GNU stat -f reports the filesystem and fails on the BSD format operand, so
+  # use its output only when it succeeds.
+  if identity=$(stat -f '%d:%i' "$1" 2>/dev/null); then :
+  else identity=$(stat -c '%d:%i' "$1" 2>/dev/null || true); fi
+  [[ "$identity" =~ ^[0-9]+:[0-9]+$ ]] && printf '%s\n' "$identity"
+  return 0
+}
+
+install_lock_generation_is_valid() {
+  [[ "$1" =~ ^install\.lock\.gen\.[A-Za-z0-9]+$ ]]
+}
+
+install_lock_owner_file_record() {
+  local record=""
+  [[ -r "$1" ]] || return 0
+  IFS= read -r record < "$1" || true
+  if [[ "$record" =~ ^[0-9]+\ [^[:space:]]+$ ]]; then printf '%s\n' "$record"; fi
+}
+
+install_lock_generation_record() {
+  install_lock_generation_is_valid "$1" || return 0
+  install_lock_owner_file_record "$config_dir/run/$1/owner"
+}
+
+# Prints the owner record of a lock entry: a generation link or a legacy lock
+# directory. Prints nothing when the entry has no valid record.
+install_lock_record() {
+  local entry="$1" target
+  if [[ -L "$entry" ]]; then
+    target=$(readlink "$entry" 2>/dev/null) || return 0
+    install_lock_generation_record "$target"
+  elif [[ -d "$entry" ]]; then
+    install_lock_owner_file_record "$entry/owner"
+  fi
+}
+
+install_lock_record_is_alive() {
+  local pid="${1%% *}"
+  [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null
+}
+
+install_lock_barrier_exists() {
+  local barrier
+  for barrier in "$install_lock".quarantine.*; do
+    [[ -e "$barrier" || -L "$barrier" ]] && return 0
+  done
+  return 1
+}
+
+new_install_lock_quarantine() {
+  local purpose="$1" candidate
+  while :; do
+    candidate="$install_lock.quarantine.$purpose.$$.$RANDOM$RANDOM"
+    [[ -e "$candidate" || -L "$candidate" ]] || break
+  done
+  printf '%s\n' "$candidate"
+}
+
+# Moves a barrier back to the canonical lock path. A link is restored with
+# symlink(2), which never replaces or descends into an existing lock. A legacy
+# directory can only be renamed back while the canonical path is free.
+restore_install_lock_barrier() {
+  local barrier="$1" attempts="${2:-250}" target
+  while (( attempts-- > 0 )); do
+    if [[ -L "$barrier" ]]; then
+      target=$(readlink "$barrier" 2>/dev/null) || return 1
+      if ! install_lock_generation_is_valid "$target" || [[ ! -d "$config_dir/run/$target" ]]; then
+        # The owner already released this generation.
+        rm -f "$barrier"
+        return 0
+      fi
+      if ln -sn "$target" "$install_lock" 2>/dev/null; then
+        if [[ -L "$install_lock" && "$(readlink "$install_lock" 2>/dev/null)" == "$target" ]]; then
+          rm -f "$barrier"
+          return 0
+        fi
+        # ln descends into a legacy lock directory; withdraw that link.
+        rm -f "$install_lock/$target" 2>/dev/null || true
+      elif [[ -L "$install_lock" && "$(readlink "$install_lock" 2>/dev/null)" == "$target" ]]; then
+        rm -f "$barrier"
+        return 0
+      fi
+    elif [[ -d "$barrier" ]]; then
+      if [[ ! -e "$install_lock" && ! -L "$install_lock" ]] && mv "$barrier" "$install_lock" 2>/dev/null; then return 0; fi
+    else
+      return 0
+    fi
+    (( attempts > 0 )) && sleep 0.02
+  done
+  return 1
+}
+
+recover_install_lock_barriers() {
+  local barrier record target
+  for barrier in "$install_lock".quarantine.*; do
+    [[ -e "$barrier" || -L "$barrier" ]] || continue
+    record=$(install_lock_record "$barrier")
+    if [[ -n "$record" ]] && install_lock_record_is_alive "$record"; then
+      restore_install_lock_barrier "$barrier" 1 || true
+    elif [[ -L "$barrier" ]]; then
+      target=$(readlink "$barrier" 2>/dev/null || true)
+      rm -f "$barrier"
+      if install_lock_generation_is_valid "$target" && [[ -n "$record" ]]; then rm -rf "$config_dir/run/$target"; fi
+    elif (( $(install_lock_age "$barrier") >= 2 )); then
+      rm -rf "$barrier"
+    fi
+  done
+}
+
+# Renames the canonical lock to a barrier and removes it only when it is the
+# exact entry judged stale: the same generation link, or the same legacy
+# directory with the same owner record.
+reclaim_install_lock() {
+  local kind="$1" expected="$2" expected_identity="${3:-}" quarantine moved=""
+  quarantine=$(new_install_lock_quarantine stale)
+  mv "$install_lock" "$quarantine" 2>/dev/null || return 1
+  if [[ "$kind" == link && -L "$quarantine" ]]; then
+    moved=$(readlink "$quarantine" 2>/dev/null || true)
+    if [[ "$moved" == "$expected" ]]; then
+      rm -f "$quarantine"
+      if install_lock_generation_is_valid "$expected"; then rm -rf "$config_dir/run/$expected"; fi
+      return 0
+    fi
+  elif [[ "$kind" == directory && -d "$quarantine" && ! -L "$quarantine" ]]; then
+    if [[ "$(install_lock_record "$quarantine")" == "$expected" && \
+        "$(install_lock_directory_identity "$quarantine")" == "$expected_identity" ]] && \
+        (( $(install_lock_age "$quarantine") >= 2 )); then
+      rm -rf "$quarantine"
+      return 0
+    fi
+  fi
+  restore_install_lock_barrier "$quarantine" || true
+  return 1
+}
+
+install_lock_is_own() {
+  if [[ -L "$1" ]]; then [[ "$(readlink "$1" 2>/dev/null)" == "$install_lock_generation" ]]
+  else [[ -d "$1" && "$(install_lock_record "$1")" == "$$ $install_lock_nonce" ]]; fi
+}
+
+withdraw_install_lock() {
+  local quarantine
+  install_lock_is_own "$install_lock" || return 0
+  quarantine=$(new_install_lock_quarantine release)
+  mv "$install_lock" "$quarantine" 2>/dev/null || return 0
+  if install_lock_is_own "$quarantine"; then
+    rm -rf "$quarantine"
+  else
+    restore_install_lock_barrier "$quarantine" || true
   fi
 }
 
 release_install_lock() {
-  (( install_lock_owned == 1 )) || return 0
-  local recorded=""
-  [[ -r "$config_dir/run/install.lock/owner" ]] && read -r recorded < "$config_dir/run/install.lock/owner" || true
-  if [[ "$recorded" == "$$ $install_lock_nonce" ]]; then rm -rf "$config_dir/run/install.lock"; fi
-  install_lock_owned=0
+  if (( install_lock_owned == 1 )); then
+    withdraw_install_lock
+    install_lock_owned=0
+  fi
+  if [[ -n "$install_lock_generation" ]]; then
+    rm -rf "$config_dir/run/$install_lock_generation"
+    install_lock_generation=""
+  fi
 }
 
 begin_install_transaction() {
@@ -306,6 +487,21 @@ begin_install_transaction() {
 transaction_target_is_allowed() {
   local candidate="$1" target
   for target in "${transaction_targets[@]}"; do [[ "$candidate" != "$target" ]] || return 0; done
+  return 1
+}
+
+# Linux refuses to open an executing file for writing (ETXTBSY), and the
+# managed compatibility service can be running during a reinstall. Stage the
+# previous bytes beside the target and rename them over it instead.
+restore_install_file() {
+  local backup="$1" target="$2" staged
+  [[ ! -d "$target" || -L "$target" ]] || return 1
+  staged=$(mktemp "$(dirname "$target")/.claudex-restore.XXXXXX" 2>/dev/null) || return 1
+  if cp -p "$backup" "$staged" 2>/dev/null; then
+    [[ ! -L "$target" ]] || rm -f "$target" 2>/dev/null || true
+    if mv -f "$staged" "$target" 2>/dev/null; then return 0; fi
+  fi
+  rm -f "$staged" 2>/dev/null || true
   return 1
 }
 
@@ -354,7 +550,7 @@ restore_install_transaction_dir() {
     target=${recorded_targets[$index]}
     if [[ "$existed" == 1 ]]; then
       mkdir -p "$(dirname "$target")" 2>/dev/null || restore_failed=1
-      cp -p "$source/backup/$index" "$target" 2>/dev/null || restore_failed=1
+      restore_install_file "$source/backup/$index" "$target" || restore_failed=1
     else
       rm -f "$target" 2>/dev/null || restore_failed=1
     fi
@@ -396,6 +592,27 @@ recover_incomplete_install_transactions() {
   (( recovered == 0 )) || printf '%s\n' 'Recovered the previous interrupted Claudex installation before continuing.'
 }
 
+# Keep the newest install_backup_generations backup generations. Only
+# directories carrying the installer's own generation name are considered, and
+# the generation written by the current installation is always kept.
+readonly install_backup_generations=5
+prune_install_backups() {
+  local current="${1##*/}" name kept=1
+  local -a names=()
+  for name in "$config_dir/backups"/install-*; do
+    name=${name##*/}
+    [[ "$name" =~ ^install-[0-9]{8}-[0-9]{6}-[0-9]+$ && "$name" != "$current" ]] || continue
+    [[ -d "$config_dir/backups/$name" && ! -L "$config_dir/backups/$name" ]] || continue
+    names+=("$name")
+  done
+  (( ${#names[@]} > 0 )) || return 0
+  while IFS= read -r name; do
+    if (( kept < install_backup_generations )); then kept=$(( kept + 1 )); continue; fi
+    rm -rf "$config_dir/backups/$name" 2>/dev/null || \
+      printf 'install.sh: could not remove the old backup %s\n' "$config_dir/backups/$name" >&2
+  done < <(printf '%s\n' "${names[@]}" | LC_ALL=C sort -r)
+}
+
 commit_install_transaction() {
   (( transaction_active == 1 )) || return 0
   local backup_dir
@@ -406,6 +623,7 @@ commit_install_transaction() {
     mv "$transaction_dir" "$backup_dir"
     chmod 700 "$backup_dir"
     printf 'Backed up the previous managed files to %s\n' "$backup_dir"
+    prune_install_backups "$backup_dir"
   else
     rm -rf "$transaction_dir"
   fi
@@ -425,21 +643,97 @@ cleanup() {
   return "$status"
 }
 
+install_lock_test_pause() {
+  local stage="$1" ready_variable continue_variable ready_file continue_file
+  [[ "${CLAUDEX_TEST_MODE:-0}" == 1 ]] || return 0
+  ready_variable="CLAUDEX_TEST_INSTALL_LOCK_${stage}_READY"
+  continue_variable="CLAUDEX_TEST_INSTALL_LOCK_${stage}_CONTINUE"
+  ready_file="${!ready_variable:-}"
+  continue_file="${!continue_variable:-}"
+  [[ -n "$ready_file" && ! -e "$ready_file" ]] || return 0
+  : > "$ready_file"
+  [[ -n "$continue_file" ]] || return 0
+  while [[ ! -e "$continue_file" ]]; do sleep 0.02; done
+}
+
 acquire_install_lock() {
-  local lock_dir="$config_dir/run/install.lock" deadline=$(( $(date +%s) + 300 )) now mtime age owner_pid="" owner_nonce=""
-  mkdir -p "$config_dir/run"
+  local run_dir="$config_dir/run" deadline=$(( $(date +%s) + 300 )) generation target record identity age
+  mkdir -p "$run_dir"
+  generation=$(mktemp -d "$run_dir/install.lock.gen.XXXXXXXX")
+  install_lock_generation=${generation##*/}
+  install_lock_nonce=${install_lock_generation#install.lock.gen.}
+  chmod 700 "$generation"
+  (umask 077; printf '%s %s\n' "$$" "$install_lock_nonce" > "$generation/owner")
+  # Filesystems without symbolic links fall back to the earlier directory
+  # form, which keeps the same barriers and exact reclaim.
+  install_lock_mode=link
+  if [[ "${CLAUDEX_TEST_MODE:-0}" == 1 && "${CLAUDEX_TEST_INSTALL_LOCK_DIRECTORY:-0}" == 1 ]] || \
+      ! ln -s "$install_lock_generation" "$generation/link-probe" 2>/dev/null; then
+    install_lock_mode=directory
+  fi
+  rm -f "$generation/link-probe"
   while (( $(date +%s) < deadline )); do
-    if mkdir "$lock_dir" 2>/dev/null; then
-      install_lock_nonce="$$-${RANDOM:-0}-$(date +%s)"
-      (umask 077; printf '%s %s\n' "$$" "$install_lock_nonce" > "$lock_dir/owner")
+    recover_install_lock_barriers
+    if install_lock_barrier_exists; then sleep 0.1; continue; fi
+    # A reclaimer that moved this installer's lock aside puts it back.
+    if install_lock_is_own "$install_lock"; then
       install_lock_owned=1
+      install_lock_test_pause HELD
       return 0
     fi
-    if [[ -r "$lock_dir/owner" ]]; then read -r owner_pid owner_nonce < "$lock_dir/owner" || true; fi
-    now=$(date +%s); mtime=$(install_lock_mtime "$lock_dir"); age=$(( now - mtime ))
-    if (( age >= 2 )) && { [[ ! "$owner_pid" =~ ^[0-9]+$ ]] || ! kill -0 "$owner_pid" 2>/dev/null; }; then
-      local quarantine="$config_dir/run/install.lock.stale.$$.$now"
-      if mv "$lock_dir" "$quarantine" 2>/dev/null; then rm -rf "$quarantine"; continue; fi
+    if [[ "$install_lock_mode" == directory ]] && mkdir "$install_lock" 2>/dev/null; then
+      (umask 077; printf '%s %s\n' "$$" "$install_lock_nonce" > "$install_lock/owner") 2>/dev/null || true
+      if install_lock_is_own "$install_lock" && ! install_lock_barrier_exists; then
+        install_lock_owned=1
+        install_lock_test_pause HELD
+        return 0
+      fi
+      withdraw_install_lock
+      sleep 0.1
+      continue
+    fi
+    # ln descends into an existing directory, so never aim it at a legacy lock.
+    if [[ "$install_lock_mode" == link && ( ! -d "$install_lock" || -L "$install_lock" ) ]] && \
+        ln -sn "$install_lock_generation" "$install_lock" 2>/dev/null; then
+      if [[ -L "$install_lock" && "$(readlink "$install_lock" 2>/dev/null)" == "$install_lock_generation" ]]; then
+        # A reclaimer may have moved a live lock aside just before this link
+        # was published. Its barrier must be resolved before anyone proceeds.
+        if ! install_lock_barrier_exists; then
+          install_lock_owned=1
+          install_lock_test_pause HELD
+          return 0
+        fi
+        withdraw_install_lock
+      else
+        rm -f "$install_lock/$install_lock_generation" 2>/dev/null || true
+      fi
+      sleep 0.1
+      continue
+    fi
+    if [[ -L "$install_lock" ]]; then
+      if target=$(readlink "$install_lock" 2>/dev/null); then
+        record=""
+        if install_lock_generation_is_valid "$target"; then record=$(install_lock_generation_record "$target"); fi
+        # A generation's owner record exists before its link, so a missing
+        # record means the owner released it. Foreign links get a grace period.
+        if { [[ -n "$record" ]] && ! install_lock_record_is_alive "$record"; } || \
+            { [[ -z "$record" ]] && install_lock_generation_is_valid "$target"; } || \
+            { [[ -z "$record" ]] && (( $(install_lock_age "$install_lock") >= 60 )); }; then
+          install_lock_test_pause RECLAIM
+          reclaim_install_lock link "$target" || true
+        fi
+      fi
+    elif [[ -d "$install_lock" ]]; then
+      # A lock directory from an earlier release or from the fallback form.
+      record=$(install_lock_record "$install_lock")
+      identity=$(install_lock_directory_identity "$install_lock")
+      age=$(install_lock_age "$install_lock")
+      if (( age >= 2 )) && [[ -n "$identity" ]] && { [[ -z "$record" ]] || ! install_lock_record_is_alive "$record"; }; then
+        install_lock_test_pause RECLAIM
+        reclaim_install_lock directory "$record" "$identity" || true
+      fi
+    elif [[ -e "$install_lock" ]]; then
+      fail "unexpected entry at the install lock path: $install_lock"
     fi
     sleep 0.1
   done
@@ -459,10 +753,10 @@ proxy_asset_details() {
     *) fail "unsupported CPU architecture: $(uname -m)" ;;
   esac
   case "${os}_${arch}" in
-    darwin_aarch64) checksum=7b13a17670a7d24318e3d6a3f24ff38696cf23ab44894fc93fbd53fbb68dfda6 ;;
-    darwin_amd64) checksum=e442331bf90e908adac1da0b5536c360318dd95708f21423705ed0ae6d311fcc ;;
-    linux_aarch64) checksum=c86b709019e6a86ca068772a1ec6f528f314030076163655789f8243be928549 ;;
-    linux_amd64) checksum=6c973562831c4ace016b057708ccb6529ba88af93fe67841ed109b81fe030b9a ;;
+    darwin_aarch64) checksum=04b2f0fba8ee619fb6b4cd23322c590f2396328282697a599d7a55eb3b21874d ;;
+    darwin_amd64) checksum=53ee6c815cd6795a9a2e7e9ed1259e711362629a406cfb7e7fc05bd2fd8aacf8 ;;
+    linux_aarch64) checksum=95752c449c7dc7d7c25ffd32ec1930e6e693b906db568c04920ab6134edc56d9 ;;
+    linux_amd64) checksum=ea650c0354225ad82502e95175d5c78eb03cb5ab50136b196b06cbaa3ee5a549 ;;
   esac
   printf '%s %s %s\n' "$os" "$arch" "$checksum"
 }
@@ -509,8 +803,8 @@ else
 fi
 mkdir -p "$config_dir" "$managed_bin_dir" "$auth_dir"
 chmod 700 "$config_dir" "$managed_bin_dir" "$auth_dir"
-acquire_install_lock
 trap cleanup EXIT
+acquire_install_lock
 recover_incomplete_install_transactions
 begin_install_transaction
 
@@ -522,8 +816,14 @@ if [[ "$skip_deps" != 1 ]]; then
   if ! command -v claude >/dev/null 2>&1; then
     printf '%s\n' "Installing Claude Code with Anthropic's native installer..."
     claude_installer=$(mktemp "${TMPDIR:-/tmp}/claude-install.XXXXXX")
-    download_with_retry "$claude_installer" https://claude.ai/install.sh 180
-    bash "$claude_installer"
+    # Fetched only over HTTPS (every redirect included) from the official
+    # host; see docs/installation.md for why this tracks the latest release.
+    download_with_retry "$claude_installer" https://claude.ai/install.sh 180 || \
+      fail "could not download Claude Code's native installer from https://claude.ai/install.sh"
+    claude_installer_status=0
+    bash "$claude_installer" || claude_installer_status=$?
+    (( claude_installer_status == 0 )) || \
+      fail "Claude Code's native installer failed with exit code $claude_installer_status"
     rm -f "$claude_installer"
     claude_installer=""
     export PATH="$HOME/.local/bin:$PATH"
@@ -534,6 +834,14 @@ elif ! node_is_compatible && [[ "${CLAUDEX_INSTALL_METHOD:-}" == archive && -r "
   # an existing installation to acquire the newly required bridge runtime so
   # releases predating skill compatibility do not get stuck in a rollback loop.
   install_node
+fi
+
+# Archive self updates skip third party dependency installs, but this release
+# pins the managed compatibility service. Refresh an existing managed copy so a
+# new pin never leaves the previous binary running new launchers.
+if [[ "$skip_deps" == 1 && -e "$managed_proxy" ]] && ! managed_proxy_is_current; then
+  command -v curl >/dev/null 2>&1 || fail 'curl is required to refresh the compatibility service'
+  install_proxy
 fi
 
 for required_command in jq codex claude; do
@@ -635,14 +943,25 @@ settings_tmp=""
 
 install_method="${CLAUDEX_INSTALL_METHOD:-}"
 if [[ -z "$install_method" ]]; then
-  if [[ -d "$root/.git" ]]; then install_method=git; else install_method=archive; fi
+  # A linked git worktree has a .git file rather than a directory.
+  if [[ -e "$root/.git" ]]; then install_method=git; else install_method=archive; fi
 fi
 [[ "$install_method" =~ ^(homebrew|scoop|winget|archive|git)$ ]] || fail "unsupported CLAUDEX_INSTALL_METHOD: $install_method"
 install_version=$(jq -r '.version' "$root/package.json")
 [[ "$install_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'package.json contains an invalid Claudex version'
+# Updaters released before the move to BeamoTech run this installer, and the
+# Windows one rejects any receipt that does not name BeamoINT/Claudex, which
+# rolls the update back on every attempt. Keep that legacy spelling when the
+# existing receipt uses it, on both platforms; current updaters accept both and
+# always resolve releases through BeamoTech/Claudex.
+receipt_repository="BeamoTech/Claudex"
+if [[ -r "$install_receipt_target" ]] &&
+    [[ "$(jq -r 'if (.repository | type) == "string" then .repository else "" end' "$install_receipt_target" 2>/dev/null || true)" == BeamoINT/Claudex ]]; then
+  receipt_repository="BeamoINT/Claudex"
+fi
 receipt_tmp=$(mktemp "$config_dir/install.json.tmp.XXXXXX")
-jq -n --arg version "$install_version" --arg method "$install_method" --arg binDir "$bin_dir" \
-  '{schema: 1, version: $version, method: $method, binDir: $binDir, repository: "BeamoINT/Claudex"}' > "$receipt_tmp"
+jq -n --arg version "$install_version" --arg method "$install_method" --arg binDir "$bin_dir" --arg repository "$receipt_repository" \
+  '{schema: 1, version: $version, method: $method, binDir: $binDir, repository: $repository}' > "$receipt_tmp"
 chmod 600 "$receipt_tmp"
 mv -f "$receipt_tmp" "$install_receipt_target"
 receipt_tmp=""

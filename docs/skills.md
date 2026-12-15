@@ -90,7 +90,7 @@ Claudex applies only the compatibility adaptations that are necessary:
   becomes Claude Code `disable-model-invocation: true` while explicit
   invocation remains available.
 - Claude skill model pins using Opus, Fable, Best, Sonnet, or Haiku family IDs,
-  including `[1m]` selectors, map to Sol, Sol, Sol, Terra, or Luna for bridged
+  including `[1m]` selectors, map to Astra, Astra, Astra, Sol, or Luna for bridged
   personal, legacy command, and plugin sources. Native project skills remain
   source exact; Claudex's Claude family runtime aliases still route their
   requests through the Codex/OpenAI gateway.
@@ -126,12 +126,18 @@ not reserve it. This prevents a plugin used in one repository from forcing an
 unrelated imported plugin to use an `imported-` prefix elsewhere.
 
 The bridge recomputes discovery on every launch and creates a hard bounded,
-content addressed snapshot. The newest eight generations per project are kept,
-with a global emergency cap, and abandoned staging directories are age- and
-count bounded. Scripts, references, assets, executable bits, and
+content addressed snapshot. Every launch marks the generation it uses as
+recently used. The eight most recently used generations per project are kept,
+along with any generation used in the last 24 hours, under a global emergency
+cap. Nothing tracks live sessions, so a session that runs longer than a day
+while newer snapshots are published can still lose its snapshot. Staging
+directories are removed after 24 hours, or beyond the newest eight once they
+are an hour old, so a launch that is still writing one keeps it. Scripts,
+references, assets, executable bits, and
 metadata all participate in the fingerprint, so an active session cannot
 change underneath the user. Source trees are never linked into the runtime
-view. Escaping symlinks, special files, private keys, credential files, and
+view. Escaping symlinks, special files, private keys, credential files (also
+when reached through a symlink), and
 unreasonably large trees are rejected without blocking other skills. Codex
 user and project `[[skills.config]]` entries with `enabled = false`, Claude
 `skillOverrides` states (`on`, `name-only`, `user-invocable-only`, and `off`),

@@ -38,6 +38,10 @@ printf '%s' "$url"
 EOF
 cat > "$fake_bin/brew" <<'EOF'
 #!/usr/bin/env bash
+if [[ "${1:-}" == list ]]; then
+  [[ -z "${FAKE_BREW_LIST:-}" ]] || printf '%s\n' "$FAKE_BREW_LIST"
+  exit 0
+fi
 printf '%s\n' "$*" >> "$FAKE_BREW_LOG"
 EOF
 cat > "$fake_bin/claudex" <<'EOF'
@@ -78,6 +82,23 @@ grep -F "Publish-UpdateLockFile \$compatibilityTemporary (Join-Path \$script:Loc
 
 check_output=$("$root/self-update" --check)
 [[ "$check_output" == *'Claudex 1.3.2 is available'* ]]
+
+# The fixture receipt names the former BeamoINT owner. It must remain a trusted
+# installation, but release lookups always use the canonical BeamoTech
+# repository because the former owner name is no longer controlled.
+FAKE_CURL_CALL_LOG="$temporary/repository-calls.log" "$root/self-update" --check >/dev/null
+grep -Fx 'https://api.github.com/repos/BeamoTech/Claudex/releases/latest' "$temporary/repository-calls.log" >/dev/null
+! grep -F 'BeamoINT' "$temporary/repository-calls.log" >/dev/null
+legacy_receipt=$(cat "$config/install.json")
+jq -c '.repository = "BeamoTech/Claudex"' <<< "$legacy_receipt" > "$config/install.json"
+[[ "$("$root/self-update" --check)" == *'Claudex 1.3.2 is available'* ]]
+jq -c '.repository = "Someone/Claudex"' <<< "$legacy_receipt" > "$config/install.json"
+if "$root/self-update" --check >/dev/null 2>"$temporary/untrusted-repository.err"; then
+  printf '%s\n' 'expected an unknown receipt repository to be rejected' >&2
+  exit 1
+fi
+grep -F 'install receipt names an untrusted release repository' "$temporary/untrusted-repository.err" >/dev/null
+printf '%s\n' "$legacy_receipt" > "$config/install.json"
 jq -e '.currentVersion == "1.3.1" and .availableVersion == "1.3.2" and .failureCount == 0' \
   "$config/update/claudex/state.json" >/dev/null
 
@@ -89,6 +110,20 @@ wait_for_file() {
   for attempt in {1..500}; do [[ -e "$path" ]] && return 0; sleep 0.02; done
   printf 'timed out waiting for %s\n' "$path" >&2
   return 1
+}
+
+# A foreground updater that cannot take the lock reports the running update
+# and fails; it never exits as if it had checked.
+expect_busy() {
+  local status="$1" stderr_file="$2"
+  if (( status != 0 )) && grep -F 'another Claudex update is already running' "$stderr_file" >/dev/null; then return 0; fi
+  printf 'expected a busy lock result, got status %s: %s\n' "$status" "$(cat "$stderr_file")" >&2
+  return 1
+}
+# Where scheduling decides whether a contender wins after the owner releases,
+# either outcome is valid, but a failure must still be the busy report.
+allow_busy() {
+  (( $1 == 0 )) || expect_busy "$@"
 }
 
 lock="$config/update/claudex/lock"
@@ -111,7 +146,8 @@ aba_b=$!
 wait_for_file "$temporary/aba-b-ready"
 aba_b_nonce=$(awk -F= '$1 == "nonce" { print $2; exit }' "$lock/owner")
 : > "$temporary/aba-a-continue"
-wait "$aba_a"
+status=0; wait "$aba_a" || status=$?
+expect_busy "$status" "$temporary/aba-a.stderr"
 [[ "$(awk -F= '$1 == "nonce" { print $2; exit }' "$lock/owner")" == "$aba_b_nonce" ]]
 : > "$temporary/aba-b-continue"
 wait "$aba_b"
@@ -132,7 +168,8 @@ mkdir "$lock"
 printf '%s\n' "$$" > "$lock/owner"
 rm -rf "$config/update/claudex/abandoned-mixed-a"
 : > "$temporary/mixed-a-continue"
-wait "$mixed_a"
+status=0; wait "$mixed_a" || status=$?
+expect_busy "$status" "$temporary/mixed-a.stderr"
 [[ "$(<"$lock/owner")" == "$$" ]]
 [[ ! -e "$lock/generation" && ! -e "$temporary/mixed-a-curl" ]]
 ! compgen -G "$lock.quarantine.*" >/dev/null
@@ -151,7 +188,8 @@ mv "$lock" "$config/update/claudex/abandoned-empty-b-a"
 mkdir "$lock"
 rm -rf "$config/update/claudex/abandoned-empty-b-a"
 : > "$temporary/empty-b-continue"
-wait "$empty_b_a"
+status=0; wait "$empty_b_a" || status=$?
+expect_busy "$status" "$temporary/empty-b.stderr"
 [[ -d "$lock" && ! -e "$lock/generation" && ! -e "$lock/owner" && ! -e "$temporary/empty-b-curl" ]]
 printf '%s\n' "$$" > "$lock/owner"
 [[ "$(<"$lock/owner")" == "$$" ]]
@@ -164,8 +202,10 @@ mkdir "$mixed_barrier"
 printf '%s\n' injected-a > "$mixed_barrier/generation"
 printf '%s\n' "$$" > "$mixed_barrier/owner"
 touch -t 200001010000 "$mixed_barrier"
+status=0
 env "${lock_base[@]}" FAKE_CURL_CALL_LOG="$temporary/mixed-barrier-curl" \
-  "$root/self-update" --check >/dev/null
+  "$root/self-update" --check >/dev/null 2>"$temporary/mixed-barrier.stderr" || status=$?
+expect_busy "$status" "$temporary/mixed-barrier.stderr"
 [[ "$(<"$lock/owner")" == "$$" ]]
 [[ ! -e "$lock/generation" && ! -e "$temporary/mixed-barrier-curl" ]]
 ! compgen -G "$lock.quarantine.*" >/dev/null
@@ -196,8 +236,10 @@ wait_for_file "$temporary/aba-y-ready"
 aba_y_nonce=$(awk -F= '$1 == "nonce" { print $2; exit }' "$lock/owner")
 : > "$temporary/aba-x-before-continue"
 wait_for_file "$temporary/aba-x-after"
+status=0
 env "${lock_base[@]}" FAKE_CURL_CALL_LOG="$temporary/aba-z-curl" \
-  "$root/self-update" --check >"$temporary/aba-z.stdout" 2>"$temporary/aba-z.stderr"
+  "$root/self-update" --check >"$temporary/aba-z.stdout" 2>"$temporary/aba-z.stderr" || status=$?
+expect_busy "$status" "$temporary/aba-z.stderr"
 [[ ! -e "$temporary/aba-z-curl" ]]
 if [[ -r "$lock/owner" ]]; then grep -F "nonce=$aba_y_nonce" "$lock/owner" >/dev/null
 else grep -R -F "nonce=$aba_y_nonce" "$lock".quarantine.*/* >/dev/null; fi
@@ -209,7 +251,8 @@ done
 [[ "$(awk -F= '$1 == "nonce" { print $2; exit }' "$lock/owner")" == "$aba_y_nonce" ]]
 : > "$temporary/aba-y-continue"
 wait "$aba_y"
-wait "$aba_x"
+status=0; wait "$aba_x" || status=$?
+allow_busy "$status" "$temporary/aba-x.stderr"
 [[ ! -e "$lock" ]] && ! compgen -G "$lock.quarantine.*" >/dev/null
 
 # If X pauses after moving Y, Y recognizes its exact nonce in quarantine,
@@ -240,7 +283,8 @@ wait_for_file "$temporary/self-x-after"
 wait_for_file "$temporary/self-y-recovered"
 wait "$self_y"
 : > "$temporary/self-x-after-continue"
-wait "$self_x"
+status=0; wait "$self_x" || status=$?
+allow_busy "$status" "$temporary/self-x.stderr"
 [[ ! -e "$lock" ]] && ! compgen -G "$lock.quarantine.*" >/dev/null
 
 # A stale process exit hook cannot remove a replacement generation.
@@ -255,7 +299,8 @@ mkdir "$lock"
 printf '%s\n' replacement > "$lock/generation"
 printf 'pid=%s\nidentity=%s\nnonce=replacement\n' "$$" self-update-test-identity > "$lock/owner"
 : > "$temporary/exit-continue"
-wait "$exit_owner"
+status=0; wait "$exit_owner" || status=$?
+allow_busy "$status" "$temporary/exit.stderr"
 grep -F 'nonce=replacement' "$lock/owner" >/dev/null
 rm -rf "$lock" "$config/update/claudex/displaced-lock"
 
@@ -284,13 +329,19 @@ printf '%s\npid=%s\nidentity=%s\nnonce=live-new\n' "$$" "$$" self-update-test-id
 touch -t 200001010000 "$lock"
 legacy_visible_pid=$(head -n 1 "$lock/owner")
 [[ "$legacy_visible_pid" == "$$" ]] && kill -0 "$legacy_visible_pid" 2>/dev/null
-env "${lock_base[@]}" FAKE_CURL_CALL_LOG="$temporary/live-new-curl" "$root/self-update" --check >/dev/null
+status=0
+env "${lock_base[@]}" FAKE_CURL_CALL_LOG="$temporary/live-new-curl" "$root/self-update" --check \
+  >/dev/null 2>"$temporary/live-new.stderr" || status=$?
+expect_busy "$status" "$temporary/live-new.stderr"
 [[ ! -e "$temporary/live-new-curl" && -r "$lock/owner" && -r "$lock/generation" ]]
 rm -rf "$lock"
 
 rm -rf "$lock" "$temporary/legacy-curl"
 mkdir "$lock"
-env "${lock_base[@]}" FAKE_CURL_CALL_LOG="$temporary/legacy-curl" "$root/self-update" --check >/dev/null
+status=0
+env "${lock_base[@]}" FAKE_CURL_CALL_LOG="$temporary/legacy-curl" "$root/self-update" --check \
+  >/dev/null 2>"$temporary/legacy.stderr" || status=$?
+expect_busy "$status" "$temporary/legacy.stderr"
 [[ ! -e "$temporary/legacy-curl" && -d "$lock" ]]
 touch -t 200001010000 "$lock"
 env "${lock_base[@]}" FAKE_CURL_CALL_LOG="$temporary/legacy-curl" "$root/self-update" --check >/dev/null
@@ -299,7 +350,10 @@ rm -f "$temporary/legacy-live-curl"
 mkdir "$lock"
 printf '%s\n' "$$" > "$lock/owner"
 touch -t 200001010000 "$lock"
-env "${lock_base[@]}" FAKE_CURL_CALL_LOG="$temporary/legacy-live-curl" "$root/self-update" --check >/dev/null
+status=0
+env "${lock_base[@]}" FAKE_CURL_CALL_LOG="$temporary/legacy-live-curl" "$root/self-update" --check \
+  >/dev/null 2>"$temporary/legacy-live.stderr" || status=$?
+expect_busy "$status" "$temporary/legacy-live.stderr"
 [[ ! -e "$temporary/legacy-live-curl" && -r "$lock/owner" ]]
 rm -rf "$lock"
 
@@ -308,8 +362,10 @@ rm -rf "$lock"
 env "${lock_base[@]}" CLAUDEX_TEST_FORCE_HARDLINK_FAILURE=1 \
   FAKE_CURL_CALL_LOG="$temporary/fallback-curl" "$root/self-update" --check >/dev/null
 [[ -s "$temporary/fallback-curl" && ! -e "$lock" ]] && ! compgen -G "$lock.quarantine.*" >/dev/null
+status=0
 env "${lock_base[@]}" CLAUDEX_TEST_FORCE_PUBLICATION_FAILURE=1 \
-  FAKE_CURL_CALL_LOG="$temporary/incomplete-curl" "$root/self-update" --check >/dev/null
+  FAKE_CURL_CALL_LOG="$temporary/incomplete-curl" "$root/self-update" --check >/dev/null 2>"$temporary/incomplete.stderr" || status=$?
+expect_busy "$status" "$temporary/incomplete.stderr"
 [[ ! -e "$temporary/incomplete-curl" && ! -e "$lock" ]] && ! compgen -G "$lock.quarantine.*" >/dev/null
 
 # A contending updater must not fall through and apply cached state without
@@ -318,14 +374,23 @@ mkdir -p "$config/update/claudex/lock"
 printf '%s\n' "$$" > "$config/update/claudex/lock/owner"
 before_manager_calls=0
 [[ ! -r "$temporary/brew.log" ]] || before_manager_calls=$(wc -l < "$temporary/brew.log" | tr -d ' ')
-"$root/self-update" --apply >/dev/null
+status=0
+"$root/self-update" --apply >/dev/null 2>"$temporary/contending-apply.stderr" || status=$?
+expect_busy "$status" "$temporary/contending-apply.stderr"
 after_manager_calls=0
 [[ ! -r "$temporary/brew.log" ]] || after_manager_calls=$(wc -l < "$temporary/brew.log" | tr -d ' ')
 [[ "$after_manager_calls" == "$before_manager_calls" ]]
 rm -rf "$config/update/claudex/lock"
 
-"$root/self-update" --apply >/dev/null
+# A tap added before the move keeps its local beamoint name and is upgraded in
+# place; otherwise the canonical BeamoTech tap is used.
+FAKE_BREW_LIST=$'other/tap/claudex\nbeamoint/tap/claudex' "$root/self-update" --apply >/dev/null
 grep -Fx 'upgrade beamoint/tap/claudex' "$temporary/brew.log" >/dev/null
+jq -c '.version = "1.3.1"' "$config/install.json" > "$config/install.json.tmp"
+mv -f "$config/install.json.tmp" "$config/install.json"
+: > "$temporary/brew.log"
+"$root/self-update" --apply >/dev/null
+grep -Fx 'upgrade beamotech/tap/claudex' "$temporary/brew.log" >/dev/null
 
 # A prerelease is never accepted on the stable channel.
 cat > "$fixtures/release.json" <<'EOF'
@@ -382,6 +447,11 @@ if "$root/self-update" --apply >"$temporary/missing-bridge.stdout" 2>"$temporary
   exit 1
 fi
 grep -F 'release archive is missing its skill bridge' "$temporary/missing-bridge.stderr" >/dev/null
+[[ "$(grep -cF 'release archive is missing its skill bridge' "$temporary/missing-bridge.stderr")" == 1 ]]
+# A failed apply is recorded like a failed check so status explains it.
+jq -e '.failureCount >= 1 and .lastError == "release archive is missing its skill bridge"' \
+  "$config/update/claudex/state.json" >/dev/null
+"$root/self-update" --status | grep -F 'release archive is missing its skill bridge' >/dev/null
 
 # Every shipped shell entrypoint is syntax-checked as its own script. Passing
 # additional paths to one `bash -n` invocation only treats them as arguments

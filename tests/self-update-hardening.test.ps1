@@ -1,0 +1,365 @@
+#Requires -Version 5.1
+# Automatic update hardening regressions for the Windows updater and launcher.
+# Every case runs against local fixtures; nothing here touches the network.
+# CLAUDEX_TEST_KEEP_GOING=1 lists every failing case instead of stopping.
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 2.0
+
+if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
+    Write-Output 'Windows self-update hardening regressions skipped on non-Windows host'
+    return
+}
+
+$root = Split-Path $PSScriptRoot -Parent
+$temporary = Join-Path ([IO.Path]::GetTempPath()) ('claudex-update-hardening-' + [guid]::NewGuid().ToString('N'))
+$config = Join-Path $temporary 'config'
+$update = Join-Path $config 'update\claudex'
+$fixture = Join-Path $temporary 'fixture'
+$fakeBin = Join-Path $temporary 'bin'
+$launcherBin = Join-Path $temporary 'launcher-bin'
+$requestLog = Join-Path $temporary 'requests.log'
+$utf8 = New-Object Text.UTF8Encoding($false)
+$shell = (Get-Process -Id $PID).Path
+$helper = Join-Path $root 'self-update.ps1'
+$script:failures = 0
+$script:holder = $null
+
+function Assert-True([bool] $Condition, [string] $Message) {
+    if ($Condition) { return }
+    if ($env:CLAUDEX_TEST_KEEP_GOING -eq '1') {
+        [Console]::Error.WriteLine("self-update hardening: $Message")
+        $script:failures++
+        return
+    }
+    throw "assertion failed: $Message"
+}
+
+function Write-Json([string] $Path, $Value) {
+    [IO.Directory]::CreateDirectory((Split-Path $Path -Parent)) | Out-Null
+    [IO.File]::WriteAllText($Path, (($Value | ConvertTo-Json -Depth 10) + "`n"), $utf8)
+}
+
+function Write-Receipt([string] $Version, [string] $Method) {
+    Write-Json (Join-Path $config 'install.json') ([ordered]@{
+        schema = 1; version = $Version; method = $Method; binDir = $launcherBin; repository = 'BeamoTech/Claudex'
+    })
+}
+
+function Write-Release([string] $Tag, [bool] $Prerelease = $false) {
+    $version = $Tag.TrimStart('v')
+    $zipName = "claudex-$version-windows.zip"
+    Write-Json (Join-Path $fixture 'latest.json') ([ordered]@{
+        tag_name = $Tag; draft = $false; prerelease = $Prerelease; published_at = '2026-12-01T00:00:00Z'
+        assets = @(
+            [ordered]@{ name = $zipName; url = "https://api.github.com/assets/$zipName" },
+            [ordered]@{ name = 'SHA256SUMS'; url = 'https://api.github.com/assets/SHA256SUMS' }
+        )
+    })
+    [IO.File]::WriteAllText((Join-Path $fixture 'latest-redirect.txt'), "https://github.com/BeamoTech/Claudex/releases/tag/$Tag`n", $utf8)
+}
+
+function Reset-State { Remove-Item -LiteralPath $update -Recurse -Force -ErrorAction SilentlyContinue }
+
+function Get-State { return (Get-Content -LiteralPath (Join-Path $update 'state.json') -Raw | ConvertFrom-Json) }
+
+function Get-StateValue([string] $Name) {
+    $state = Get-State
+    $property = $state.PSObject.Properties[$Name]
+    if ($null -eq $property -or $null -eq $property.Value) { return '' }
+    return [string] $property.Value
+}
+
+function Invoke-Helper([string] $Action, [hashtable] $Environment = @{}) {
+    $saved = @{}
+    foreach ($name in $Environment.Keys) {
+        $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+        [Environment]::SetEnvironmentVariable($name, [string] $Environment[$name], 'Process')
+    }
+    $savedPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $output = & $shell -NoLogo -NoProfile -ExecutionPolicy Bypass -File $helper $Action 2>&1
+        return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = (($output | ForEach-Object { [string] $_ }) -join "`n") }
+    } finally {
+        $ErrorActionPreference = $savedPreference
+        foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process') }
+        $global:LASTEXITCODE = 0
+    }
+}
+
+function Get-Requests {
+    if (-not (Test-Path -LiteralPath $requestLog -PathType Leaf)) { return @() }
+    return @([IO.File]::ReadAllLines($requestLog) | Where-Object { $_ })
+}
+
+function New-ZipFixture([string] $Version, [string] $InstallerBody) {
+    $source = Join-Path $temporary "zip-source-$Version"
+    Remove-Item -LiteralPath $source -Recurse -Force -ErrorAction SilentlyContinue
+    $releaseRoot = Join-Path $source "claudex-$Version"
+    [IO.Directory]::CreateDirectory($releaseRoot) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $releaseRoot 'package.json'), "{`"version`":`"$Version`"}`n", $utf8)
+    [IO.File]::WriteAllText((Join-Path $releaseRoot 'skill-bridge.cjs'), "'use strict';`n", $utf8)
+    [IO.File]::WriteAllText((Join-Path $releaseRoot 'install.ps1'), $InstallerBody, $utf8)
+    $zipName = "claudex-$Version-windows.zip"
+    $zip = Join-Path $fixture $zipName
+    Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+    Compress-Archive -LiteralPath $releaseRoot -DestinationPath $zip
+    $digest = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+    [IO.File]::WriteAllText((Join-Path $fixture 'SHA256SUMS'), "$digest  $zipName`n", $utf8)
+    return $zip
+}
+
+$savedEnvironment = @{}
+foreach ($name in @('CLAUDEX_CONFIG_DIR', 'CLAUDEX_TEST_MODE', 'CLAUDEX_TEST_UPDATE_FIXTURE_DIR', 'CLAUDEX_TEST_UPDATE_REQUEST_LOG',
+        'CLAUDEX_UPDATE_BACKGROUND', 'CLAUDEX_UPDATE_INTERVAL_SECONDS', 'PATH', 'GITHUB_TOKEN')) {
+    $savedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+}
+try {
+    foreach ($directory in @($config, $fixture, $fakeBin, $launcherBin)) { [IO.Directory]::CreateDirectory($directory) | Out-Null }
+    $env:CLAUDEX_CONFIG_DIR = $config
+    $env:CLAUDEX_TEST_MODE = '1'
+    $env:CLAUDEX_TEST_UPDATE_FIXTURE_DIR = $fixture
+    $env:CLAUDEX_TEST_UPDATE_REQUEST_LOG = $requestLog
+    Remove-Item Env:CLAUDEX_UPDATE_BACKGROUND, Env:CLAUDEX_UPDATE_INTERVAL_SECONDS, Env:GITHUB_TOKEN -ErrorAction SilentlyContinue
+    $env:PATH = "$fakeBin$([IO.Path]::PathSeparator)$env:PATH"
+    $scoopLog = Join-Path $temporary 'scoop.log'
+    $wingetLog = Join-Path $temporary 'winget.log'
+    [IO.File]::WriteAllText((Join-Path $fakeBin 'scoop.cmd'), "@echo off`r`necho %*>>`"$scoopLog`"`r`nexit /b 1`r`n", $utf8)
+    [IO.File]::WriteAllText((Join-Path $fakeBin 'winget.cmd'), "@echo off`r`necho %*>>`"$wingetLog`"`r`nexit /b 0`r`n", $utf8)
+
+    Write-Receipt '1.3.1' 'archive'
+    Write-Release 'v1.3.2'
+
+    # 1. A foreground command explains lock contention; a background run is quiet.
+    Reset-State
+    $holderReady = Join-Path $temporary 'holder-ready'
+    $holderContinue = Join-Path $temporary 'holder-continue'
+    $env:CLAUDEX_TEST_UPDATE_LOCK_AFTER_PUBLISH_READY = $holderReady
+    $env:CLAUDEX_TEST_UPDATE_LOCK_AFTER_PUBLISH_CONTINUE = $holderContinue
+    $holderParameters = @{
+        FilePath = $shell
+        ArgumentList = @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $helper + '"'), '-Check')
+        PassThru = $true
+        WindowStyle = 'Hidden'
+    }
+    $script:holder = Start-Process @holderParameters
+    Remove-Item Env:CLAUDEX_TEST_UPDATE_LOCK_AFTER_PUBLISH_READY, Env:CLAUDEX_TEST_UPDATE_LOCK_AFTER_PUBLISH_CONTINUE
+    for ($attempt = 0; $attempt -lt 1500 -and -not (Test-Path -LiteralPath $holderReady); $attempt++) { Start-Sleep -Milliseconds 20 }
+    Assert-True (Test-Path -LiteralPath $holderReady) 'lock holder reached its pause'
+    $busy = Invoke-Helper '-Check' @{ CLAUDEX_TEST_UPDATE_LOCK_ATTEMPTS = '3' }
+    $busyBackground = Invoke-Helper '-Apply' @{ CLAUDEX_TEST_UPDATE_LOCK_ATTEMPTS = '3'; CLAUDEX_UPDATE_BACKGROUND = '1' }
+    [IO.File]::WriteAllText($holderContinue, "continue`n", $utf8)
+    Assert-True ($script:holder.WaitForExit(60000)) 'lock holder exits'
+    Remove-Item Env:CLAUDEX_TEST_UPDATE_LOCK_ATTEMPTS -ErrorAction SilentlyContinue
+    Assert-True ($busy.ExitCode -eq 1) "foreground check with a busy lock exited $($busy.ExitCode)"
+    Assert-True ($busy.Output.Contains('another Claudex update is already running')) "busy lock explanation: $($busy.Output)"
+    Assert-True ($busyBackground.ExitCode -eq 0 -and -not $busyBackground.Output) "background apply with a busy lock: $($busyBackground.Output)"
+
+    # 2. A failed background check retries once its backoff deadline passes.
+    Reset-State
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    Write-Json (Join-Path $update 'state.json') ([ordered]@{
+        schemaVersion = 1; currentVersion = '1.3.1'; lastCheckAt = $now - 600; nextCheckAt = $now - 1
+        consecutiveFailures = 1; lastError = 'offline'
+    })
+    Remove-Item -LiteralPath $requestLog -Force -ErrorAction SilentlyContinue
+    [void] (Invoke-Helper '-Check' @{ CLAUDEX_UPDATE_BACKGROUND = '1' })
+    Assert-True ((Get-Requests) -contains 'https://api.github.com/repos/BeamoTech/Claudex/releases/latest') 'background check ignored an elapsed failure backoff'
+    Assert-True ((Get-StateValue 'consecutiveFailures') -eq '0' -and (Get-StateValue 'latestVersion') -eq '1.3.2') 'retried background check recorded success'
+
+    # 3. Package manager failures are recorded with the failed version, and
+    #    repeated apply failures keep growing the backoff.
+    Reset-State
+    Write-Receipt '1.3.1' 'scoop'
+    $managerFailure = Invoke-Helper '-Apply'
+    Assert-True ($managerFailure.ExitCode -eq 1) "failed Scoop update exited $($managerFailure.ExitCode)"
+    Assert-True ((Get-StateValue 'lastFailedVersion') -eq '1.3.2') 'Scoop failure records the failed version'
+    Assert-True (-not [string]::IsNullOrEmpty((Get-StateValue 'lastFailedError'))) 'Scoop failure records why the release failed'
+    Assert-True ((Get-StateValue 'consecutiveFailures') -eq '1') 'first Scoop failure is counted'
+    [void] (Invoke-Helper '-Apply')
+    Assert-True ((Get-StateValue 'consecutiveFailures') -eq '2') 'a repeated apply failure grows the failure count'
+    # A later check keeps the failed release until it is installed, so the
+    # launcher can still report it, as on Unix.
+    [void] (Invoke-Helper '-Check')
+    Assert-True ((Get-StateValue 'lastFailedVersion') -eq '1.3.2' -and (Get-StateValue 'latestVersion') -eq '1.3.2') 'a check dropped the failed release before it was installed'
+    $olderFailureState = Get-State
+    $olderFailureState.lastFailedVersion = '1.3.0'
+    Write-Json (Join-Path $update 'state.json') $olderFailureState
+    [void] (Invoke-Helper '-Check')
+    Assert-True (-not (Get-StateValue 'lastFailedVersion') -and -not (Get-StateValue 'lastFailedError')) 'a check kept a failed release that is not newer than the installed one'
+
+    # 4. A WinGet receipt fails clearly without invoking WinGet.
+    Reset-State
+    Write-Receipt '1.3.1' 'winget'
+    Remove-Item -LiteralPath $wingetLog -Force -ErrorAction SilentlyContinue
+    $winget = Invoke-Helper '-Apply'
+    Assert-True ($winget.ExitCode -eq 1 -and $winget.Output.Contains('WinGet is not a supported Claudex update channel')) "WinGet failure: $($winget.Output)"
+    Assert-True (-not (Test-Path -LiteralPath $wingetLog)) 'WinGet was not invoked for an unsupported channel'
+    Write-Receipt '1.3.1' 'archive'
+
+    # 5. A rate limited API falls back to the public release redirect.
+    foreach ($apiStatus in @('403', '429')) {
+        Reset-State
+        Remove-Item -LiteralPath $requestLog -Force -ErrorAction SilentlyContinue
+        $fallback = Invoke-Helper '-Check' @{ CLAUDEX_TEST_UPDATE_API_STATUS = $apiStatus }
+        Assert-True ($fallback.ExitCode -eq 0 -and $fallback.Output.Contains('Claudex 1.3.2 is available')) "HTTP $apiStatus fallback: $($fallback.Output)"
+        Assert-True ((Get-Requests) -contains 'https://github.com/BeamoTech/Claudex/releases/latest') "HTTP $apiStatus used the release redirect"
+    }
+    Remove-Item Env:CLAUDEX_TEST_UPDATE_API_STATUS -ErrorAction SilentlyContinue
+    Reset-State
+    [IO.File]::WriteAllText((Join-Path $fixture 'latest-redirect.txt'), "https://github.com/BeamoTech/Claudex/releases/tag/v1.4.0-rc.1`n", $utf8)
+    $prereleaseRedirect = Invoke-Helper '-Check' @{ CLAUDEX_TEST_UPDATE_API_STATUS = '403' }
+    Assert-True ($prereleaseRedirect.ExitCode -eq 1) 'a prerelease redirect tag is rejected'
+    Write-Release 'v1.3.2'
+
+    # 6. Offline: the foreground explains, the background is quiet and records.
+    Reset-State
+    $offline = Invoke-Helper '-Check' @{ CLAUDEX_TEST_UPDATE_OFFLINE = '1' }
+    Assert-True ($offline.ExitCode -eq 1 -and $offline.Output.Contains('will retry later')) "offline check: $($offline.Output)"
+    Reset-State
+    $offlineBackground = Invoke-Helper '-Apply' @{ CLAUDEX_TEST_UPDATE_OFFLINE = '1'; CLAUDEX_UPDATE_BACKGROUND = '1' }
+    Assert-True ($offlineBackground.ExitCode -eq 0 -and -not $offlineBackground.Output) "offline background apply: $($offlineBackground.Output)"
+    Assert-True ((Get-StateValue 'consecutiveFailures') -eq '1' -and -not (Get-StateValue 'lastFailedVersion')) 'offline check is not recorded as a failed apply'
+
+    # 7. Prereleases and older releases never install.
+    Reset-State
+    Write-Release 'v1.3.2' $true
+    Assert-True ((Invoke-Helper '-Check').ExitCode -eq 1) 'a prerelease is rejected'
+    Reset-State
+    Write-Release 'v1.3.0'
+    $older = Invoke-Helper '-Apply'
+    Assert-True ($older.ExitCode -eq 0 -and $older.Output.Contains('Claudex 1.3.1 is newer than the latest stable release 1.3.0')) "older release: $($older.Output)"
+    Assert-True ((Get-StateValue 'consecutiveFailures') -eq '0') 'an older release is not a failure'
+    Write-Release 'v1.3.2'
+
+    # 8. --status shows readable times and the last applied release.
+    Reset-State
+    Write-Json (Join-Path $update 'state.json') ([ordered]@{
+        schemaVersion = 1; currentVersion = '1.3.1'; latestVersion = '1.3.2'; lastCheckAt = 1767225600; nextCheckAt = 1767229200
+        consecutiveFailures = 1; lastError = 'checksum mismatch'; lastAppliedVersion = '1.3.1'; lastFailedVersion = '1.3.2'
+    })
+    $status = Invoke-Helper '-Status'
+    Assert-True ($status.Output.Contains('Last checked: 2026-01-01T00:00:00Z')) "status time: $($status.Output)"
+    Assert-True ($status.Output.Contains('Next check: 2026-01-01T01:00:00Z')) "status next check: $($status.Output)"
+    Assert-True ($status.Output.Contains('Last applied: 1.3.1')) "status applied: $($status.Output)"
+    Assert-True ($status.Output.Contains('Last update error (1.3.2): checksum mismatch')) "status error: $($status.Output)"
+
+    # 9. A truncated download fails its checksum and changes nothing; the
+    #    failed version is recorded.
+    Reset-State
+    $zip = New-ZipFixture '1.3.2' "exit 0`n"
+    $bytes = [IO.File]::ReadAllBytes($zip)
+    [IO.File]::WriteAllBytes($zip, $bytes[0..63])
+    $truncated = Invoke-Helper '-Apply'
+    Assert-True ($truncated.ExitCode -eq 1 -and $truncated.Output.Contains('checksum mismatch')) "truncated archive: $($truncated.Output)"
+    Assert-True ((Get-StateValue 'lastFailedVersion') -eq '1.3.2') 'checksum failure records the failed version'
+    Assert-True ((Get-Content -LiteralPath (Join-Path $config 'install.json') -Raw).Contains('"1.3.1"')) 'checksum failure keeps the receipt'
+
+    # 10. The launcher announces an available release in notify mode, an
+    #     applied release, and a failed apply, once each and only on a terminal.
+    $launcherHome = Join-Path $temporary 'launcher-home'
+    $launcherConfig = Join-Path $launcherHome '.config\claudex'
+    $launcherUpdate = Join-Path $launcherConfig 'update\claudex'
+    $launcherFake = Join-Path $temporary 'launcher-fake'
+    [IO.Directory]::CreateDirectory($launcherUpdate) | Out-Null
+    [IO.Directory]::CreateDirectory($launcherFake) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $launcherFake 'claude.cmd'), "@echo off`r`nif `"%1`"==`"--help`" (echo   --version& exit /b 0)`r`necho 2.9.0 (Claude Code)`r`n", $utf8)
+    $launcherHelper = Join-Path $temporary 'launcher-helper.ps1'
+    [IO.File]::WriteAllText($launcherHelper, "param([switch]`$Check, [switch]`$Apply, [switch]`$Background)`nexit 0`n", $utf8)
+    Write-Json (Join-Path $launcherConfig 'install.json') ([ordered]@{ schema = 1; version = '1.3.1'; method = 'archive'; binDir = $launcherBin; repository = 'BeamoTech/Claudex' })
+    function Invoke-Launcher([string] $Mode, [string] $Tty = '1') {
+        $command = @"
+`$env:USERPROFILE = '$launcherHome'
+Remove-Item Env:CLAUDEX_CONFIG_DIR -ErrorAction SilentlyContinue
+`$env:PATH = '$launcherFake;' + `$env:PATH
+`$env:CLAUDEX_TEST_MODE = '1'
+`$env:CLAUDEX_TEST_UPDATE_NOTICE = '$Tty'
+`$env:CLAUDEX_SELF_UPDATE_HELPER = '$launcherHelper'
+`$env:CLAUDEX_CLAUDE_AUTO_UPDATE = 'off'
+`$env:CLAUDEX_AUTO_UPDATE = '$Mode'
+& '$(Join-Path $root 'claudex.ps1')' --version 2>&1 | ForEach-Object { if (`$_ -is [Management.Automation.ErrorRecord]) { 'STDERR:' + [string] `$_ } }
+"@
+        $savedPreference = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $result = & $shell -NoLogo -NoProfile -ExecutionPolicy Bypass -Command $command 2>&1
+            return (($result | ForEach-Object { [string] $_ }) -join "`n")
+        } finally { $ErrorActionPreference = $savedPreference; $global:LASTEXITCODE = 0 }
+    }
+    $launcherStatePath = Join-Path $launcherUpdate 'state.json'
+    Write-Json $launcherStatePath ([ordered]@{ schemaVersion = 1; currentVersion = '1.3.1'; latestVersion = '1.3.2'; lastCheckAt = 1767225600; nextCheckAt = 1767312000; consecutiveFailures = 0 })
+    $notice = Invoke-Launcher 'notify'
+    Assert-True ($notice.Contains('Claudex 1.3.2 is available (installed: 1.3.1). Run: claudex self-update --apply')) "notify mode notice: $notice"
+    Assert-True (-not (Invoke-Launcher 'notify').Contains('is available')) 'notify mode repeats the same notice'
+    Assert-True (-not (Invoke-Launcher 'notify' '0').Contains('claudex:')) 'notice printed without a terminal'
+    Write-Json $launcherStatePath ([ordered]@{ schemaVersion = 1; currentVersion = '1.3.1'; latestVersion = '1.3.2'; lastCheckAt = 1767229200; nextCheckAt = 1767312000
+        consecutiveFailures = 1; lastError = 'checksum mismatch for claudex-1.3.2-windows.zip'; lastFailedVersion = '1.3.2' })
+    $notice = Invoke-Launcher 'on'
+    Assert-True ($notice.Contains('Automatic update to Claudex 1.3.2 failed: checksum mismatch') -and $notice.Contains('claudex self-update --status')) "failed apply notice: $notice"
+    Assert-True (-not (Invoke-Launcher 'on').Contains('failed')) 'failed apply notice repeats'
+    # An announced failure must not hide a later available notice in notify mode.
+    Write-Json $launcherStatePath ([ordered]@{ schemaVersion = 1; currentVersion = '1.3.1'; latestVersion = '1.3.2'; lastCheckAt = 1767232000; nextCheckAt = 1767312000
+        consecutiveFailures = 0; lastFailedVersion = '1.3.2'; lastFailedError = 'checksum mismatch for claudex-1.3.2-windows.zip' })
+    $shownNoticesPath = Join-Path $launcherUpdate 'notices-shown'
+    foreach ($index in 1..25) { [IO.File]::AppendAllText($shownNoticesPath, "available:1.3.2:$index`n", $utf8) }
+    $notice = Invoke-Launcher 'notify'
+    Assert-True ($notice.Contains('Claudex 1.3.2 is available (installed: 1.3.1)')) "an announced failure hid the available release notice: $notice"
+    $shownNotices = @([IO.File]::ReadAllLines($shownNoticesPath) | Where-Object { $_ })
+    Assert-True ($shownNotices -contains 'failed:1.3.2') 'an announced failure was dropped from the shown notices'
+    Assert-True (@($shownNotices | Where-Object { -not $_.StartsWith('failed:') }).Count -le 20) 'shown notices grew without a bound'
+    foreach ($index in 1..25) { [IO.File]::AppendAllText($shownNoticesPath, "failed:0.0.$index`n", $utf8) }
+    Write-Json $launcherStatePath ([ordered]@{ schemaVersion = 1; currentVersion = '1.3.1'; latestVersion = '1.3.2'; lastCheckAt = 1767355200; nextCheckAt = 1767441600; consecutiveFailures = 0 })
+    $notice = Invoke-Launcher 'notify'
+    Assert-True ($notice.Contains('is available') -and -not $notice.Contains('failed')) "notify mode did not announce only the release after failures were recorded: $notice"
+    Assert-True (@([IO.File]::ReadAllLines($shownNoticesPath) | Where-Object { $_.StartsWith('failed:') }).Count -le 20) 'shown failures grew without a bound'
+    # Only a release newer than the installed one is announced, as on Unix.
+    Write-Json $launcherStatePath ([ordered]@{ schemaVersion = 1; currentVersion = '1.3.1'; latestVersion = '1.3.0'; lastCheckAt = 1767398400; nextCheckAt = 1767484800; consecutiveFailures = 0 })
+    Assert-True (-not (Invoke-Launcher 'notify').Contains('is available')) 'an older available release was announced'
+    Write-Json $launcherStatePath ([ordered]@{ schemaVersion = 1; currentVersion = '1.3.1'; latestVersion = '1.3.2'; lastCheckAt = 1767484800; nextCheckAt = 1767571200; consecutiveFailures = 0 })
+    Assert-True ((Invoke-Launcher 'notify').Contains('Claudex 1.3.2 is available')) 'a newer available release was not announced'
+    # A later check failure must not replace the reason a release failed, and a
+    # failed release that is not newer than the installed one is never announced.
+    Write-Json $launcherStatePath ([ordered]@{ schemaVersion = 1; currentVersion = '1.3.1'; latestVersion = '1.3.3'; lastCheckAt = 1767229800; nextCheckAt = 1767312000
+        consecutiveFailures = 2; lastError = 'could not reach GitHub to check for a stable release'; lastFailedVersion = '1.3.3'
+        lastFailedError = 'checksum mismatch for claudex-1.3.3-windows.zip' })
+    $notice = Invoke-Launcher 'on'
+    Assert-True ($notice.Contains('Automatic update to Claudex 1.3.3 failed: checksum mismatch for claudex-1.3.3-windows.zip') -and
+        -not $notice.Contains('could not reach GitHub')) "failed apply notice used an unrelated error: $notice"
+    Write-Json $launcherStatePath ([ordered]@{ schemaVersion = 1; currentVersion = '1.3.1'; latestVersion = '1.3.1'; lastCheckAt = 1767230400; nextCheckAt = 1767312000
+        consecutiveFailures = 1; lastFailedVersion = '1.3.0'; lastFailedError = 'an older release failed' })
+    Assert-True (-not (Invoke-Launcher 'on').Contains('failed')) 'a failed release older than the installed one was announced'
+    Write-Json (Join-Path $launcherConfig 'install.json') ([ordered]@{ schema = 1; version = '1.3.2'; method = 'archive'; binDir = $launcherBin; repository = 'BeamoTech/Claudex' })
+    Write-Json $launcherStatePath ([ordered]@{ schemaVersion = 1; currentVersion = '1.3.2'; latestVersion = '1.3.2'; lastCheckAt = 1767232800; nextCheckAt = 1767312000
+        consecutiveFailures = 0; lastAppliedVersion = '1.3.2'; lastAppliedAt = 1767232800 })
+    $notice = Invoke-Launcher 'on'
+    Assert-True ($notice.Contains('Claudex was updated to 1.3.2')) "applied notice: $notice"
+    Assert-True (-not (Invoke-Launcher 'on').Contains('updated to')) 'applied notice repeats'
+    Assert-True (-not (Invoke-Launcher 'off').Contains('claudex:')) 'off mode prints an update notice'
+
+    # 11. The command shims must keep their exact lines. A running cmd.exe
+    #     reads the line after its PowerShell or Node call from the replaced
+    #     file at the old byte offset, so a changed shim would run fragments of
+    #     the new file in every session that is open during an update. Release
+    #     archives always write these files with CRLF line endings.
+    $pinnedShims = @{
+        'claudex.cmd' = "@echo off`npowershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File `"%~dp0claudex.ps1`" %*`nexit /b %ERRORLEVEL%`n"
+        'claudex-package.cmd' = "@echo off`nnode `"%~dp0bin\claudex-package.mjs`" %*`nexit /b %ERRORLEVEL%`n"
+    }
+    foreach ($shim in $pinnedShims.Keys) {
+        $actual = [IO.File]::ReadAllText((Join-Path $root $shim)).Replace("`r`n", "`n")
+        Assert-True ($actual -ceq $pinnedShims[$shim]) "$shim changed; see docs/development.md before changing a command shim"
+    }
+
+    if ($script:failures -gt 0) { throw "$($script:failures) failing case(s)" }
+    [Console]::WriteLine('self-update hardening regressions passed')
+} finally {
+    if ($null -ne $script:holder -and -not $script:holder.HasExited) { try { $script:holder.Kill() } catch { } }
+    foreach ($name in $savedEnvironment.Keys) { [Environment]::SetEnvironmentVariable($name, $savedEnvironment[$name], 'Process') }
+    foreach ($name in @('CLAUDEX_TEST_UPDATE_LOCK_ATTEMPTS', 'CLAUDEX_TEST_UPDATE_API_STATUS', 'CLAUDEX_TEST_UPDATE_OFFLINE',
+            'CLAUDEX_TEST_UPDATE_LOCK_AFTER_PUBLISH_READY', 'CLAUDEX_TEST_UPDATE_LOCK_AFTER_PUBLISH_CONTINUE')) {
+        Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
+    }
+    for ($attempt = 0; $attempt -lt 50 -and (Test-Path -LiteralPath $temporary); $attempt++) {
+        try { Remove-Item -LiteralPath $temporary -Recurse -Force -ErrorAction Stop } catch { Start-Sleep -Milliseconds 100 }
+    }
+}

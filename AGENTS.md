@@ -38,7 +38,7 @@ manifests. Do not manually repeat the matrix for ordinary development.
 
 ## What this is
 
-Claudex runs Codex GPT and native Claude models through the Claude Code terminal interface without modifying its signed binary. GPT uses existing Codex login, a pinned/verified CLIProxyAPI bound to `127.0.0.1` and isolated Claude profile; native Claude uses the caller profile in a separate process after managed routing is removed. Fableplan passes bounded plan text through a private temporary file from a native read only Fable planner to an isolated managed Terra implementer. Distribution: Bash + PowerShell wrappers.
+Claudex runs Codex GPT and native Claude models through the Claude Code terminal interface without modifying its signed binary. GPT uses existing Codex login, a pinned/verified CLIProxyAPI bound to `127.0.0.1` and isolated Claude profile; native Claude uses the caller profile in a separate process after managed routing is removed. Fableplan passes bounded plan text through a private temporary file from a native read only Fable planner to an isolated managed Sol implementer. Distribution: Bash + PowerShell wrappers.
 
 Runtime: Bash, PowerShell, one Node preload and JSON; no bundler or application build.
 
@@ -84,7 +84,7 @@ Current runner selection and its cost exception are in `docs/development.md`.
 user -> claudex launcher (Bash or PowerShell)
            |-- managed GPT -> isolated Claude profile -> loopback proxy -> Codex
            |-- native Claude -> scrub managed state -> caller owned Claude profile
-           `-- Fableplan -> native Fable plan file -> managed Terra
+           `-- Fableplan -> native Fable plan file -> managed Sol
 ```
 
 Native Claude and managed GPT processes may run concurrently, but each process
@@ -101,7 +101,7 @@ sessions, and billing contexts never cross that boundary.
 | Usage helper | `usage-limit` | `usage-limit.ps1` | Fetch, sanitize, cache, and display Codex usage limits |
 | Status line | `statusline` | `statusline.ps1` | Render model, effort, stable context %, cached usage status |
 | Self update | `self-update` | `self-update.ps1` | Check GitHub releases and refresh the installed Claudex, lock guarded |
-| Terminal preload | `preload.cjs` | shared | Translate Solplan input and replace only the positioned interactive welcome billing field before restoring native stdout |
+| Terminal preload | `preload.cjs` | shared | Translate Astraplan input and replace only the positioned interactive welcome billing field before restoring native stdout |
 | Skill bridge | `skill-bridge.cjs` | shared | Snapshot and adapt existing Claude/Codex skills and plugin skills without activating source plugin code |
 | Settings template | `settings.json` | shared | Isolated default Claude Code settings written into the managed config |
 
@@ -159,12 +159,12 @@ For CLIProxyAPI pin updates, fetch all official macOS/Linux/Windows x64/ARM64 as
 | `usage-limit*` | Detailed and cached quota reporting |
 | `statusline*` | Stable compact footer |
 | `self-update`, `self-update.ps1` | Claudex self update helpers (GitHub release check, lock guarded refresh) |
-| `preload.cjs` | Byte preserving Solplan input alias and one shot interactive ChatGPT plan label |
+| `preload.cjs` | Byte preserving Astraplan input alias and one shot interactive ChatGPT plan label |
 | `skill-bridge.cjs`, `skills/` | Existing skill compatibility, isolated plugin adapters, and platform specific bundled skills |
 | `settings.json`, `env.example` | Reproducible configuration templates |
 | `test.zsh`, `test.ps1`, `test.sh`, `tests/` | Isolated cross platform regression suites plus targeted helper suites and Node tests |
 | `scripts/` | `build-release.sh`, `check-docs.mjs`, `check-preload.mjs`, `check-release-artifacts.sh`, `create-release-archives.mjs` |
-| `bin/`, `claudex-package.cmd` | Package manager bootstrap entrypoint (Homebrew / Scoop / WinGet) plus the package setup lock helper |
+| `bin/`, `claudex-package.cmd` | Package manager bootstrap entrypoint (Homebrew / Scoop) plus the package setup lock helper |
 | `docs/` | User/maintainer docs: architecture, Claude Code compatibility, configuration, development, installation, package managers, skills, troubleshooting, usage |
 
 ## Configuration model
@@ -173,7 +173,7 @@ Private config: `~/.config/claudex/env`; `env.example` documents model, permissi
 
 ## Releasing
 
-Release clean `main` after CI passes: align `CHANGELOG.md` and `package.json`, turn Unreleased into SemVer, tag/push `vMAJOR.MINOR.PATCH`, publish GitHub Release, then update Homebrew/Scoop/WinGet with exact asset hashes.
+Release clean `main` after CI passes: align `CHANGELOG.md` and `package.json`, turn Unreleased into SemVer, tag/push `vMAJOR.MINOR.PATCH`, publish GitHub Release, then update Homebrew/Scoop with exact asset hashes.
 
 <!-- BEGIN BEAMO UNFINISHED WORK -->
 ## Unfinished work

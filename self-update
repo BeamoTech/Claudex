@@ -6,14 +6,34 @@ readonly receipt_file="$config_dir/install.json"
 readonly update_dir="$config_dir/update/claudex"
 readonly state_file="$update_dir/state.json"
 readonly lock_dir="$update_dir/lock"
-readonly repository="BeamoINT/Claudex"
+# Releases always come from the canonical repository. Receipts written before
+# the move to BeamoTech name the former BeamoINT owner; accept that spelling as
+# the same installation, but never resolve releases through the old name,
+# which is no longer owned by the project.
+readonly repository="BeamoTech/Claudex"
+readonly legacy_receipt_repository="BeamoINT/Claudex"
 readonly api_url="https://api.github.com/repos/$repository/releases/latest"
+# The public release page redirect names the same latest stable release and is
+# not subject to the unauthenticated API quota. It is only a fallback: assets
+# are still verified against the release SHA256SUMS.
+readonly web_latest_url="https://github.com/$repository/releases/latest"
+readonly web_tag_prefix="https://github.com/$repository/releases/tag/"
 readonly curl_bin="${CLAUDEX_CURL_BIN:-curl}"
 readonly background="${CLAUDEX_UPDATE_BACKGROUND:-0}"
 readonly interval="${CLAUDEX_UPDATE_INTERVAL_SECONDS:-86400}"
 action="status"
 
-fail() { printf 'claudex self-update: %s\n' "$*" >&2; exit 1; }
+apply_in_progress=0
+fail() {
+  # Match the PowerShell updater: a failed apply is recorded with backoff so
+  # `self-update --status` reports why the release was not installed.
+  if (( apply_in_progress )); then
+    apply_in_progress=0
+    if record_failure "$*" "${latest:-}" 2>/dev/null; then (( background )) || printf 'claudex self-update: %s\n' "$*" >&2; exit 1; fi
+  fi
+  printf 'claudex self-update: %s\n' "$*" >&2
+  exit 1
+}
 say() { (( background )) || printf '%s\n' "$*"; }
 usage() {
   printf '%s\n' 'Usage: claudex self-update [--check|--apply|--status]'
@@ -65,7 +85,8 @@ version_is_newer() {
 
 parse_semver "$current" || fail "install receipt has an invalid stable version: $current"
 case "$method" in homebrew|scoop|winget|archive|git) ;; *) fail "unsupported install method in receipt: $method" ;; esac
-[[ "$receipt_repository" == "$repository" ]] || fail 'install receipt names an untrusted release repository'
+[[ "$receipt_repository" == "$repository" || "$receipt_repository" == "$legacy_receipt_repository" ]] ||
+  fail 'install receipt names an untrusted release repository'
 [[ "$bin_dir" == /* ]] || fail 'install receipt has an invalid launcher directory'
 
 mkdir -p "$update_dir"
@@ -78,14 +99,32 @@ read_state_number() {
   printf '%s\n' "$value"
 }
 
+read_state_text() {
+  local field="$1" value=""
+  if [[ -r "$state_file" ]]; then
+    value=$(jq -r --arg field "$field" 'if (.[$field] | type) == "string" then .[$field] else "" end' "$state_file" 2>/dev/null || true)
+  fi
+  printf '%s\n' "$value"
+}
+
+# appliedVersion and failedVersion carry over unless a caller names them, so
+# the launcher can still announce an applied or failed release after a later
+# routine check. failedError keeps the reason the failed release could not be
+# applied; lastError may later describe an unrelated check failure.
 write_state() {
-  local checked="$1" available="$2" error="$3" failures="$4" next="$5" applied="${6:-}"
-  local temporary="$update_dir/.state.$$.tmp"
+  local checked="$1" available="$2" error="$3" failures="$4" next="$5"
+  local applied failed failed_error temporary="$update_dir/.state.$$.tmp"
+  if (( $# >= 6 )); then applied="$6"; else applied=$(read_state_text appliedVersion); fi
+  if (( $# >= 7 )); then failed="$7"; else failed=$(read_state_text failedVersion); fi
+  if (( $# >= 8 )); then failed_error="$8"
+  elif [[ -n "$failed" ]]; then failed_error=$(read_state_text failedError)
+  else failed_error=""; fi
   jq -n --arg current "$current" --arg available "$available" --arg error "$error" \
-    --arg applied "$applied" --arg method "$method" --argjson checked "$checked" \
-    --argjson failures "$failures" --argjson next "$next" \
-    '{schema:1,currentVersion:$current,availableVersion:$available,appliedVersion:$applied,
-      installMethod:$method,lastCheckedAt:$checked,failureCount:$failures,nextAttemptAt:$next,lastError:$error}' \
+    --arg applied "$applied" --arg failed "$failed" --arg failed_error "$failed_error" --arg method "$method" \
+    --argjson checked "$checked" --argjson failures "$failures" --argjson next "$next" \
+    '{schema:1,currentVersion:$current,availableVersion:$available,appliedVersion:$applied,failedVersion:$failed,
+      failedError:$failed_error,installMethod:$method,lastCheckedAt:$checked,failureCount:$failures,
+      nextAttemptAt:$next,lastError:$error}' \
     > "$temporary"
   chmod 600 "$temporary"
   mv -f "$temporary" "$state_file"
@@ -398,8 +437,18 @@ curl_https() {
   esac
 }
 
+# Resolve the latest stable tag from the public release redirect. GitHub only
+# redirects /releases/latest to a published release that is not a prerelease.
+web_latest_tag() {
+  local effective
+  effective=$("$curl_bin" --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
+    --connect-timeout 8 --max-time 15 --output /dev/null --write-out '%{url_effective}' "$web_latest_url") || return 1
+  [[ "$effective" == "$web_tag_prefix"* ]] || return 1
+  printf '%s\n' "${effective#"$web_tag_prefix"}"
+}
+
 record_failure() {
-  local message="$1" now failures delay next available
+  local message="$1" failed_version="${2:-}" now failures delay next available
   now=$(date +%s); failures=$(read_state_number failureCount); failures=$(( failures + 1 ))
   delay=300
   local index=1
@@ -408,27 +457,46 @@ record_failure() {
   next=$(( now + delay ))
   available=""
   [[ -r "$state_file" ]] && available=$(jq -r '.availableVersion // ""' "$state_file" 2>/dev/null || true)
-  write_state "$now" "$available" "$message" "$failures" "$next"
+  if [[ -n "$failed_version" ]]; then
+    write_state "$now" "$available" "$message" "$failures" "$next" "$(read_state_text appliedVersion)" "$failed_version" "$message"
+  else
+    write_state "$now" "$available" "$message" "$failures" "$next"
+  fi
   (( background )) || printf 'claudex self-update: %s\n' "$message" >&2
 }
 
+# Return codes: 0 checked, 1 failed and recorded, 3 deferred by the schedule,
+# 4 another updater holds the lock.
 check_release() {
-  local now next metadata tag candidate
+  local now next metadata tag="" candidate failures last failed
   now=$(date +%s); next=$(read_state_number nextAttemptAt)
-  if (( background && now < next )); then return 3; fi
   if (( background )); then
-    local last
-    last=$(read_state_number lastCheckedAt)
-    (( now - last >= interval )) || return 3
+    (( now >= next )) || return 3
+    # After a failure the backoff deadline alone decides the retry; otherwise
+    # also honor the configured interval in case it was shortened since.
+    failures=$(read_state_number failureCount)
+    if (( failures == 0 )); then
+      last=$(read_state_number lastCheckedAt)
+      (( now - last >= interval )) || return 3
+    fi
   fi
-  acquire_lock || return 3
+  acquire_lock || return 4
+  latest_stable=""
   metadata="$update_dir/release.$$.json"
-  if ! curl_https 15 "$metadata" "$api_url"; then rm -f "$metadata"; record_failure 'stable release check failed; will retry later'; return 1; fi
-  tag=$(jq -r 'if (.draft == false and .prerelease == false and (.tag_name | type) == "string") then .tag_name else empty end' "$metadata" 2>/dev/null || true)
+  if curl_https 15 "$metadata" "$api_url" 2>/dev/null; then
+    tag=$(jq -r 'if (.draft == false and .prerelease == false and (.tag_name | type) == "string") then .tag_name else empty end' "$metadata" 2>/dev/null || true)
+  elif ! tag=$(web_latest_tag 2>/dev/null); then
+    # Both the API (which answers HTTP 403 or 429 once the unauthenticated
+    # quota is used) and the public release redirect are unavailable.
+    rm -f "$metadata"
+    record_failure 'could not reach GitHub to check for a stable release (offline or rate limited); will retry later'
+    return 1
+  fi
   rm -f "$metadata"
   [[ "$tag" =~ ^v(.+)$ ]] || { record_failure 'release service returned no valid stable release'; return 1; }
   candidate=${BASH_REMATCH[1]}
   parse_semver "$candidate" || { record_failure 'release service returned an invalid stable version'; return 1; }
+  latest_stable="$candidate"
   if version_is_newer "$candidate" "$current"; then latest="$candidate"
   else
     case $? in
@@ -436,8 +504,29 @@ check_release() {
       *) record_failure 'release version could not be compared safely'; return 1 ;;
     esac
   fi
-  write_state "$now" "$latest" "" 0 $(( now + interval ))
+  if [[ -n "$latest" && "$action" == apply ]]; then
+    # An apply follows at once. Keep the failure count and failed version so
+    # repeated apply failures keep growing the backoff instead of resetting it.
+    write_state "$now" "$latest" "" "$(read_state_number failureCount)" $(( now + interval )) \
+      "$(read_state_text appliedVersion)" "$(read_state_text failedVersion)"
+  elif [[ -n "$latest" ]]; then
+    # Keep a failed release that is still newer than the installed one so the
+    # launcher can report it; drop one that is installed or older.
+    failed=$(read_state_text failedVersion)
+    version_is_newer "$failed" "$current" || failed=""
+    write_state "$now" "$latest" "" 0 $(( now + interval )) "$(read_state_text appliedVersion)" "$failed"
+  else
+    write_state "$now" "" "" 0 $(( now + interval )) "$(read_state_text appliedVersion)" ""
+  fi
   return 0
+}
+
+up_to_date_message() {
+  if [[ -n "${latest_stable:-}" && "$latest_stable" != "$current" ]]; then
+    printf 'Claudex %s is newer than the latest stable release %s; nothing to install.\n' "$current" "$latest_stable"
+  else
+    printf 'Claudex %s is up to date.\n' "$current"
+  fi
 }
 
 state_available() {
@@ -451,15 +540,22 @@ apply_manager_update() {
   case "$method" in
     homebrew)
       command -v brew >/dev/null 2>&1 || fail 'Homebrew is not available; run: brew upgrade claudex'
-      brew upgrade beamoint/tap/claudex
+      # Taps added before the move to BeamoTech keep their local beamoint name.
+      # Upgrade whichever Claudex tap formula is installed; default to the
+      # canonical tap for new installs.
+      candidate=$(brew list --full-name --formula 2>/dev/null |
+        grep -E '^(beamotech|beamoint)/tap/claudex$' | head -n 1 || true)
+      brew upgrade "${candidate:-beamotech/tap/claudex}" ||
+        fail 'Homebrew upgrade failed; the current installation was kept. Run: brew upgrade claudex'
       ;;
     scoop)
       command -v scoop >/dev/null 2>&1 || fail 'Scoop is not available; run: scoop update claudex'
-      scoop update claudex
+      scoop update claudex || fail 'Scoop update failed; the current installation was kept. Run: scoop update claudex'
       ;;
     winget)
-      command -v winget >/dev/null 2>&1 || fail 'WinGet is not available'
-      winget upgrade --id BeamoINT.Claudex --exact --accept-package-agreements --accept-source-agreements
+      # WinGet is not a published Claudex channel. Never invoke it with a
+      # package ID the project does not control.
+      fail 'WinGet is not a supported Claudex update channel; reinstall Claudex with its bootstrap installer'
       ;;
   esac
   while IFS= read -r candidate; do
@@ -470,8 +566,9 @@ apply_manager_update() {
   done < <(type -a -p claudex 2>/dev/null | awk '!seen[$0]++')
   [[ -n "$manager_wrapper" ]] || fail 'package manager completed, but its public Claudex wrapper is not available'
   installed_version=$("$manager_wrapper" --package-version 2>/dev/null || true)
-  [[ "$installed_version" == "$latest" ]] || fail "package manager did not activate expected Claudex $latest; current managed installation was retained"
-  "$manager_wrapper" --package-setup
+  [[ "$installed_version" == "$latest" ]] ||
+    fail "package manager does not offer Claudex $latest yet; current managed installation was retained and the update will be retried"
+  "$manager_wrapper" --package-setup || fail 'package setup failed; current managed installation was retained'
   [[ "$(jq -r '.version // empty' "$receipt_file" 2>/dev/null || true)" == "$latest" ]] || \
     fail 'package setup did not confirm the expected release; current managed installation was retained'
 }
@@ -503,26 +600,42 @@ backup_managed_files() {
     [[ "$relative" != "$path" ]] || relative="launcher/claudex"
     existed=0
     [[ -e "$path" ]] && existed=1
-    printf '%s\t%s\n' "$existed" "$relative" >> "$destination/.manifest"
+    printf '%s\t%s\n' "$existed" "$relative" >> "$destination/.manifest" || return 1
     (( existed )) || continue
-    mkdir -p "$destination/$(dirname "$relative")"
-    cp -p "$path" "$destination/$relative"
+    mkdir -p "$destination/$(dirname "$relative")" || return 1
+    cp -p "$path" "$destination/$relative" || return 1
   done
 }
 
 restore_managed_files() {
-  local source="$1" existed relative target
+  local source="$1" existed relative target staged status=0
   [[ -r "$source/.manifest" ]] || return 1
   while IFS=$'\t' read -r existed relative; do
     if [[ "$relative" == launcher/claudex ]]; then target="$bin_dir/claudex"
     else target="$config_dir/$relative"; fi
     if [[ "$existed" == 1 ]]; then
-      mkdir -p "$(dirname "$target")"
-      cp -p "$source/$relative" "$target"
+      # Rename a complete copy into place. Bash reads a running script by
+      # offset, so rewriting the launcher or this helper in place could make a
+      # live session execute a mix of old and new bytes.
+      staged="$target.claudex-restore.$$"
+      if mkdir -p "$(dirname "$target")" && cp -p "$source/$relative" "$staged" && mv -f "$staged" "$target"; then :
+      else rm -f "$staged"; status=1; fi
     else
-      rm -f "$target"
+      rm -f "$target" || status=1
     fi
   done < "$source/.manifest"
+  return "$status"
+}
+
+rollback_and_fail() {
+  local archive="$1" sums="$2" stage="$3" backup="$4" reason="$5"
+  if restore_managed_files "$backup"; then
+    rm -rf "$archive" "$sums" "$stage" "$backup"
+    fail "$reason; restored the previous managed files"
+  fi
+  # Keep the backup so the previous files can still be recovered by hand.
+  rm -rf "$archive" "$sums" "$stage"
+  fail "$reason; rollback was incomplete, previous files are kept in $backup"
 }
 
 apply_archive_update() {
@@ -538,7 +651,9 @@ apply_archive_update() {
   else actual=$(shasum -a 256 "$archive" | awk '{print tolower($1)}'); fi
   [[ "$actual" == "$expected" ]] || { rm -f "$archive" "$sums"; fail 'release archive checksum mismatch; current installation was not changed'; }
   validate_archive "$archive" || { rm -f "$archive" "$sums"; fail 'release archive contains unsafe paths or file types'; }
-  mkdir -p "$stage"; tar -xzf "$archive" -C "$stage"
+  mkdir -p "$stage"
+  tar -xzf "$archive" -C "$stage" --no-same-owner ||
+    { rm -rf "$archive" "$sums" "$stage"; fail 'release archive could not be extracted; current installation was not changed'; }
   staged_root="$stage/claudex-$latest"
   [[ -x "$staged_root/install.sh" ]] || { rm -rf "$archive" "$sums" "$stage"; fail 'release archive is missing its installer'; }
   [[ -r "$staged_root/skill-bridge.cjs" ]] || { rm -rf "$archive" "$sums" "$stage"; fail 'release archive is missing its skill bridge'; }
@@ -556,57 +671,75 @@ apply_archive_update() {
     rm -rf "$archive" "$sums" "$stage"
     fail 'release skill bridge failed Node.js syntax validation'
   fi
-  backup_managed_files "$backup"
+  backup_managed_files "$backup" ||
+    { rm -rf "$archive" "$sums" "$stage" "$backup"; fail 'could not back up the current installation; nothing was changed'; }
   if ! CLAUDEX_INSTALL_METHOD=archive CLAUDEX_BIN_DIR="$bin_dir" CLAUDEX_SKIP_DEPENDENCY_INSTALL=1 \
       CLAUDEX_SKIP_SERVICE_START=1 CLAUDEX_SKIP_CLAUDE_UPDATE=1 bash "$staged_root/install.sh"; then
-    restore_managed_files "$backup"
-    rm -rf "$archive" "$sums" "$stage" "$backup"
-    fail 'installer failed; restored the previous managed files'
+    rollback_and_fail "$archive" "$sums" "$stage" "$backup" 'installer failed'
   fi
   if [[ "$(jq -r '.version // empty' "$receipt_file" 2>/dev/null || true)" != "$latest" ]]; then
-    restore_managed_files "$backup"
-    rm -rf "$archive" "$sums" "$stage" "$backup"
-    fail 'installer did not confirm the expected release; restored the previous managed files'
+    rollback_and_fail "$archive" "$sums" "$stage" "$backup" 'installer did not confirm the expected release'
   fi
   rm -rf "$archive" "$sums" "$stage" "$backup"
 }
 
+format_time() {
+  local seconds="$1"
+  [[ "$seconds" =~ ^[0-9]+$ ]] && (( seconds > 0 )) || return 1
+  date -u -d "@$seconds" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -u -r "$seconds" '+%Y-%m-%dT%H:%M:%SZ'
+}
+
+# A deferred or contended background run is quiet and simply retries on a
+# later launch, but a person who asked for a check is told why nothing ran.
+# Never continue into an apply without the lock.
+handle_check_result() {
+  case "$1" in
+    3) exit 0 ;;
+    4) (( background )) && exit 0
+       fail 'another Claudex update is already running; try again when it finishes' ;;
+    *) (( background )) && exit 0
+       exit "$1" ;;
+  esac
+}
+
 case "$action" in
   status)
-    available=""; error=""; checked=0
-    if [[ -r "$state_file" ]]; then
-      available=$(jq -r '.availableVersion // ""' "$state_file"); error=$(jq -r '.lastError // ""' "$state_file"); checked=$(jq -r '.lastCheckedAt // 0' "$state_file")
-    fi
+    available=$(read_state_text availableVersion); error=$(read_state_text lastError)
+    applied=$(read_state_text appliedVersion); failed=$(read_state_text failedVersion)
+    failed_error=$(read_state_text failedError)
+    checked=$(read_state_number lastCheckedAt); next=$(read_state_number nextAttemptAt)
     printf 'Claudex: %s\nInstall method: %s\n' "$current" "$method"
     [[ -z "$available" ]] || printf 'Available: %s\n' "$available"
-    (( checked == 0 )) || printf 'Last checked: %s\n' "$checked"
-    [[ -z "$error" ]] || printf 'Last update error: %s\n' "$error"
+    [[ -z "$applied" ]] || printf 'Last applied: %s\n' "$applied"
+    if (( checked > 0 )); then printf 'Last checked: %s\n' "$(format_time "$checked" || printf '%s' "$checked")"
+    else printf '%s\n' 'Last checked: never'; fi
+    (( next == 0 )) || printf 'Next check: %s\n' "$(format_time "$next" || printf '%s' "$next")"
+    if [[ -n "$failed" && -n "$failed_error" ]]; then printf 'Last update error (%s): %s\n' "$failed" "$failed_error"
+    elif [[ -n "$error" && -n "$failed" ]]; then printf 'Last update error (%s): %s\n' "$failed" "$error"; fi
+    if [[ -n "$error" && ( -z "$failed" || ( -n "$failed_error" && "$error" != "$failed_error" ) ) ]]; then
+      printf 'Last update error: %s\n' "$error"
+    fi
     ;;
   check)
-    if check_release; then
-      if [[ -n "${latest:-}" ]]; then say "Claudex $latest is available. Run: claudex self-update --apply"
-      else say "Claudex $current is up to date."; fi
-    else
-      result=$?; (( result == 3 )) || exit "$result"
-    fi
+    check_result=0
+    check_release || check_result=$?
+    (( check_result == 0 )) || handle_check_result "$check_result"
+    if [[ -n "${latest:-}" ]]; then say "Claudex $latest is available. Run: claudex self-update --apply"
+    else say "$(up_to_date_message)"; fi
     ;;
   apply)
     check_result=0
     check_release || check_result=$?
-    if (( check_result != 0 )); then
-      # Code 3 means another updater owns the lock or this background check is
-      # intentionally deferred. Never continue into an unlocked stale-state
-      # apply; a later launch will retry safely.
-      (( check_result == 3 )) && exit 0
-      exit "$check_result"
-    fi
-    state_available || { say "Claudex $current is up to date."; exit 0; }
+    (( check_result == 0 )) || handle_check_result "$check_result"
+    state_available || { say "$(up_to_date_message)"; exit 0; }
+    apply_in_progress=1
     case "$method" in
       homebrew|scoop|winget) apply_manager_update ;;
       archive|git) apply_archive_update ;;
     esac
+    apply_in_progress=0
     applied="$latest"; current="$latest"
-    now=$(date +%s); write_state "$now" "" "" 0 $(( now + interval )) "$applied"
+    now=$(date +%s); write_state "$now" "" "" 0 $(( now + interval )) "$applied" ""
     say "Updated Claudex to $applied. New sessions will use the updated release."
     ;;
 esac

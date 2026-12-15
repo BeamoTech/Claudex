@@ -1,8 +1,8 @@
 # Claudex
 
-[![CI](https://github.com/BeamoINT/Claudex/actions/workflows/test.yml/badge.svg)](https://github.com/BeamoINT/Claudex/actions/workflows/test.yml)
-[![CodeQL](https://github.com/BeamoINT/Claudex/actions/workflows/codeql.yml/badge.svg)](https://github.com/BeamoINT/Claudex/actions/workflows/codeql.yml)
-[![Latest release](https://img.shields.io/github/v/release/BeamoINT/Claudex)](https://github.com/BeamoINT/Claudex/releases/latest)
+[![CI](https://github.com/BeamoTech/Claudex/actions/workflows/test.yml/badge.svg)](https://github.com/BeamoTech/Claudex/actions/workflows/test.yml)
+[![CodeQL](https://github.com/BeamoTech/Claudex/actions/workflows/codeql.yml/badge.svg)](https://github.com/BeamoTech/Claudex/actions/workflows/codeql.yml)
+[![Latest release](https://img.shields.io/github/v/release/BeamoTech/Claudex)](https://github.com/BeamoTech/Claudex/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-informational.svg)](docs/installation.md)
 
@@ -41,27 +41,27 @@ when you want to inspect the bootstrap before running it.
 ### Package managers
 
 ```bash
-brew install BeamoINT/tap/claudex       # macOS or Linux
+brew install BeamoTech/tap/claudex       # macOS or Linux
 ```
 
-Windows users can also install from the BeamoINT Scoop bucket:
+Windows users can also install from the BeamoTech Scoop bucket:
 
 ```powershell
-scoop bucket add beamoint https://github.com/BeamoINT/scoop-bucket
-scoop install beamoint/claudex
+scoop bucket add beamotech https://github.com/BeamoTech/scoop-bucket
+scoop install beamotech/claudex
 ```
 
 Then run `claudex --login`. Package installs bootstrap their private managed
 configuration automatically on first use. See the
-[package manager guide](docs/package-managers.md) for upgrades and WinGet
-submission status; WinGet is not currently an installable channel.
+[package manager guide](docs/package-managers.md) for upgrades. WinGet is not
+an installable channel.
 
 ### macOS, Linux, or WSL
 
 ```bash
 curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
   --output /tmp/claudex-bootstrap.sh \
-  https://raw.githubusercontent.com/BeamoINT/Claudex/main/bootstrap.sh
+  https://raw.githubusercontent.com/BeamoTech/Claudex/main/bootstrap.sh
 bash /tmp/claudex-bootstrap.sh
 claudex
 ```
@@ -74,7 +74,7 @@ instruction printed by the installer.
 ### Windows
 
 ```powershell
-Invoke-WebRequest -UseBasicParsing https://raw.githubusercontent.com/BeamoINT/Claudex/main/bootstrap.ps1 -OutFile "$env:TEMP\claudex-bootstrap.ps1"
+Invoke-WebRequest -UseBasicParsing https://raw.githubusercontent.com/BeamoTech/Claudex/main/bootstrap.ps1 -OutFile "$env:TEMP\claudex-bootstrap.ps1"
 powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\claudex-bootstrap.ps1"
 claudex
 ```
@@ -87,16 +87,18 @@ For release downloads, system requirements, updating, and removal, see the [inst
 
 - Automatic authentication through the existing Codex desktop or CLI session,
   including live account switch detection and clear login/logout recovery.
-- Friendly model choices for GPT-5.6 Sol, Terra, Luna, and Solplan.
-- Solplan planning with Sol and implementation with Terra.
+- Friendly model choices for the GPT-6 family: GPT-6.3 Astra, GPT-6.2 Sol,
+  GPT-6.1 Terra, GPT-6 Luna, and Astraplan.
+- Astraplan planning with Astra and implementation with Sol.
 - Native Fable, Opus, Sonnet, and Haiku shortcuts plus direct access to every
   model ID accepted by the installed Claude Code CLI.
 - Fableplan planning with native Fable and isolated implementation with managed
-  Terra. Only bounded plan text crosses between the two processes.
+  Sol. Only bounded plan text crosses between the two processes.
 - Concurrent Claude and GPT sessions with separate provider environments and
   no shared credential process.
 - Auto, max effort, and Ultracode modes with explicit and separate behavior.
-- Stable context accounting and automatic compaction near 280k tokens.
+- Stable context accounting and automatic compaction near 200k tokens, inside
+  GPT-6.3 Astra's 272k window.
 - Codex usage limit reporting in the status line and through `/usage-limit`.
 - Automatic, non destructive discovery of already installed Claude Code and
   Codex skills, including Codex bundled/system skills, project skills, legacy
@@ -105,7 +107,7 @@ For release downloads, system requirements, updating, and removal, see the [inst
 - The detected ChatGPT subscription tier in the startup banner instead of
   Claude Code's misleading API billing label.
 - Native agent activity labels that include model, reasoning effort, and task,
-  such as `Terra (high) - Audit JSON parser bugs`.
+  such as `Sol (high) - Audit JSON parser bugs`.
 - Supported launchers and installers for macOS, Linux, Windows, and WSL, with
   the narrower hosted CI coverage shown below.
 - Explicit native Codex and clean native Claude routes for harness specific
@@ -119,16 +121,17 @@ Claudex keeps its generated configuration under `~/.config/claudex` and does not
 ## Common commands
 
 ```text
-claudex                    Start with Sol and auto mode
-claudex --terra            Start with Terra
-claudex --luna             Start with Luna
-claudex --solplan          Use Sol for planning and Terra for implementation
+claudex                    Start with GPT-6.3 Astra and auto mode
+claudex --sol              Start with GPT-6.2 Sol
+claudex --terra            Start with GPT-6.1 Terra
+claudex --luna             Start with GPT-6 Luna
+claudex --astraplan        Use Astra for planning and Sol for implementation
 claudex --fable            Start native Claude Code with Fable
 claudex --opus             Start native Claude Code with Opus
 claudex --sonnet           Start native Claude Code with Sonnet
 claudex --haiku            Start native Claude Code with Haiku
 claudex --claude-model ID  Start native Claude Code with an alias or full model ID
-claudex --fableplan "TASK"  Let Fable plan read only, then let Terra implement
+claudex --fableplan "TASK"  Let Fable plan read only, then let Sol implement
 claudex --max-effort       Use Claude Code's maximum reasoning effort
 claudex --ultracode        Enable the session-scoped Ultracode workflow
 claudex --manual           Disable automatic permissions for this launch
@@ -147,7 +150,7 @@ claudex ultrareview ...       Use Claude Ultrareview with the direct Anthropic p
 claudex --claude-chrome    Use the direct Claude profile with Chrome support
 ```
 
-Inside Claudex, `/model solplan` selects Solplan and `/usage-limit` prints the detailed quota report. Existing Claude and Codex skills can be referenced with `/skill-name` or `$skill-name`; see the [skills guide](docs/skills.md) for discovery and collision behavior. Unknown options and supported Claude Code subcommands are passed through unchanged. See the [usage guide](docs/usage.md) for the complete command reference.
+Inside Claudex, `/model astraplan` selects Astraplan (`/model solplan` still works) and `/usage-limit` prints the detailed quota report. Existing Claude and Codex skills can be referenced with `/skill-name` or `$skill-name`; see the [skills guide](docs/skills.md) for discovery and collision behavior. Unknown options and supported Claude Code subcommands are passed through unchanged. See the [usage guide](docs/usage.md) for the complete command reference.
 
 The GPT model picker belongs to a managed Codex backed process. Native Claude
 selectors launch a separate first party Claude process and preserve the caller
@@ -186,7 +189,7 @@ requirements.
 | --- | --- |
 | [Documentation index](docs/README.md) | Find the right guide quickly |
 | [Installation](docs/installation.md) | Requirements, setup, updates, and removal |
-| [Package managers](docs/package-managers.md) | Homebrew and Scoop installation; WinGet submission status |
+| [Package managers](docs/package-managers.md) | Homebrew and Scoop installation and upgrades |
 | [Usage](docs/usage.md) | Commands, model modes, Chrome, and pass through behavior |
 | [Configuration](docs/configuration.md) | Supported environment variables and settings |
 | [Skills](docs/skills.md) | Existing Claude Code and Codex skill discovery, aliases, and compatibility |
@@ -207,7 +210,7 @@ claudex command
     -> native Claude route: removes managed routing and launches the normal
        Claude profile with the requested model
     -> Fableplan route: captures a private native Fable plan, then launches
-       an isolated managed Terra implementer
+       an isolated managed Sol implementer
     -> preserves supported Claude Code commands and options on each route
 ```
 
@@ -217,11 +220,11 @@ The installer downloads a pinned [CLIProxyAPI](https://github.com/router-for-me/
 
 Contributions are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md), which covers local setup, testing, cross platform expectations, pull requests, and the project's no CLA contribution terms. By participating, you agree to the [Code of Conduct](CODE_OF_CONDUCT.md).
 
-- Ask usage questions in [GitHub Discussions](https://github.com/BeamoINT/Claudex/discussions).
-- Report reproducible bugs or propose features with the [issue templates](https://github.com/BeamoINT/Claudex/issues/new/choose).
-- Find approachable work under [`good first issue`](https://github.com/BeamoINT/Claudex/labels/good%20first%20issue) and maintainer supported work under [`help wanted`](https://github.com/BeamoINT/Claudex/labels/help%20wanted).
+- Ask usage questions in [GitHub Discussions](https://github.com/BeamoTech/Claudex/discussions).
+- Report reproducible bugs or propose features with the [issue templates](https://github.com/BeamoTech/Claudex/issues/new/choose).
+- Find approachable work under [`good first issue`](https://github.com/BeamoTech/Claudex/labels/good%20first%20issue) and maintainer supported work under [`help wanted`](https://github.com/BeamoTech/Claudex/labels/help%20wanted).
 - Review the [roadmap](ROADMAP.md) before proposing a large change.
-- Report security vulnerabilities privately through [GitHub Security Advisories](https://github.com/BeamoINT/Claudex/security/advisories/new).
+- Report security vulnerabilities privately through [GitHub Security Advisories](https://github.com/BeamoTech/Claudex/security/advisories/new).
 
 Run the complete local test suite before opening a pull request:
 

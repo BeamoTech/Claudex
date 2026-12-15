@@ -1,3 +1,7 @@
+# Keep this file ASCII only: Windows PowerShell 5.1 reads a file without a
+# byte order mark in the legacy ANSI code page. Build other characters with
+# [char] escapes.
+[CmdletBinding(PositionalBinding = $false)]
 param(
     [switch] $Cached,
     [switch] $Json,
@@ -7,11 +11,56 @@ param(
     [string] $LockToken,
     [switch] $NoColor,
     [switch] $Accounts,
-    [string] $Account
+    [string] $Account,
+    # The launcher forwards `claudex --usage-limit` arguments unchanged, so
+    # accept the same GNU style options as the Unix helper. Without this,
+    # PowerShell bound `--json` positionally to -LockToken.
+    [Parameter(ValueFromRemainingArguments = $true)] [string[]] $CommandLineArguments
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
+
+function Write-UsageHelp {
+    Write-Output 'Usage: claudex --usage-limit [--cached|--json|--refresh|--accounts|--account SELECTOR]'
+}
+
+# claudex.ps1 splats `$usageArguments`, which PowerShell collapses to $null
+# when no options follow --usage-limit; splatting $null forwards one null
+# argument. Ignore empty entries rather than reporting them as unknown.
+$commandLine = @($CommandLineArguments | Where-Object { -not [string]::IsNullOrEmpty($_) })
+for ($argumentIndex = 0; $argumentIndex -lt $commandLine.Count; $argumentIndex++) {
+    $argument = [string] $commandLine[$argumentIndex]
+    switch -CaseSensitive ($argument) {
+        '--cached' { $Cached = $true; continue }
+        '--refresh' { $Cached = $false; $Statusline = $false; continue }
+        '--json' { $Json = $true; continue }
+        '--statusline' { $Statusline = $true; continue }
+        '--refresh-cache' { $RefreshCache = $true; $Cached = $false; continue }
+        '--lock-held' { $LockHeld = $true; continue }
+        '--no-color' { continue }
+        '--accounts' { $Accounts = $true; continue }
+        { $_ -in @('--lock-token', '--account') } {
+            if ($argumentIndex + 1 -ge $commandLine.Count) {
+                if ($argument -eq '--account') { [Console]::Error.WriteLine('usage-limit: --account requires a number, email, filename, or auto.') }
+                else { [Console]::Error.WriteLine('usage-limit: --lock-token requires a generation token.') }
+                exit 2
+            }
+            $argumentIndex++
+            if ($argument -eq '--account') { $Account = [string] $commandLine[$argumentIndex] }
+            else { $LockToken = [string] $commandLine[$argumentIndex] }
+            continue
+        }
+        { $_ -in @('--help', '-h') } { Write-UsageHelp; exit 0 }
+        default {
+            [Console]::Error.WriteLine("usage-limit: unknown argument: $argument")
+            [Console]::Error.WriteLine('Usage: claudex --usage-limit [--cached|--json|--refresh|--accounts|--account SELECTOR]')
+            exit 2
+        }
+    }
+}
+$warningSign = [string] [char] 0x26A0
+$middleDot = [string] [char] 0x00B7
 $utf8 = New-Object Text.UTF8Encoding($false)
 $configDir = if ($env:CLAUDEX_CONFIG_DIR) { $env:CLAUDEX_CONFIG_DIR } else { Join-Path $env:USERPROFILE '.config\claudex' }
 $cacheDir = Join-Path $configDir 'usage-cache'
@@ -65,6 +114,25 @@ function Assert-SafeUsageUrl {
     }
 }
 
+function Test-PrivatePathSecurity([string] $Path, [Security.Principal.SecurityIdentifier] $Owner, [Security.AccessControl.InheritanceFlags] $Inheritance) {
+    try { $acl = Get-Acl -LiteralPath $Path } catch { return $false }
+    if (-not $acl.AreAccessRulesProtected) { return $false }
+    if (-not $Owner.Equals($acl.GetOwner([Security.Principal.SecurityIdentifier]))) { return $false }
+    $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+    if ($rules.Count -ne 3) { return $false }
+    $expected = @{ $Owner.Value = $false; 'S-1-5-18' = $false; 'S-1-5-32-544' = $false }
+    foreach ($rule in $rules) {
+        $sid = $rule.IdentityReference.Value
+        if (-not $expected.ContainsKey($sid) -or $expected[$sid] -or $rule.IsInherited -or
+            $rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow -or
+            $rule.FileSystemRights -ne [Security.AccessControl.FileSystemRights]::FullControl -or
+            $rule.InheritanceFlags -ne $Inheritance -or
+            $rule.PropagationFlags -ne [Security.AccessControl.PropagationFlags]::None) { return $false }
+        $expected[$sid] = $true
+    }
+    return $true
+}
+
 function Protect-PrivatePath([string] $Path, [bool] $Directory) {
     if (-not $isWindowsPlatform) { return }
     $currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
@@ -85,7 +153,64 @@ function Protect-PrivatePath([string] $Path, [bool] $Directory) {
         )
         [void] $security.AddAccessRule($rule)
     }
-    Set-Acl -LiteralPath $Path -AclObject $security
+    # Set-Acl and .NET's SetAccessControl request more than the owner and DACL:
+    # once a path already has a protected DACL, which this function creates,
+    # they fail with SeSecurityPrivilege for a non elevated user. Leave an
+    # already private path untouched, and otherwise apply only the owner and
+    # protected DACL with one Win32 call.
+    $resolvedPath = (Get-Item -LiteralPath $Path -Force).FullName
+    if (Test-PrivatePathSecurity $resolvedPath $currentSid $inheritance) { return }
+    if (-not ('Claudex.PrivateAcl' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+
+namespace Claudex
+{
+    public static class PrivateAcl
+    {
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string sddl, uint revision, out IntPtr descriptor, out uint size);
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool GetSecurityDescriptorOwner(IntPtr descriptor, out IntPtr owner, out bool defaulted);
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool GetSecurityDescriptorDacl(IntPtr descriptor, out bool present, out IntPtr dacl, out bool defaulted);
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+        private static extern uint SetNamedSecurityInfoW(string name, int objectType, uint information, IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl);
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr LocalFree(IntPtr memory);
+
+        public static void Apply(string path, string sddl)
+        {
+            IntPtr descriptor;
+            uint size;
+            if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, out descriptor, out size)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            try
+            {
+                IntPtr owner;
+                IntPtr dacl;
+                bool defaulted;
+                bool present;
+                if (!GetSecurityDescriptorOwner(descriptor, out owner, out defaulted) || owner == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+                if (!GetSecurityDescriptorDacl(descriptor, out present, out dacl, out defaulted) || !present || dacl == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+                const uint OwnerSecurityInformation = 0x1;
+                const uint DaclSecurityInformation = 0x4;
+                const uint ProtectedDaclSecurityInformation = 0x80000000;
+                uint status = SetNamedSecurityInfoW(path, 1, OwnerSecurityInformation | DaclSecurityInformation | ProtectedDaclSecurityInformation, owner, IntPtr.Zero, dacl, IntPtr.Zero);
+                if (status != 0) throw new Win32Exception((int) status);
+            }
+            finally
+            {
+                LocalFree(descriptor);
+            }
+        }
+    }
+}
+'@
+    }
+    $sections = [Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Access
+    [Claudex.PrivateAcl]::Apply($resolvedPath, $security.GetSecurityDescriptorSddlForm($sections))
 }
 
 function Get-Property($Object, [string] $Name, $Default = $null) {
@@ -298,6 +423,12 @@ function Recover-RefreshLockBarriers {
         $nonce = Get-RefreshLockField $owner 'nonce'; $generation = Get-RefreshGenerationNonce $barrier
         $legacy = Get-LegacyRefreshOwnerRecord $barrier
         $age = Get-RefreshLockAgeSeconds $barrier
+        # A live owner releasing its own generation renames it to a release
+        # barrier and then deletes or restores it itself. Restoring it here,
+        # even after a stall, would race that cleanup and could leave the lock
+        # behind the exiting owner, so only the owner resolves it while alive.
+        if ($info.Name.StartsWith('refresh.lock.quarantine.release.', [StringComparison]::Ordinal) -and
+            $nonce -and (Test-RefreshOwnerCurrent $owner)) { continue }
         if ($nonce -and (Test-RefreshOwnerCurrent $owner)) {
             if (-not (Test-Path -LiteralPath $refreshLock)) { try { Move-Item -LiteralPath $barrier -Destination $refreshLock -ErrorAction Stop } catch { } }
         } elseif ($legacy -and (Test-LegacyRefreshOwnerCurrent $legacy)) {
@@ -311,12 +442,19 @@ function Recover-RefreshLockBarriers {
     }
 }
 
-function Remove-OwnedRefreshGeneration([string] $ExpectedNonce) {
+function Remove-OwnedRefreshGeneration([string] $ExpectedNonce, [string] $Purpose = '') {
     if ([string]::IsNullOrWhiteSpace($ExpectedNonce)) { return $false }
     $currentGeneration = Get-RefreshGenerationNonce
     $currentOwner = Get-RefreshLockField $refreshOwnerFile 'nonce'
     if ($currentGeneration -ne $ExpectedNonce -and $currentOwner -ne $ExpectedNonce) { return $false }
-    $quarantine = $refreshLock + '.quarantine.' + $PID + '.' + [guid]::NewGuid().ToString('N')
+    if ($Purpose -eq 'release') {
+        # Renaming keeps the directory time, so refresh it first: if this
+        # owner dies mid release, contenders age the barrier from now.
+        try { [IO.Directory]::SetLastWriteTimeUtc($refreshLock, [DateTime]::UtcNow) } catch { }
+        $quarantine = $refreshLock + '.quarantine.release.' + $PID + '.' + [guid]::NewGuid().ToString('N')
+    } else {
+        $quarantine = $refreshLock + '.quarantine.' + $PID + '.' + [guid]::NewGuid().ToString('N')
+    }
     Invoke-RefreshLockTestPause 'BEFORE_RENAME'
     try { Move-Item -LiteralPath $refreshLock -Destination $quarantine -ErrorAction Stop } catch { return $false }
     Invoke-RefreshLockTestPause 'AFTER_RENAME'
@@ -510,10 +648,15 @@ function Get-CodexAuthFiles {
         try {
             $candidate = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json
             if ((Get-Property $candidate 'type' '') -eq 'codex' -and (Get-Property $candidate 'access_token' '')) {
-                $refreshText = [string] (Get-Property $candidate 'last_refresh' '')
+                $refreshValue = Get-Property $candidate 'last_refresh' ''
+                $refreshText = [string] $refreshValue
                 $refreshTicks = 0L
                 $parsedRefresh = [DateTimeOffset]::MinValue
-                if ([DateTimeOffset]::TryParse(
+                if ($refreshValue -is [DateTime]) {
+                    # PowerShell 7 already parsed the ISO 8601 text, keeping
+                    # its offset in the DateTime kind.
+                    $refreshTicks = $refreshValue.ToUniversalTime().Ticks
+                } elseif ([DateTimeOffset]::TryParse(
                     $refreshText,
                     [Globalization.CultureInfo]::InvariantCulture,
                     [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal,
@@ -581,49 +724,73 @@ function Select-CodexAccount([string] $Selector) {
     Write-Output "Selected Codex usage account: $([string] (Get-Property $selected.Data 'email' 'unknown account'))"
 }
 
-function Convert-Window($Window) {
+function ConvertTo-UsedPercent($Value) {
+    # A missing percentage stays unknown; inventing 0 would show a full
+    # allowance that the server never reported.
+    if ($null -eq $Value -or $Value -is [bool]) { return $null }
+    if ($Value -is [string]) {
+        $parsed = 0.0
+        if ([double]::TryParse($Value, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref] $parsed)) { return $parsed }
+        return $null
+    }
+    if ($Value -is [ValueType]) { try { return [double] $Value } catch { return $null } }
+    return $null
+}
+
+function Convert-Window($Window, [switch] $AppServer) {
     if ($null -eq $Window) { return $null }
+    if ($AppServer) {
+        # Like Unix, drop an app-server window without a positive numeric
+        # duration instead of rejecting the whole snapshot: it cannot be labeled.
+        $durationValue = Get-Property $Window 'windowDurationMins' $null
+        if ($null -eq $durationValue -or $durationValue -is [string] -or $durationValue -is [bool] -or $durationValue -isnot [ValueType]) { return $null }
+        if ([double] $durationValue -le 0) { return $null }
+    }
     $windowMinutes = [double] (Get-Property $Window 'windowDurationMins' 0)
     return [ordered]@{
-        used_percent = [double] (Get-Property $Window 'used_percent' (Get-Property $Window 'usedPercent' ([double]::NaN)))
+        used_percent = ConvertTo-UsedPercent (Get-Property $Window 'used_percent' (Get-Property $Window 'usedPercent' $null))
         limit_window_seconds = [long] (Get-Property $Window 'limit_window_seconds' ($windowMinutes * 60))
         reset_after_seconds = [long] (Get-Property $Window 'reset_after_seconds' 0)
         reset_at = [long] (Get-Property $Window 'reset_at' (Get-Property $Window 'resetsAt' 0))
     }
 }
 
-function Convert-Limit($Limit) {
+function Convert-Limit($Limit, [switch] $AppServer) {
     if ($null -eq $Limit) { return $null }
     return [ordered]@{
         allowed = [bool] (Get-Property $Limit 'allowed' $true)
         limit_reached = [bool] (Get-Property $Limit 'limit_reached' $false)
-        primary_window = Convert-Window (Get-Property $Limit 'primary_window' (Get-Property $Limit 'primary' $null))
-        secondary_window = Convert-Window (Get-Property $Limit 'secondary_window' (Get-Property $Limit 'secondary' $null))
+        primary_window = Convert-Window (Get-Property $Limit 'primary_window' (Get-Property $Limit 'primary' $null)) -AppServer:$AppServer
+        secondary_window = Convert-Window (Get-Property $Limit 'secondary_window' (Get-Property $Limit 'secondary' $null)) -AppServer:$AppServer
     }
 }
 
 function Test-UsageWindow($Window) {
     if ($null -eq $Window) { return $false }
     try {
-        $used = [double] (Get-Property $Window 'used_percent' ([double]::NaN))
+        $usedValue = Get-Property $Window 'used_percent' $null
         $duration = [long] (Get-Property $Window 'limit_window_seconds' 0)
-        return -not [double]::IsNaN($used) -and -not [double]::IsInfinity($used) -and
-            $used -ge 0 -and $used -le 100 -and $duration -gt 0
+        if ($duration -le 0) { return $false }
+        if ($null -eq $usedValue) { return $true }
+        $used = [double] $usedValue
+        return -not [double]::IsNaN($used) -and -not [double]::IsInfinity($used) -and $used -ge 0 -and $used -le 100
     } catch { return $false }
 }
 
-function Test-UsageLimit($Limit) {
-    if ($null -eq $Limit) { return $false }
-    $primary = Get-Property $Limit 'primary_window' $null
-    $secondary = Get-Property $Limit 'secondary_window' $null
-    if ($null -eq $primary -and $null -eq $secondary) { return $false }
-    if ($null -ne $primary -and -not (Test-UsageWindow $primary)) { return $false }
-    if ($null -ne $secondary -and -not (Test-UsageWindow $secondary)) { return $false }
-    return $true
+# The main Codex limit needs at least one window with a known percentage.
+# Code review and additional limits may report no windows at all.
+function Test-UsageLimit($Limit, [switch] $RequireKnownWindow) {
+    if ($null -eq $Limit) { return -not $RequireKnownWindow }
+    $windows = @(@((Get-Property $Limit 'primary_window' $null), (Get-Property $Limit 'secondary_window' $null)) | Where-Object { $null -ne $_ })
+    foreach ($window in $windows) { if (-not (Test-UsageWindow $window)) { return $false } }
+    if (-not $RequireKnownWindow) { return $true }
+    return @($windows | Where-Object { $null -ne (Get-Property $_ 'used_percent' $null) }).Count -gt 0
 }
 
 function Get-RemainingPercent($Window) {
-    $remaining = 100 - [math]::Floor([double] $Window.used_percent)
+    $used = Get-Property $Window 'used_percent' $null
+    if ($null -eq $used) { return $null }
+    $remaining = 100 - [math]::Floor([double] $used)
     return [int] [math]::Max(0, [math]::Min(100, $remaining))
 }
 
@@ -654,8 +821,10 @@ function Get-CompactSummary($Snapshot) {
             $window = Get-Property $limit $windowName $null
             if ($window) {
                 $remaining = Get-RemainingPercent $window
+                $label = Get-ShortWindowLabel ([long] $window.limit_window_seconds)
+                if ($null -eq $remaining) { $parts.Add("$label unknown"); continue }
                 $remainingValues.Add($remaining)
-                $parts.Add("$(Get-ShortWindowLabel ([long] $window.limit_window_seconds)) $remaining% left")
+                $parts.Add("$label $remaining% left")
             }
         }
     }
@@ -672,9 +841,14 @@ function Get-CompactSummary($Snapshot) {
             $window = Get-Property $entry.Limit $windowName $null
             if (-not $window) { continue }
             $remaining = Get-RemainingPercent $window
+            $label = Get-ShortWindowLabel ([long] $window.limit_window_seconds)
+            if ($null -eq $remaining) {
+                if ($reached) { $parts.Add("$($entry.Name) $label unknown") }
+                continue
+            }
             $remainingValues.Add($remaining)
             if ($reached -or ($alertPercent -gt 0 -and $remaining -le $alertPercent)) {
-                $parts.Add("$($entry.Name) $(Get-ShortWindowLabel ([long] $window.limit_window_seconds)) $remaining% left")
+                $parts.Add("$($entry.Name) $label $remaining% left")
             }
         }
     }
@@ -682,8 +856,9 @@ function Get-CompactSummary($Snapshot) {
         ($otherLimits | Where-Object { $_.Limit -and [bool] (Get-Property $_.Limit 'limit_reached' $false) } | Select-Object -First 1) -or
         (Get-Property $Snapshot 'rate_limit_reached_type' $null)
     if ($parts.Count -gt 0) {
-        $prefix = if ($anyReached -or ($alertPercent -gt 0 -and ($remainingValues | Measure-Object -Minimum).Minimum -le $alertPercent)) { '⚠ Codex ' } else { 'Codex ' }
-        return $prefix + ($parts -join ' · ')
+        $belowAlert = $alertPercent -gt 0 -and $remainingValues.Count -gt 0 -and ($remainingValues | Measure-Object -Minimum).Minimum -le $alertPercent
+        $prefix = if ($anyReached -or $belowAlert) { "$warningSign Codex " } else { 'Codex ' }
+        return $prefix + ($parts -join " $middleDot ")
     }
     if ($anyReached) { return 'Codex limit reached' }
     return ''
@@ -866,6 +1041,10 @@ function Get-AppServerUsageResponse {
 function Refresh-UsageCache {
     [IO.Directory]::CreateDirectory($cacheDir) | Out-Null
     if ($usageSource -ne 'app-server') { Assert-SafeUsageUrl }
+    # The refresh lock is held, so no other refresh owns a curl config here; a
+    # leftover one belongs to a refresh that was killed outright.
+    Get-ChildItem -LiteralPath $cacheDir -File -Force -Filter '.curl.tmp.*' -ErrorAction SilentlyContinue |
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
     $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     $generationAtStart = Get-UsageGeneration
     $authBindingAtStart = Get-UsageAuthBinding
@@ -881,7 +1060,7 @@ function Refresh-UsageCache {
         try {
             $response = Get-WebUsageResponse
             $candidateLimit = Convert-Limit (Get-Property $response 'rate_limit' $null)
-            if (-not (Test-UsageLimit $candidateLimit)) {
+            if (-not (Test-UsageLimit $candidateLimit -RequireKnownWindow)) {
                 throw 'OpenAI returned no recognized Codex rate-limit window.'
             }
             $source = 'web'
@@ -892,7 +1071,7 @@ function Refresh-UsageCache {
     $additional = @()
     if ($source -eq 'app-server') {
         $mainSource = Get-Property $response 'rateLimits' $null
-        $rateLimit = Convert-Limit $mainSource
+        $rateLimit = Convert-Limit $mainSource -AppServer
         $limitsById = Get-Property $response 'rateLimitsByLimitId' $null
         if ($limitsById) {
             foreach ($property in $limitsById.PSObject.Properties) {
@@ -901,7 +1080,7 @@ function Refresh-UsageCache {
                 $additional += [ordered]@{
                     limit_name = [string] (Get-Property $entry 'limitName' $property.Name)
                     metered_feature = Get-Property $entry 'limitId' $property.Name
-                    rate_limit = Convert-Limit $entry
+                    rate_limit = Convert-Limit $entry -AppServer
                 }
             }
         }
@@ -943,7 +1122,7 @@ function Refresh-UsageCache {
         $reachedType = Get-Property $response 'rate_limit_reached_type' $null
         $resetCredits = Get-Property (Get-Property $response 'rate_limit_reset_credits' $null) 'available_count' 0
     }
-    if (-not (Test-UsageLimit $rateLimit)) {
+    if (-not (Test-UsageLimit $rateLimit -RequireKnownWindow)) {
         throw 'OpenAI returned no Codex rate-limit window.'
     }
     if ($codeReviewLimit -and -not (Test-UsageLimit $codeReviewLimit)) { throw 'OpenAI returned an invalid code-review rate-limit window.' }
@@ -988,9 +1167,12 @@ function Write-LimitRows([string] $Name, $Limit) {
     foreach ($windowName in @('primary_window', 'secondary_window')) {
         $window = Get-Property $Limit $windowName $null
         if ($null -eq $window) { continue }
+        $reset = if ([long] $window.reset_at -gt 0) { " $middleDot resets $(Format-Epoch ([long] $window.reset_at))" } else { '' }
+        $label = Get-LongWindowLabel ([long] $window.limit_window_seconds)
+        $remaining = Get-RemainingPercent $window
+        if ($null -eq $remaining) { Write-Output "${Name} ${label}: usage unknown$reset"; continue }
         $used = [int] [math]::Floor([double] $window.used_percent)
-        $reset = if ([long] $window.reset_at -gt 0) { " · resets $(Format-Epoch ([long] $window.reset_at))" } else { '' }
-        Write-Output "$Name $(Get-LongWindowLabel ([long] $window.limit_window_seconds)): $(Get-RemainingPercent $window)% remaining ($used% used)$reset"
+        Write-Output "${Name} ${label}: $remaining% remaining ($used% used)$reset"
     }
 }
 
@@ -1010,7 +1192,7 @@ function Write-Detail($Snapshot) {
         if ($limitForAlert) {
             foreach ($windowName in @('primary_window', 'secondary_window')) {
                 $window = Get-Property $limitForAlert $windowName $null
-                if ($window) { $remainingValues += Get-RemainingPercent $window }
+                if ($window -and $null -ne (Get-RemainingPercent $window)) { $remainingValues += Get-RemainingPercent $window }
             }
         }
     }
@@ -1045,8 +1227,17 @@ try {
     $refreshFailed = $true
     if ($RefreshCache) { [Console]::Error.WriteLine("usage-limit: $($_.Exception.Message)") }
 } finally {
-    if ($ownsRefreshLock -and (Test-Path -LiteralPath $refreshLock -PathType Container)) {
-        if ($ownedRefreshToken) { [void] (Remove-OwnedRefreshGeneration $ownedRefreshToken) }
+    if ($ownsRefreshLock -and $ownedRefreshToken -and (Test-Path -LiteralPath $refreshLock -PathType Container)) {
+        foreach ($releaseAttempt in 1..50) {
+            if (Remove-OwnedRefreshGeneration $ownedRefreshToken 'release') { break }
+            # A contender from an older release can still restore this live
+            # owner's release barrier as the canonical lock. Release again only
+            # while the canonical generation is still exactly this one.
+            $currentReleaseNonce = Get-RefreshGenerationNonce
+            if (-not $currentReleaseNonce) { $currentReleaseNonce = Get-RefreshLockField $refreshOwnerFile 'nonce' }
+            if ($currentReleaseNonce -ne $ownedRefreshToken) { break }
+            Start-Sleep -Milliseconds 20
+        }
     }
     if ($env:CLAUDEX_TEST_MODE -eq '1' -and $env:CLAUDEX_TEST_USAGE_REFRESH_EXIT_FILE) {
         [IO.File]::WriteAllText($env:CLAUDEX_TEST_USAGE_REFRESH_EXIT_FILE, "exited`n", $utf8)

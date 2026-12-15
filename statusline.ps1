@@ -16,7 +16,7 @@ $displayName = ''
 $effort = ''
 $contextPercent = $null
 $sessionId = ''
-$totalInputTokens = 0
+$currentContextTokens = 0
 $contextWindowSize = 0
 $inputColumns = 0
 $sessionPersistenceEnabled = $env:CLAUDEX_NO_SESSION_PERSISTENCE -ne '1'
@@ -97,8 +97,16 @@ if ($data) {
     }
     if ($null -ne $data.PSObject.Properties['session_id']) { $sessionId = [string] $data.session_id }
     if ($null -ne $data.PSObject.Properties['context_window'] -and $data.context_window) {
-        if ($null -ne $data.context_window.PSObject.Properties['total_input_tokens'] -and $null -ne $data.context_window.total_input_tokens) {
-            $totalInputTokens = [long] $data.context_window.total_input_tokens
+        # The current request occupancy, matching how Claude Code computes
+        # used_percentage. total_input_tokens is a cumulative session total.
+        $currentUsage = if ($null -ne $data.context_window.PSObject.Properties['current_usage']) { $data.context_window.current_usage } else { $null }
+        if ($currentUsage -is [Management.Automation.PSCustomObject]) {
+            foreach ($name in @('input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens')) {
+                $property = $currentUsage.PSObject.Properties[$name]
+                if ($null -eq $property -or $null -eq $property.Value -or $property.Value -is [string] -or $property.Value -is [bool]) { continue }
+                try { $tokens = [double] $property.Value } catch { continue }
+                if ($tokens -ge 0) { $currentContextTokens += [long] [math]::Floor($tokens) }
+            }
         }
         if ($null -ne $data.context_window.PSObject.Properties['context_window_size'] -and $null -ne $data.context_window.context_window_size) {
             $contextWindowSize = [long] $data.context_window.context_window_size
@@ -108,8 +116,8 @@ if ($data) {
 }
 
 if (-not $contextPercent -or $contextPercent -eq '0') {
-    if ($totalInputTokens -gt 0 -and $contextWindowSize -gt 0) {
-        $computed = [math]::Floor(($totalInputTokens * 100.0) / $contextWindowSize)
+    if ($currentContextTokens -gt 0 -and $contextWindowSize -gt 0) {
+        $computed = [math]::Floor(($currentContextTokens * 100.0) / $contextWindowSize)
         $contextPercent = if ($computed -gt 0) { [string] $computed } else { '<1' }
     } else {
         $contextPercent = $null
@@ -208,19 +216,23 @@ if ($usageDisplay -ne 'off' -and (Test-Path -LiteralPath $usageHelper -PathType 
 $usageSummary = ConvertTo-TerminalSafeText $usageSummary
 
 $modelName = switch -Wildcard ($modelId) {
+    'gpt-6.3-astra' { 'GPT-6.3 Astra'; break }
+    'gpt-6.2-sol' { 'GPT-6.2 Sol'; break }
+    'gpt-6.1-terra' { 'GPT-6.1 Terra'; break }
+    'gpt-6-luna' { 'GPT-6 Luna'; break }
     'gpt-5.6-sol' { 'GPT-5.6 Sol'; break }
     'gpt-5.6-terra' { 'GPT-5.6 Terra'; break }
     'gpt-5.6-luna' { 'GPT-5.6 Luna'; break }
-    'claude-fable-*' { 'GPT-5.6 Sol'; break }
-    'claude-opus-*' { 'GPT-5.6 Sol'; break }
-    'claude-sonnet-*' { 'GPT-5.6 Terra'; break }
-    'claude-haiku-*' { 'GPT-5.6 Luna'; break }
+    'claude-fable-*' { 'GPT-6.3 Astra'; break }
+    'claude-opus-*' { 'GPT-6.3 Astra'; break }
+    'claude-sonnet-*' { 'GPT-6.2 Sol'; break }
+    'claude-haiku-*' { 'GPT-6 Luna'; break }
     default {
         switch -Wildcard ($displayName) {
-            '*Fable*' { 'GPT-5.6 Sol'; break }
-            '*Opus*' { 'GPT-5.6 Sol'; break }
-            '*Sonnet*' { 'GPT-5.6 Terra'; break }
-            '*Haiku*' { 'GPT-5.6 Luna'; break }
+            '*Fable*' { 'GPT-6.3 Astra'; break }
+            '*Opus*' { 'GPT-6.3 Astra'; break }
+            '*Sonnet*' { 'GPT-6.2 Sol'; break }
+            '*Haiku*' { 'GPT-6 Luna'; break }
             default { if ($modelId) { $modelId } elseif ($displayName) { $displayName } else { 'Unknown model' } }
         }
     }
@@ -235,7 +247,9 @@ if (-not $selectedModelMode) {
         } catch { }
     }
 }
-if ($selectedModelMode -eq 'solplan') { $modelName = 'GPT-5.6 Solplan' }
+# The plan route alternates between Astra and Sol. After a mid-session /model
+# switch to another model, show that model instead of a stale plan label.
+if ($selectedModelMode -eq 'solplan' -and $modelName -in @('GPT-6.3 Astra', 'GPT-6.2 Sol')) { $modelName = 'GPT-6.3 Astraplan' }
 $modelName = ConvertTo-TerminalSafeLabel $modelName
 
 $statuslineColumns = 0

@@ -25,12 +25,12 @@ assert(source.includes('$previousConfigEnvironment[$name] = [Environment]::GetEn
   'config import does not capture prior caller state');
 
 for (const [start, end, label] of [
-  ["if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -eq 'self-update')", "if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -in @('--login'", 'explicit self-update'],
-  ["if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -in @('--login'", '$earlyRuntimeBypass =', 'authentication'],
-  ["if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -eq 'skills')", '$stateFile =', 'skills'],
+  ["if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -ceq 'self-update')", "if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -cin @('--login'", 'explicit self-update'],
+  ["if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -cin @('--login'", '$earlyRuntimeBypass =', 'authentication'],
+  ["if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -ceq 'skills')", '$stateFile =', 'skills'],
   ['function Start-ClaudeUpdateCheck', 'function Start-ClaudexUpdateCheck', 'native Claude update'],
   ['function Start-ClaudexUpdateCheck', 'function Model-Name', 'Claudex update'],
-  ["if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -eq '--usage-limit')", '$startModel =', 'usage/account'],
+  ["if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -ceq '--usage-limit')", '$startModel =', 'usage/account'],
 ]) {
   const route = section(start, end);
   assert(route.includes('Invoke-WithoutPrivateManagedEnvironment'), `${label} route bypasses the private environment boundary`);

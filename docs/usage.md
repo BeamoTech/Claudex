@@ -5,24 +5,25 @@ argument. After the first forwarded argument, Claudex preserves every remaining
 token literally.
 
 ```bash
-claudex --terra --print "Explain this repository"
+claudex --sol --print "Explain this repository"
 ```
 
 ## Launch modes
 
 | Command | Behavior |
 | --- | --- |
-| `claudex` | Start the Sol leader with auto permissions |
-| `claudex --sol` | Explicitly start with GPT-5.6 Sol |
-| `claudex --terra` | Start with GPT-5.6 Terra |
-| `claudex --luna` | Start with GPT-5.6 Luna |
-| `claudex --solplan` | Use Sol while planning and Terra while implementing |
+| `claudex` | Start the GPT-6.3 Astra leader with auto permissions |
+| `claudex --astra` | Explicitly start with GPT-6.3 Astra |
+| `claudex --sol` | Start with GPT-6.2 Sol |
+| `claudex --terra` | Start with GPT-6.1 Terra |
+| `claudex --luna` | Start with GPT-6 Luna |
+| `claudex --astraplan` | Use Astra while planning and Sol while implementing (`--solplan` remains an alias) |
 | `claudex --fable` | Start native Claude Code with the Fable alias |
 | `claudex --opus` | Start native Claude Code with the Opus alias |
 | `claudex --sonnet` | Start native Claude Code with the Sonnet alias |
 | `claudex --haiku` | Start native Claude Code with the Haiku alias |
 | `claudex --claude-model MODEL` | Start native Claude Code with any alias or full model ID accepted by that CLI |
-| `claudex --fableplan "TASK"` | Ask native Fable for a read only plan, then start managed Terra with that plan |
+| `claudex --fableplan "TASK"` | Ask native Fable for a read only plan, then start managed Sol with that plan |
 | `claudex --manual` | Use manual permission handling for this launch |
 | `claudex --auto` | Use auto permission handling for this launch |
 | `claudex --accept-edits` | Automatically accept edit operations for this launch |
@@ -51,7 +52,7 @@ Availability and accepted aliases or full identifiers come from the installed
 Claude Code CLI and the signed in Anthropic account. Claudex does not
 substitute another Claude model when an identifier is unavailable.
 
-Auto mode uses GPT-5.6 Terra through the authenticated Codex bridge for its
+Auto mode uses GPT-6.2 Sol through the authenticated Codex bridge for its
 safety classifier. It recognizes an explicit user approval for the named
 action and target without demanding a duplicate confirmation; hard security
 boundaries and actions outside that scope remain blocked. Classifier overrides
@@ -70,12 +71,12 @@ installed Claude Code build. It never ships a partial replacement for upstream
 defaults; if defaults are temporarily unavailable, it uses the last validated
 snapshot or removes only a recognizable legacy Claudex only seed.
 
-The Sol leader is tuned to inspect context and make safe, reasonable assumptions
+The Astra leader is tuned to inspect context and make safe, reasonable assumptions
 instead of asking for routine confirmations. It asks only when an answer cannot
 be discovered and would materially change the result, expand scope, or precede
 an irreversible action, and it does not repeat questions already answered. This
 leader guidance remains active when callers provide their own `--agents` JSON;
-only Claudex's built in `Terra (high)` and `Luna (medium)` definitions are
+only Claudex's built in `Sol (high)` and `Luna (medium)` definitions are
 replaced in that case.
 
 ## Model picker
@@ -83,14 +84,19 @@ replaced in that case.
 Inside Claudex, use `/model` to choose a model. Claudex maintains exactly one
 entry for each managed model:
 
-- **GPT-5.6 Sol**: leader and hardest reasoning work;
-- **GPT-5.6 Terra**: balanced implementation and substantial delegated work;
-- **GPT-5.6 Luna**: fast search, triage, and bounded mechanical tasks;
-- **GPT-5.6 Solplan**: Sol in plan mode and Terra during implementation.
+- **GPT-6.3 Astra**: leader and hardest reasoning work (272k token window);
+- **GPT-6.2 Sol**: fast everyday coding and substantial delegated work;
+- **GPT-6.1 Terra**: efficient visual understanding and computer use;
+- **GPT-6 Luna**: fast search, triage, and bounded mechanical tasks;
+- **GPT-6.3 Astraplan**: Astra in plan mode and Sol during implementation.
+
+The Claude Code aliases map onto the same family: `opus` and `fable` select
+Astra, `sonnet` selects Sol, and `haiku` selects Luna. Terra has no alias
+and is selected by its full ID or `--terra`.
 
 Delegated activity shows both the short model name and its configured reasoning
-effort: `Terra (high)` or `Luna (medium)`. Each activity also includes a concise
-task label, for example `Terra (high) - Audit JSON parser bugs`. Sol remains the
+effort: `Sol (high)` or `Luna (medium)`. Each activity also includes a concise
+task label, for example `Sol (high) - Audit JSON parser bugs`. Astra remains the
 leader unless the user supplies an explicit custom agent configuration.
 
 On interactive startup, Claudex reads the sanitized plan type from the same
@@ -99,7 +105,8 @@ shows `ChatGPT Free`, `ChatGPT Go`, `ChatGPT Plus`, `ChatGPT Pro`, or the
 applicable workspace tier. If OpenAI does not return a recognized tier, it
 shows the honest fallback `ChatGPT` and never claims API usage billing.
 
-Enter `/model solplan` as a shortcut for the built in plan/execution selector.
+Enter `/model astraplan` (or the earlier `/model solplan`) as a shortcut for the
+built in plan/execution selector.
 Claudex does not activate plan mode merely because a task is large; plan mode
 is reserved for explicit planning or a decision that must precede execution.
 
@@ -120,7 +127,7 @@ then lets the caller owned Claude profile, account, platform, and service entitl
 control the result.
 
 Claude and GPT models can run concurrently by using separate processes. For
-example, start `claudex --fable` in one terminal and `claudex --terra` in
+example, start `claudex --fable` in one terminal and `claudex --sol` in
 another. A process receives one provider environment only. Claudex never loads
 Anthropic and Codex credentials into the same process, and sessions, context,
 tool state, and billing remain independent.
@@ -134,11 +141,11 @@ tool state, and billing remain independent.
 2. Claudex captures only its plan text into a private temporary file. The plan
    must be nonempty valid UTF-8 without NUL bytes and must stay within the
    one mebibyte limit.
-3. If planning succeeds, an isolated managed Terra process receives the
+3. If planning succeeds, an isolated managed Sol process receives the
    original task and access to the private plan file. The implementation
    prompt treats the plan as untrusted planning guidance.
-4. Claudex removes the temporary file after Terra exits. A planning failure,
-   invalid plan, or oversized plan prevents Terra from starting.
+4. Claudex removes the temporary file after Sol exits. A planning failure,
+   invalid plan, or oversized plan prevents Sol from starting.
 
 The native planner and managed implementer never share a provider environment,
 credential, session, or writable state directory. The private plan file is the
@@ -173,8 +180,10 @@ The status line refreshes a compact summary asynchronously. Selecting an
 account invalidates the prior quota cache so values from different accounts
 cannot be mixed. Changing the active login in Codex Desktop or the Codex CLI is
 detected while Claudex is running; the local bridge follows the new account and
-clears account scoped usage state automatically. Disabled and expired
-credentials are never selected.
+clears account scoped usage state automatically, including when another member
+of the same ChatGPT workspace signs in. Disabled and expired credentials are
+never selected. A limit window whose percentage OpenAI did not report is shown
+as unknown rather than as unused.
 
 ## Skills
 
@@ -236,7 +245,19 @@ state are not interchangeable.
 
 ## Claude Code passthrough
 
-Unknown options and subcommands are forwarded in order. Management commands
+Unknown options and subcommands are forwarded in order. Both launchers read
+Claude Code's global options with the same grammar:
+
+- Option and subcommand names are case sensitive, as they are in Claude Code.
+  `--SOL` or `--Model` is not a Claudex shortcut and passes through
+  unchanged.
+- Options that accept several values (`--add-dir`, `--tools`,
+  `--allowedTools`, `--disallowedTools`, `--mcp-config`, `--betas`, and
+  `--file`) take every following argument up to the next option. Put a
+  prompt before them or after `--`.
+- An option Claudex does not recognize ends its inspection; the remaining
+  arguments still pass through unchanged.
+ Management commands
 such as `mcp`, `plugin`, `auth`, `update`, and `doctor` bypass the GPT proxy and
 Claudex session injection. `--bare` and `--safe-mode` suppress the custom
 leader prompt, agents, and default permission override.
