@@ -83,7 +83,7 @@ compatibility check that `claudex --doctor` runs, so setup after an upgrade
 never starts the service.
 
 On Windows the package ships two equivalent entry points:
-`bin\claudex-package.ps1` and `bin\claudex-package.cmd`. The Scoop manifest
+`bin\claudex-package.ps1` and `claudex-package.cmd`. The Scoop manifest
 `bin` entry should point at `bin\claudex-package.ps1`. Scoop runs a `.cmd`
 target through `cmd.exe`, which expands `%NAME%` and treats `&`, `|`, `<` and
 `>` inside arguments as commands, so a prompt such as `claudex "100% done & ok"`
