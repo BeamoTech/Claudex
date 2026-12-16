@@ -8,26 +8,39 @@ claim against current source before acting on it.
 - Status: open until 1.7.3 is released, packaged and on claudex.work.
   2026-12-15, Claude Code session for the repository owner, under the
   owner's grant to finish and release everything.
-- Repo/branch: BeamoTech/Claudex `fix/1.7.3-backlog` from `main` `db49114`.
-- Done locally with regressions that fail without the fix:
+- Repo/branch: BeamoTech/Claudex `fix/1.7.3-backlog` from `main` `db49114`,
+  head `b641be3`.
+- Done with regressions that fail without the fix:
   - CLX-2026-12-15-05 logout race: a sync stalled before publishing no
-    longer restores a session after a concurrent logout (`fef6bfe`, both
-    platforms; `logout-during-stalled-sync`).
+    longer restores a session after a concurrent logout, and a token refresh
+    meanwhile is published without clearing account state
+    (`logout-during-stalled-sync`, `refresh-during-stalled-sync`).
   - CLX-2026-12-15-02 pwsh 7 flake: the fake app servers read each request
     like Codex; `usage-limit.ps1` reports a closed app server as Bash does
     (`app-server-closed-early`). Helper suites pass in WSL, under pwsh 7
     twice and under PowerShell 5.1.
+  - CLX-2026-12-15-04 skill bridge: compared against `codex-rs`
+    `rust-v0.178.0`; name rules, SKILL.md path rules, nested skills, linked
+    SKILL.md, name fallback and limit, `[skills.bundled]`, Codex plugin
+    skills paths, `.cursor-plugin`, `migrated-command-skills`. Remaining
+    differences documented in `docs/skills.md`, including the WSL policy
+    case. Windows trust key case folding test added.
   - CLX-2026-12-14-09 labeler: moved to a same repository `pull_request`
-    trigger; verified only once a PR run starts a job.
+    trigger; verified only once the 1.7.3 PR run starts a job.
   - macOS lock identity transition documented in `docs/troubleshooting.md`.
-  - Windows trust key case folding test in `tests/skill-security.test.cjs`.
-- Next action: finish CLX-2026-12-15-04, CHANGELOG `[1.7.3]`, full local
-  gates, PR, release, packages, website.
+- Independent review (AI reviewer, diff `db49114..f1c90fe`): two medium
+  findings (token refresh cleared account state; Cursor commands bridged)
+  and low findings on TOML forms, bundled validation and folder path rules,
+  all fixed in `b641be3` with regressions. Disputed with source evidence:
+  name trimming and the version folder name fallback match `codex-rs`.
+- Checks: `npm test`, `check-docs`, skill suites on Windows and WSL; full
+  `./test.sh` in WSL passed on `f1c90fe`. Pending on `b641be3`: full
+  `./test.sh` and `test.ps1`, then hosted CI on the PR.
+- Next action: PR, CI, merge, tag `v1.7.3`, packages, website.
 
-## CLX-2026-12-15-07: website changelog, 1.7.0 cleanup, upstream recheck (open)
+## CLX-2026-12-15-07: website changelog, 1.7.0 cleanup, upstream recheck (done)
 
-- Status: open until production `/changelog` renders live, or the
-  fallback cause is understood and accepted. 2026-12-15, Claude Code session for the repository owner, under
+- Status: done; production `/changelog` renders live since PR #7 (below). 2026-12-15, Claude Code session for the repository owner, under
   the owner's full release grant.
 - Request: clean up the 1.7.0 leftover worktrees and branches, put the
   release changes on claudex.work, and make sure everything is pushed.
@@ -60,7 +73,7 @@ claim against current source before acting on it.
   use. Production `/` and `/changelog` are byte identical to `main`, the
   home page shows "What's new", `www`, `http` and `/changelog.html`
   redirect in one hop, HSTS and the installer `noindex` header hold.
-- Open: production `/changelog` serves the deployed fallback page, not the
+- Found after the first deploy (since resolved): production `/changelog` served the deployed fallback page, not the
   live render (no `x-changelog-source` header). The first request after the
   deploy answered in 0.4 seconds, before the 3 second deadline; later
   requests can be answered from the 60 second failure cache, so their
@@ -77,16 +90,19 @@ claim against current source before acting on it.
 - Upstream on 2026-12-15: Claude Code 2.1.348 (help wording only), Codex CLI
   0.178.0 (login status and both app server methods still answer),
   CLIProxyAPI 8.1.27 unchanged. No Claudex release needed.
-- Next action: with a Cloudflare token (Workers Scripts and Workers Routes
-  edit on `claudex.work`), run `npm run deploy` from an LF clone of `main`
-  (`git -c core.autocrlf=false clone`, Node 22 or later), read
-  `x-changelog-fallback` on production `/changelog` (wait 60 seconds after
-  a failure for the cached marker to expire), and fix the named cause so
-  the page answers with `x-changelog-source: v1.7.2`. If GitHub refuses
-  Cloudflare's network, take the release tag from another source such as
-  `raw.githubusercontent.com`.
-- Blockers: the Cloudflare token, which only the owner can provide.
-
+- Resolved 2026-12-15: `x-changelog-fallback` showed github.com answering
+  Cloudflare's network with 429. PR `BeamoTech/claudex-website#7` (squash
+  `51edf28`, reviewed, 56/56 in WSL) reads the tag from the github.com
+  redirect, then the GitHub API, then the Scoop bucket on
+  raw.githubusercontent.com, each with a one second deadline, and ignores a
+  bucket older than the deployed page. Deployed; production `/changelog`
+  answers 200 with `x-changelog-source: v1.7.2` from the API source, byte
+  identical to the fallback. The deploy reported "No access" for the zone
+  routes endpoint after uploading the Worker; the custom domains were
+  unaffected. Grant Workers Routes edit to the token used for later deploys
+  to avoid that message.
+- Next action: none; the 1.7.3 website update is tracked in
+  CLX-2026-12-15-08.
 ## CLX-2026-12-15-06: Claudex 1.7.2 package entry output fix (done)
 
 - Status: done. 2026-12-15, Claude Code session for the repository owner,
@@ -231,8 +247,9 @@ claim against current source before acting on it.
 
 ## CLX-2026-12-15-02: auth bridge and usage helper fixes (child branch)
 
-- Status: shipped in Claudex 1.7.1 (`d15c550`). Claude Code subagent for
-  CLX-2026-12-15-01. Only the pwsh 7 item below stays open.
+- Status: done. Shipped in Claudex 1.7.1 (`d15c550`); the pwsh 7 item below
+  is fixed for 1.7.3 (CLX-2026-12-15-08). Claude Code subagent for
+  CLX-2026-12-15-01.
 - Repo/branch: BeamoTech/Claudex `worktree-agent-ae9276d596891f9da` from
   `fix/1.7.1-audit` at `7974d38`; worktree
   `.claude/worktrees/agent-ae9276d596891f9da`. Local commits only, not pushed.
@@ -308,9 +325,10 @@ claim against current source before acting on it.
   `bin\claudex-package.ps1` after release.
 - Next action: tracked under CLX-2026-12-15-01 (full gates, PR, release).
 
-## CLX-2026-12-15-05: low severity review notes left open on PR #41 (open)
+## CLX-2026-12-15-05: low severity review notes left open on PR #41 (done)
 
-- Status: open, low priority. 2026-12-15, Claude Code session for the
+- Status: done for 1.7.3 (CLX-2026-12-15-08): the logout recheck is fixed
+  with regressions and the identity transition is documented. 2026-12-15, Claude Code session for the
   repository owner, from the independent review of PR #41.
 - Logout without the lock: a sync that already holds the lock and has passed
   its fingerprint check could publish the old bridge after a logout that gave
@@ -331,9 +349,10 @@ claim against current source before acting on it.
 - Next action: decide on the logout recheck when the auth helpers are next
   changed; no blocker.
 
-## CLX-2026-12-15-04: skill bridge follow ups from the second audit (open)
+## CLX-2026-12-15-04: skill bridge follow ups from the second audit (done)
 
-- Status: open, low priority. 2026-12-15, Claude Code session for the
+- Status: done for 1.7.3 (CLX-2026-12-15-08); every item below is either
+  implemented with a regression or documented in `docs/skills.md`. 2026-12-15, Claude Code session for the
   repository owner. The audit fixes (`a5b36c6`, `1ecfd10`) are merged into
   `fix/1.7.1-audit`.
 - Remaining differences from Codex, found but not fixed: a Codex plugin
@@ -377,15 +396,19 @@ claim against current source before acting on it.
 - Acceptance criteria: Greptile reviews a new BeamoTech PR again, or the
   confirmed cause is recorded; the labeler either runs on a PR or its startup
   failure has a recorded cause and fix.
-- Next action: open
-  https://github.com/BeamoTech/Claudex/actions/runs/49474990927 signed in and
-  read its startup error; owner checks the Greptile dashboard (repository
-  selection, review triggers, plan status) for the BeamoTech org.
+- 2026-12-15 update: the labeler moved to a same repository `pull_request`
+  trigger for 1.7.3 (CLX-2026-12-15-08). Greptile evidence: its check suite
+  (app `greptile-apps`) is created on every new commit and stays `queued`,
+  so GitHub delivers the events and Greptile never processes them. The
+  cause is on Greptile's side (dashboard repository selection or plan).
+- Next action: confirm the labeler job runs on the 1.7.3 PR; owner checks
+  the Greptile dashboard (repository selection, review triggers, plan
+  status) for the BeamoTech org.
 - Blockers: the Greptile dashboard needs the owner's login. Until review
   returns, every PR needs a recorded independent review of the final diff
   (AGENTS.md, Greptile rules).
 
-## CLX-2026-12-14-08: follow ups deferred from the 1.7.0 work (open)
+## CLX-2026-12-14-08: follow ups deferred from the 1.7.0 work (done)
 
 - Status: open for one owner decision only. 2026-12-14, Claude Code session
   for the repository owner; updated 2026-12-15 after the 1.7.1 release.
@@ -400,8 +423,11 @@ claim against current source before acting on it.
 - Owner decisions:
   - Settled 2026-12-15: use the Jallieson name and do not register the
     BeamoINT GitHub name. Residual risk recorded in CLX-2026-12-15-01.
-  - Open: whether to add a manual approval gate to the release workflow.
-    Releases are already gated on the full platform matrix and immutable.
+  - Settled 2026-12-15 under the owner's grant: no manual approval gate on
+    the release workflow. The repository has one maintainer, so an approval
+    would be self approval; releases are already gated on the full platform
+    matrix, start only from a pushed version tag, and are immutable once
+    published.
   - Settled earlier: WinGet is declined by policy for scripted apps
     (`microsoft/winget-pkgs` PR 403006); CODEOWNERS, MAINTAINERS and LICENSE
     name `jallieson` (`322085a`); Claude Code and Codex CLI stay unpinned by
@@ -419,8 +445,7 @@ claim against current source before acting on it.
   was removed on 2026-12-15.
 - Acceptance criteria: the release approval decision recorded here; the
   local cleanup done or each item kept with a reason (done).
-- Next action: owner decides on a release approval gate.
-- Blockers: the owner decision; nothing else.
+- Next action: none.
 ## CLX-2026-12-14-07: Claudex 1.7.0 release closeout
 
 - Status: done. Open follow ups are CLX-2026-12-14-08 and
