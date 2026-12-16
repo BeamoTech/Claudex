@@ -19,7 +19,10 @@ claim against current source before acting on it.
   script and the Claudex test logs from 2026-12-14 removed after checking
   that every file and commit in them already exists in the repository
   history (only line endings of the `.cmd` files differed). Logs of other
-  projects in the WSL home were kept. Website branches of merged PRs #1 to #4
+  projects in the WSL home were kept. A review then found four more copies
+  (`~/cx-164`, `~/cx-old`, `~/cx-audit-fix`, `~/cx-tmp`); everything in
+  them was in history apart from release build output and test fixtures,
+  and they were removed with the website test clone `~/webcl`. Website branches of merged PRs #1 to #4
   deleted locally and on GitHub.
 - Website: PR `BeamoTech/claudex-website#5` squash merged as `7ef5760`
   (tree identical to the reviewed head `aeacd0e`). The Worker renders
@@ -37,15 +40,19 @@ claim against current source before acting on it.
   home page shows "What's new", `www`, `http` and `/changelog.html`
   redirect in one hop, HSTS and the installer `noindex` header hold.
 - Open: production `/changelog` serves the deployed fallback page, not the
-  live render (no `x-changelog-source` header, answered in 0.4 seconds, so
-  not the 3 second deadline). The same Worker renders live under
-  `wrangler dev`, and GitHub answers this machine with or without a
-  `User-Agent` header, so the cause is likely how GitHub answers Cloudflare's
-  network. PR `BeamoTech/claudex-website#6` (squash `21d96b3`, reviewed,
-  50/50 in WSL) adds an `x-changelog-fallback` header naming the failing
-  step and sends a `User-Agent` header; it is merged but not deployed, because a
-  second token request timed out. Visitors still see the complete v1.7.2
+  live render (no `x-changelog-source` header). The first request after the
+  deploy answered in 0.4 seconds, before the 3 second deadline; later
+  requests can be answered from the 60 second failure cache, so their
+  timing says nothing. The same Worker renders live under `wrangler dev`,
+  and GitHub answers this machine with or without a `User-Agent` header,
+  so the cause is likely how GitHub answers Cloudflare's network. PR
+  `BeamoTech/claudex-website#6` (squash `21d96b3`, reviewed, 50/50 in WSL)
+  adds an `x-changelog-fallback` header naming the failing step and sends a
+  `User-Agent` header; it is merged but not deployed, because a second
+  token request timed out. Visitors still see the complete v1.7.2
   changelog either way.
+- This record: Claudex branch `docs/website-changelog-closeout`, PR #44,
+  squash merged to `main` once its checks pass.
 - Upstream on 2026-12-15: Claude Code 2.1.348 (help wording only), Codex CLI
   0.178.0 (login status and both app server methods still answer),
   CLIProxyAPI 8.1.27 unchanged. No Claudex release needed.
