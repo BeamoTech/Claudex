@@ -3,6 +3,69 @@
 Canonical backlog for incomplete Claudex work. Newest items first. Verify each
 claim against current source before acting on it.
 
+## CLX-2026-12-15-07: website changelog, 1.7.0 cleanup, upstream recheck (open)
+
+- Status: open until production `/changelog` renders live, or the
+  fallback cause is understood and accepted. 2026-12-15, Claude Code session for the repository owner, under
+  the owner's full release grant.
+- Request: clean up the 1.7.0 leftover worktrees and branches, put the
+  release changes on claudex.work, and make sure everything is pushed.
+- Cleanup done: six clean T3 worktrees under `~/.t3/worktrees/Claudex`
+  removed through Git, with the seven `t3/*` branches and
+  `fix/gpt6-models-and-production-audit`; every branch was an ancestor of
+  that branch, whose tree equals `d0ada93`. WSL clones `~/claudex-autoupdate`,
+  `~/claudex-final`, `~/claudex-helper-audit`, `~/claudex-launcher-fix`,
+  `~/claudex-old`, `~/claudex-ae92-base` and `~/claudex-ae92-fixed`, the sync
+  script and the Claudex test logs from 2026-12-14 removed after checking
+  that every file and commit in them already exists in the repository
+  history (only line endings of the `.cmd` files differed). Logs of other
+  projects in the WSL home were kept. A review then found four more copies
+  (`~/cx-164`, `~/cx-old`, `~/cx-audit-fix`, `~/cx-tmp`); everything in
+  them was in history apart from release build output and test fixtures,
+  and they were removed with the website test clone `~/webcl`. Website branches of merged PRs #1 to #4
+  deleted locally and on GitHub.
+- Website: PR `BeamoTech/claudex-website#5` squash merged as `7ef5760`
+  (tree identical to the reviewed head `aeacd0e`). The Worker renders
+  `/changelog` from the `CHANGELOG.md` of the latest release tag (10 minute
+  edge cache, failures cached 60 seconds, one 3 second deadline) and falls
+  back to `public/changelog.html`; the home page gains a "What's new"
+  section for 1.7.0 to 1.7.2. An independent AI review of `86d37c4` found
+  four Worker issues, three copy inaccuracies and one parser gap, all fixed
+  in `aeacd0e` with regressions; the record is on the PR. `npm test` 50/50
+  in WSL; `wrangler dev` served the live page
+  (`x-changelog-source: v1.7.2`), byte identical to the fallback.
+- Deployed 2026-12-15: `7ef5760` from an LF clone with Wrangler (version
+  `f08f029f-9cf1-46c0-b9ec-72cb9226e084`); the token file was deleted after
+  use. Production `/` and `/changelog` are byte identical to `main`, the
+  home page shows "What's new", `www`, `http` and `/changelog.html`
+  redirect in one hop, HSTS and the installer `noindex` header hold.
+- Open: production `/changelog` serves the deployed fallback page, not the
+  live render (no `x-changelog-source` header). The first request after the
+  deploy answered in 0.4 seconds, before the 3 second deadline; later
+  requests can be answered from the 60 second failure cache, so their
+  timing says nothing. The same Worker renders live under `wrangler dev`,
+  and GitHub answers this machine with or without a `User-Agent` header,
+  so the cause is likely how GitHub answers Cloudflare's network. PR
+  `BeamoTech/claudex-website#6` (squash `21d96b3`, reviewed, 50/50 in WSL)
+  adds an `x-changelog-fallback` header naming the failing step and sends a
+  `User-Agent` header; it is merged but not deployed, because a second
+  token request timed out. Visitors still see the complete v1.7.2
+  changelog either way.
+- This record: Claudex branch `docs/website-changelog-closeout`, PR #44,
+  squash merged to `main` once its checks pass.
+- Upstream on 2026-12-15: Claude Code 2.1.348 (help wording only), Codex CLI
+  0.178.0 (login status and both app server methods still answer),
+  CLIProxyAPI 8.1.27 unchanged. No Claudex release needed.
+- Next action: with a Cloudflare token (Workers Scripts and Workers Routes
+  edit on `claudex.work`), run `npm run deploy` from an LF clone of `main`
+  (`git -c core.autocrlf=false clone`, Node 22 or later), read
+  `x-changelog-fallback` on production `/changelog` (wait 60 seconds after
+  a failure for the cached marker to expire), and fix the named cause so
+  the page answers with `x-changelog-source: v1.7.2`. If GitHub refuses
+  Cloudflare's network, take the release tag from another source such as
+  `raw.githubusercontent.com`.
+- Blockers: the Cloudflare token, which only the owner can provide.
+
 ## CLX-2026-12-15-06: Claudex 1.7.2 package entry output fix (done)
 
 - Status: done. 2026-12-15, Claude Code session for the repository owner,
@@ -322,7 +385,8 @@ claim against current source before acting on it.
     (`microsoft/winget-pkgs` PR 403006); CODEOWNERS, MAINTAINERS and LICENSE
     name `jallieson` (`322085a`); Claude Code and Codex CLI stay unpinned by
     decision (`docs/installation.md`).
-- Local cleanup from 1.7.0, not yet done: six clean T3 worktrees under
+- Local cleanup from 1.7.0: done 2026-12-15 (CLX-2026-12-15-07). Original:
+  six clean T3 worktrees under
   `~/.t3/worktrees/Claudex`, the seven local `t3/*` branches, the local
   `fix/gpt6-models-and-production-audit` branch (tree identical to
   `d0ada93`), and WSL clones `~/claudex-autoupdate`, `~/claudex-final`,
@@ -333,9 +397,8 @@ claim against current source before acting on it.
   `~/b32`, `~/cc-preload-bisect`, the `bash:3.2` image, agent worktrees)
   was removed on 2026-12-15.
 - Acceptance criteria: the release approval decision recorded here; the
-  local cleanup done or each item kept with a reason.
-- Next action: owner decides on a release approval gate; clean up the 1.7.0
-  leftovers listed above.
+  local cleanup done or each item kept with a reason (done).
+- Next action: owner decides on a release approval gate.
 - Blockers: the owner decision; nothing else.
 ## CLX-2026-12-14-07: Claudex 1.7.0 release closeout
 
