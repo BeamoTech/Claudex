@@ -72,6 +72,8 @@ if [[ "${1:-}" == login && "${2:-}" == status ]]; then
 fi
 if [[ "${1:-}" == logout ]]; then
   [[ -z "${FAKE_CODEX_LOGOUT_LOG:-}" ]] || printf '%s\n' logout >> "$FAKE_CODEX_LOGOUT_LOG"
+  # Real Codex removes its file backed login.
+  [[ "${FAKE_CODEX_LOGOUT_REMOVES_AUTH:-0}" != 1 ]] || rm -f "$CODEX_HOME/auth.json"
   exit 0
 fi
 if [[ "${1:-}" == app-server && -n "${FAKE_REFRESH_LOG:-}" ]]; then
@@ -683,6 +685,34 @@ case_logout_without_lock() {
   else pass "$name"; fi
 }
 
+# R7b. A synchronization stalled after its source check, while a logout gives
+# up waiting for the lock and clears the bridge without it, must not restore
+# the logged out session when it resumes.
+case_logout_during_stalled_sync() {
+  local name=logout-during-stalled-sync sync_pid sync_status=0 logout_status=0
+  new_home "$name"
+  mkdir -p "$tmp/$name"
+  write_auth '{"auth_mode":"chatgpt","tokens":{"access_token":"access","refresh_token":"refresh","account_id":"account"}}'
+  CLAUDEX_TEST_MODE=1 \
+    CLAUDEX_TEST_SESSION_PUBLISH_READY_FILE="$tmp/$name/publish-ready" \
+    CLAUDEX_TEST_SESSION_PUBLISH_CONTINUE_FILE="$tmp/$name/publish-continue" \
+    "$root/codex-session" sync >/dev/null 2>"$tmp/$name/sync-err" &
+  sync_pid=$!
+  if ! wait_file "$tmp/$name/publish-ready"; then
+    : > "$tmp/$name/publish-continue"; wait "$sync_pid" 2>/dev/null
+    failed "$name" 'the synchronization never reached publication'; return
+  fi
+  FAKE_CODEX_LOGOUT_REMOVES_AUTH=1 "$root/codex-session" logout >/dev/null 2>"$tmp/$name/logout-err" || logout_status=$?
+  : > "$tmp/$name/publish-continue"
+  wait "$sync_pid" || sync_status=$?
+  if (( logout_status != 0 )); then failed "$name" "logout failed with $logout_status: $(<"$tmp/$name/logout-err")"
+  elif [[ -e "$(bridge_file)" ]]; then failed "$name" 'the stalled synchronization restored the bridge after logout'
+  elif (( sync_status != 11 )); then failed "$name" "the synchronization returned $sync_status: $(<"$tmp/$name/sync-err")"
+  elif ! grep -F 'logged out during synchronization' "$tmp/$name/sync-err" >/dev/null; then
+    failed "$name" "unexpected message: $(<"$tmp/$name/sync-err")"
+  else pass "$name"; fi
+}
+
 # R8. A JSON-RPC error from the app server fails at once, as on Windows,
 # instead of waiting for the full timeout.
 case_appserver_error_fails_promptly() {
@@ -867,6 +897,7 @@ for case_name in \
   case_watcher_refreshes_near_expiry \
   case_logged_out_message \
   case_logout_without_lock \
+  case_logout_during_stalled_sync \
   case_appserver_error_fails_promptly \
   case_allowed_false_preserved \
   case_expired_time_string_is_usable \

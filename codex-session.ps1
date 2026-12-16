@@ -349,6 +349,17 @@ function Invoke-LockTestPause([string] $Stage, [string] $LockDirectory) {
     while (-not (Test-Path -LiteralPath $continue -PathType Leaf)) { Start-Sleep -Milliseconds 20 }
 }
 
+# Test only: hold a synchronization after its source check and before it
+# publishes the bridge, to reproduce a sync stalled while a logout runs.
+function Invoke-SessionPublishTestPause {
+    if ($env:CLAUDEX_TEST_MODE -ne '1') { return }
+    $ready = $env:CLAUDEX_TEST_SESSION_PUBLISH_READY_FILE
+    $continue = $env:CLAUDEX_TEST_SESSION_PUBLISH_CONTINUE_FILE
+    if (-not $ready -or -not $continue) { return }
+    [IO.File]::WriteAllText($ready, "ready`n", $utf8)
+    while (-not (Test-Path -LiteralPath $continue -PathType Leaf)) { Start-Sleep -Milliseconds 20 }
+}
+
 function Remove-LockDirectoryFiles([string] $Directory) {
     Remove-Item -LiteralPath (Join-Path $Directory 'owner') -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath (Join-Path $Directory 'generation') -Force -ErrorAction SilentlyContinue
@@ -1241,10 +1252,30 @@ function Sync-Session {
                 [IO.File]::WriteAllText($script:sessionTemporary, (($candidate | ConvertTo-Json -Compress) + "`n"), $utf8)
                 Protect-PrivatePath $script:sessionTemporary $false
                 if (-not $previousIdentity -or $previousIdentity -ne $sourceIdentity) { Clear-AccountScopedState }
+                $publishedFingerprint = Get-TextFingerprint ([IO.File]::ReadAllText($script:sessionTemporary))
+                Invoke-SessionPublishTestPause
                 Move-Item -LiteralPath $script:sessionTemporary -Destination $bridgeAuthFile -Force
                 $script:sessionTemporary = ''
                 [Claudex.CredentialSyncCleanup]::ClearTemporaryTracking()
                 Protect-PrivatePath $bridgeAuthFile $false
+                # A logout that gave up waiting for this lock clears the bridge
+                # without it, so a synchronization stalled between its source
+                # check and the publication above could otherwise restore a
+                # session after logout. Codex removes its source before Claudex
+                # clears the bridge, so checking the source after publishing
+                # closes that window.
+                try { $afterFingerprint = Get-TextFingerprint ([IO.File]::ReadAllText($codexAuthFile)) }
+                catch { $afterFingerprint = 'unreadable' }
+                if ($afterFingerprint -ne $sourceFingerprint) {
+                    try { $bridgeFingerprint = Get-TextFingerprint ([IO.File]::ReadAllText($bridgeAuthFile)) }
+                    catch { $bridgeFingerprint = '' }
+                    if ($bridgeFingerprint -eq $publishedFingerprint) { Clear-OwnedSessionState }
+                    if (-not (Test-Path -LiteralPath $codexAuthFile)) {
+                        Write-Failure 'Codex logged out during synchronization; the local Claudex bridge session was withdrawn.'
+                        return 11
+                    }
+                    continue
+                }
             }
             $script:lastSessionSyncFingerprint = $sourceFingerprint
             return 0

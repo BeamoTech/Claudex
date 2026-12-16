@@ -30,7 +30,8 @@ $script:managedVariables = @(
     'FAKE_APPSERVER_RESPONSE', 'CLAUDEX_TEST_REFRESH_LOCK_AFTER_RENAME_READY_FILE',
     'CLAUDEX_TEST_REFRESH_LOCK_AFTER_RENAME_CONTINUE_FILE', 'CLAUDEX_TEST_REFRESH_LOCK_CONTENDED_READY_FILE',
     'FAKE_CODEX_LOGGED_OUT', 'FAKE_CODEX_LOGOUT_LOG', 'FAKE_REFRESH_LOG', 'FAKE_REFRESH_AUTH', 'FAKE_APPSERVER_ERROR',
-    'CLAUDEX_TEST_TOKEN_CHECK_SECONDS', 'CLAUDEX_USAGE_TIMEOUT_SECONDS'
+    'CLAUDEX_TEST_TOKEN_CHECK_SECONDS', 'CLAUDEX_USAGE_TIMEOUT_SECONDS', 'FAKE_CODEX_LOGOUT_REMOVES_AUTH',
+    'CLAUDEX_TEST_SESSION_PUBLISH_READY_FILE', 'CLAUDEX_TEST_SESSION_PUBLISH_CONTINUE_FILE'
 )
 $savedEnvironment = @{}
 foreach ($name in $script:managedVariables + @('PATH')) { $savedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
@@ -45,6 +46,8 @@ if ($arguments.Count -ge 4 -and $arguments[0] -eq '-c' -and $arguments[2] -eq 'l
 }
 if ($arguments -contains 'logout') {
     if ($env:FAKE_CODEX_LOGOUT_LOG) { [IO.File]::AppendAllText($env:FAKE_CODEX_LOGOUT_LOG, "logout`n") }
+    # Real Codex removes its file backed login.
+    if ($env:FAKE_CODEX_LOGOUT_REMOVES_AUTH -eq '1') { Remove-Item -LiteralPath (Join-Path $env:CODEX_HOME 'auth.json') -Force -ErrorAction SilentlyContinue }
     exit 0
 }
 if ($arguments -contains 'app-server' -and $env:FAKE_REFRESH_LOG) {
@@ -637,6 +640,37 @@ function Test-LogoutWithoutLock {
     else { Write-Pass $name }
 }
 
+# R7b. A synchronization stalled after its source check, while a logout gives
+# up waiting for the lock and clears the bridge without it, must not restore
+# the logged out session when it resumes.
+function Test-LogoutDuringStalledSync {
+    $name = 'logout-during-stalled-sync'
+    $caseRoot = Use-TestHome $name
+    Write-SourceAuth $validAuth
+    $continue = Join-Path $caseRoot 'publish-continue'
+    $env:CLAUDEX_TEST_MODE = '1'
+    $env:CLAUDEX_TEST_SESSION_PUBLISH_READY_FILE = Join-Path $caseRoot 'publish-ready'
+    $env:CLAUDEX_TEST_SESSION_PUBLISH_CONTINUE_FILE = $continue
+    $sync = Start-Helper $sessionHelper @('sync') (Join-Path $caseRoot 'sync')
+    try {
+        if (-not (Wait-TestPath $env:CLAUDEX_TEST_SESSION_PUBLISH_READY_FILE 60)) { Write-Fail $name 'the synchronization never reached publication'; return }
+        Remove-Item Env:CLAUDEX_TEST_SESSION_PUBLISH_READY_FILE, Env:CLAUDEX_TEST_SESSION_PUBLISH_CONTINUE_FILE
+        $env:FAKE_CODEX_LOGOUT_REMOVES_AUTH = '1'
+        $logout = Invoke-Helper $sessionHelper @('logout')
+        [IO.File]::WriteAllText($continue, '', $utf8)
+        if (-not $sync.WaitForExit(90000)) { Write-Fail $name 'the synchronization did not finish'; return }
+        $syncError = [IO.File]::ReadAllText((Join-Path $caseRoot 'sync.err')) + [IO.File]::ReadAllText((Join-Path $caseRoot 'sync.out'))
+        if ($logout.ExitCode -ne 0) { Write-Fail $name "logout failed ($($logout.ExitCode)): $($logout.Output)" }
+        elseif (Test-Path -LiteralPath (Get-BridgePath)) { Write-Fail $name 'the stalled synchronization restored the bridge after logout' }
+        elseif ($sync.ExitCode -ne 11) { Write-Fail $name "the synchronization returned $($sync.ExitCode): $syncError" }
+        elseif (-not $syncError.Contains('logged out during synchronization')) { Write-Fail $name "unexpected message: $syncError" }
+        else { Write-Pass $name }
+    } finally {
+        if (-not (Test-Path -LiteralPath $continue)) { [IO.File]::WriteAllText($continue, '', $utf8) }
+        Stop-Helper $sync
+    }
+}
+
 # R8. CLIProxyAPI writes expired as an RFC3339 time. Only a JSON true marks a
 # credential expired; PowerShell treated any string as expired.
 function Test-ExpiredTimeStringUsable {
@@ -729,7 +763,7 @@ $cases = @(
     'Test-LastRefreshPreserved', 'Test-UsageLimitArgumentBinding', 'Test-NullWindowsAccepted', 'Test-AppServerWindowWithoutDuration', 'Test-MissingUsedPercentUnknown',
     'Test-StatuslineCurrentUsage', 'Test-BridgeHasNoRefreshToken', 'Test-NearExpiryRefreshThroughCodex',
     'Test-RecentRefreshAttemptNotRetried', 'Test-ExpiredTokenRefreshFailure', 'Test-WatcherRefreshesNearExpiry',
-    'Test-LoggedOutMessage', 'Test-LogoutWithoutLock', 'Test-ExpiredTimeStringUsable', 'Test-AppServerPerLimitReached',
+    'Test-LoggedOutMessage', 'Test-LogoutWithoutLock', 'Test-LogoutDuringStalledSync', 'Test-ExpiredTimeStringUsable', 'Test-AppServerPerLimitReached',
     'Test-AppServerErrorFailsPromptly', 'Test-PlanDetailNames'
 )
 try {
