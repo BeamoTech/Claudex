@@ -313,14 +313,14 @@ function testCodexConfigTrustAndSkillRules() {
   createSkill(skillRoot, 'reenabled');
   const userDisable = [
     '[["skills"."config"]]',
-    `"path" = ${JSON.stringify(skillRoot)}`,
+    `"path" = ${JSON.stringify(path.join(skillRoot, 'SKILL.md'))}`,
     '"enabled" = false',
     '',
   ].join('\n');
   write(path.join(fixture.codexHome, 'config.toml'), userDisable);
   write(path.join(fixture.repo, '.codex', 'config.toml'), [
     '[[skills.config]]',
-    `path = ${JSON.stringify(skillRoot)}`,
+    `path = ${JSON.stringify(path.join(skillRoot, 'SKILL.md'))}`,
     'enabled = true',
     '',
   ].join('\n'));

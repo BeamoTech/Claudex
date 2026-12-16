@@ -71,6 +71,12 @@ function existsFile(candidate) {
   try { return fs.statSync(candidate).isFile(); } catch { return false; }
 }
 
+// Codex ignores a SKILL.md that is itself a symbolic link (codex-rs
+// exec-server local_file_system.rs); a linked skill folder still counts.
+function existsRegularFile(candidate) {
+  try { return fs.lstatSync(candidate).isFile(); } catch { return false; }
+}
+
 function readJson(candidate, fallback) {
   try {
     const value = JSON.parse(fs.readFileSync(candidate, 'utf8'));
@@ -398,11 +404,15 @@ function setFrontmatterField(markdown, key, value) {
   return replaceFrontmatterField(markdown, key, value);
 }
 
-function codexSkillIdentity(markdown) {
-  const name = yamlTopLevelScalar(markdown, 'name');
+// Codex names a skill by its frontmatter `name`, or by its folder when the
+// name is missing or blank, and rejects names over 64 characters
+// (codex-rs skills/src/parser.rs). A description is required.
+const CODEX_SKILL_NAME_MAX = 64;
+function codexSkillIdentity(markdown, folderName) {
+  const name = yamlTopLevelScalar(markdown, 'name') || String(folderName || '');
   const description = yamlTopLevelScalar(markdown, 'description');
-  if (!name || !description) return { valid: false, reason: 'Codex skills require name and description frontmatter' };
-  if (name.length > 128 || /[\u0000-\u001f/\\]/.test(name)) return { valid: false, reason: `Codex skill name is invalid: ${name}` };
+  if (!name || !description) return { valid: false, reason: 'Codex skills require description frontmatter' };
+  if ([...name].length > CODEX_SKILL_NAME_MAX || /[\u0000-\u001f/\\]/.test(name)) return { valid: false, reason: `Codex skill name is invalid: ${name}` };
   return { valid: true, name, description };
 }
 
@@ -751,68 +761,121 @@ function effectiveCodexProjectConfig(projectDir, repoRoot, globalOnly = false) {
 
 // Codex reads `[[skills.config]]` rules only from the user config layer
 // (codex-rs config/src/skills_config.rs skill_config_rules_from_stack); system
-// and project config files never enable or disable a skill.
-function parseDisabledCodexSkills() {
-  const states = new Map();
-  for (const file of [path.join(codexHome, 'config.toml')]) {
-    let source = '';
-    try { source = fs.readFileSync(file, 'utf8'); } catch { continue; }
-    const baseDirectory = path.dirname(file);
-    const events = [];
-    const readConfig = (body) => {
-      const config = {};
-      for (const line of body.split(/\r?\n/)) {
-        const assignment = tomlAssignment(line);
-        if (!assignment || assignment.keys.length !== 1) continue;
-        if (assignment.keys[0] === 'path') config.path = tomlString(assignment.value);
-        if (assignment.keys[0] === 'enabled' && /^(?:true|false)$/i.test(assignment.value)) {
-          config.enabled = assignment.value.toLowerCase() === 'true';
-        }
-      }
-      return config;
-    };
-    const arrayTablePattern = /^\s*\[\[\s*([^\]]+)\s*\]\]\s*(?:#.*)?$/gm;
-    for (const header of source.matchAll(arrayTablePattern)) {
-      const keys = splitTomlDottedKey(header[1]);
-      if (!keys || keys.length !== 2 || keys[0] !== 'skills' || keys[1] !== 'config') continue;
-      const bodyStart = header.index + header[0].length;
-      const nextHeader = source.slice(bodyStart).search(/^\s*\[/m);
-      const bodyEnd = nextHeader < 0 ? source.length : bodyStart + nextHeader;
-      events.push({ index: header.index, ...readConfig(source.slice(bodyStart, bodyEnd)) });
+// and project config files never enable or disable a skill. Each rule selects
+// a skill by `path` (its SKILL.md file; `~` and paths relative to the config
+// folder are resolved) or by `name` (exact, plugin skills as `plugin:skill`),
+// never both, and a later rule overrides an earlier one. A rule without a
+// boolean `enabled`, or a selector of the wrong type, makes Codex reject the
+// whole `[skills]` table, so every rule of that file is then ignored.
+function readCodexSkillRules(file) {
+  let source = '';
+  try { source = fs.readFileSync(file, 'utf8'); } catch { return { events: [], invalid: false, present: false }; }
+  const events = [];
+  let invalid = false;
+  const readField = (config, assignment) => {
+    if (!assignment || assignment.keys.length !== 1) return;
+    const [key] = assignment.keys;
+    if (key === 'path' || key === 'name') {
+      const value = tomlString(assignment.value);
+      if (value === null) invalid = true;
+      else config[key] = value;
+    } else if (key === 'enabled') {
+      if (/^(?:true|false)$/.test(assignment.value.trim())) config.enabled = assignment.value.trim() === 'true';
+      else invalid = true;
     }
+  };
+  const readConfig = (body) => {
+    const config = {};
+    for (const line of body.split(/\r?\n/)) readField(config, tomlAssignment(line));
+    return config;
+  };
+  const arrayTablePattern = /^\s*\[\[\s*([^\]]+)\s*\]\]\s*(?:#.*)?$/gm;
+  for (const header of source.matchAll(arrayTablePattern)) {
+    const keys = splitTomlDottedKey(header[1]);
+    if (!keys || keys.length !== 2 || keys[0] !== 'skills' || keys[1] !== 'config') continue;
+    const bodyStart = header.index + header[0].length;
+    const nextHeader = source.slice(bodyStart).search(/^\s*\[/m);
+    const bodyEnd = nextHeader < 0 ? source.length : bodyStart + nextHeader;
+    events.push({ index: header.index, ...readConfig(source.slice(bodyStart, bodyEnd)) });
+  }
 
-    const inlinePattern = /(?:^|\n)\s*(?:"skills"|'skills'|skills)\s*\.\s*(?:"config"|'config'|config)\s*=\s*\[/gm;
-    for (const inline of source.matchAll(inlinePattern)) {
-      const open = inline.index + inline[0].lastIndexOf('[');
-      const close = tomlBalancedEnd(source, open, '[', ']');
-      if (close < 0) continue;
-      const body = source.slice(open + 1, close);
-      for (let cursor = 0; cursor < body.length;) {
-        const relativeOpen = body.indexOf('{', cursor);
-        if (relativeOpen < 0) break;
-        const relativeClose = tomlBalancedEnd(body, relativeOpen, '{', '}');
-        if (relativeClose < 0) break;
-        const table = {};
-        for (const piece of splitTomlTopLevel(body.slice(relativeOpen + 1, relativeClose))) {
-          const assignment = tomlAssignment(piece);
-          if (!assignment || assignment.keys.length !== 1) continue;
-          if (assignment.keys[0] === 'path') table.path = tomlString(assignment.value);
-          if (assignment.keys[0] === 'enabled' && /^(?:true|false)$/i.test(assignment.value)) {
-            table.enabled = assignment.value.toLowerCase() === 'true';
-          }
-        }
-        events.push({ index: open + 1 + relativeOpen, ...table });
-        cursor = relativeClose + 1;
-      }
-    }
-
-    for (const event of events.sort((left, right) => left.index - right.index)) {
-      if (!event.path || typeof event.enabled !== 'boolean') continue;
-      const configured = path.isAbsolute(event.path) ? event.path : path.resolve(baseDirectory, event.path);
-      states.set(canonical(/SKILL\.md$/i.test(configured) ? path.dirname(configured) : configured), event.enabled);
+  const inlinePattern = /(?:^|\n)\s*(?:"skills"|'skills'|skills)\s*\.\s*(?:"config"|'config'|config)\s*=\s*\[/gm;
+  for (const inline of source.matchAll(inlinePattern)) {
+    const open = inline.index + inline[0].lastIndexOf('[');
+    const close = tomlBalancedEnd(source, open, '[', ']');
+    if (close < 0) continue;
+    const body = source.slice(open + 1, close);
+    for (let cursor = 0; cursor < body.length;) {
+      const relativeOpen = body.indexOf('{', cursor);
+      if (relativeOpen < 0) break;
+      const relativeClose = tomlBalancedEnd(body, relativeOpen, '{', '}');
+      if (relativeClose < 0) break;
+      const table = {};
+      for (const piece of splitTomlTopLevel(body.slice(relativeOpen + 1, relativeClose))) readField(table, tomlAssignment(piece));
+      events.push({ index: open + 1 + relativeOpen, ...table });
+      cursor = relativeClose + 1;
     }
   }
-  return new Set([...states].filter(([, enabled]) => !enabled).map(([configured]) => configured));
+
+  invalid = invalid || events.some((event) => typeof event.enabled !== 'boolean');
+  return { events: events.sort((left, right) => left.index - right.index), invalid, present: true };
+}
+
+function parseDisabledCodexSkills() {
+  const rules = [];
+  for (const file of [path.join(codexHome, 'config.toml')]) {
+    const baseDirectory = path.dirname(file);
+    const { events, invalid } = readCodexSkillRules(file);
+    if (invalid) continue;
+    for (const event of events) {
+      const hasPath = typeof event.path === 'string';
+      const name = typeof event.name === 'string' ? event.name.trim() : '';
+      if (hasPath === Boolean(typeof event.name === 'string')) continue;
+      if (hasPath) {
+        const expanded = expandHome(event.path);
+        const configured = path.isAbsolute(expanded) ? expanded : path.resolve(baseDirectory, expanded);
+        rules.push({ path: canonical(configured), enabled: event.enabled });
+      } else if (name) {
+        rules.push({ name, enabled: event.enabled });
+      }
+    }
+  }
+  return rules;
+}
+
+// `[skills.bundled] enabled = false` in the effective Codex config hides the
+// bundled skills in CODEX_HOME/skills/.system (codex-rs skills_config.rs
+// bundled_skills_enabled_from_stack); the last layer that sets it wins. A
+// `[skills]` table Codex cannot parse leaves bundled skills on.
+function codexBundledSkillsEnabled(files) {
+  let enabled = true;
+  for (const file of files) {
+    let source;
+    try { source = fs.readFileSync(file, 'utf8'); } catch { continue; }
+    if (readCodexSkillRules(file).invalid) return true;
+    let table = null;
+    for (const line of source.split(/\r?\n/)) {
+      const header = line.match(/^\s*\[\s*([^\][]+?)\s*\]\s*(?:#.*)?$/);
+      if (header) { table = splitTomlDottedKey(header[1]); continue; }
+      if (/^\s*\[/.test(line)) { table = null; continue; }
+      const assignment = tomlAssignment(line);
+      if (!assignment) continue;
+      const keys = [...(table || []), ...assignment.keys];
+      let value = null;
+      if (keys.length === 3 && keys[0] === 'skills' && keys[1] === 'bundled' && keys[2] === 'enabled') value = assignment.value;
+      else if (keys.length === 2 && keys[0] === 'skills' && keys[1] === 'bundled') {
+        const inline = assignment.value.match(/^\{([\s\S]*)\}$/);
+        for (const piece of inline ? splitTomlTopLevel(inline[1]) : []) {
+          const field = tomlAssignment(piece);
+          if (field && field.keys.length === 1 && field.keys[0] === 'enabled') value = field.value;
+        }
+      }
+      if (value === null) continue;
+      if (!/^(?:true|false)$/.test(value.trim())) return true;
+      enabled = value.trim() === 'true';
+    }
+  }
+  return enabled;
 }
 
 function codexPolicyDisablesImplicit(skillRoot) {
@@ -868,8 +931,16 @@ function ensureManualOnly(markdown) {
   return replaceFrontmatterField(markdown, 'disable-model-invocation', 'true');
 }
 
-function isDisabled(disabled, root, file) {
-  return disabled.has(canonical(root)) || disabled.has(canonical(file));
+// The last `[[skills.config]]` rule selecting a skill decides. A path rule
+// names the SKILL.md file; a folder path selects nothing, as in Codex. Name
+// rules apply to Codex skills only.
+function isDisabled(rules, skillFile, codexName) {
+  const file = canonical(skillFile);
+  let disabled = false;
+  for (const rule of rules) {
+    if (rule.path ? rule.path === file : codexName !== null && rule.name === codexName) disabled = !rule.enabled;
+  }
+  return disabled;
 }
 
 function overrideState(value) {
@@ -880,8 +951,9 @@ function overrideState(value) {
 
 // Codex finds skills in nested category folders up to six levels below an
 // ordinary root, skips hidden folders below the root, and follows directory
-// links with cycle detection. A folder holding SKILL.md is one skill; its own
-// support folders are not searched for more skills.
+// links with cycle detection. Like Codex, it keeps searching inside a skill
+// folder, so a skill nested in another skill's folder is a skill of its own
+// (codex-rs ext/skills/src/loader/discovery.rs).
 function codexSkillDirectories(root, boundary, warnings) {
   const result = [];
   const visited = new Set([canonical(root)]);
@@ -905,9 +977,8 @@ function codexSkillDirectories(root, boundary, warnings) {
       const real = canonical(child);
       if (visited.has(real)) continue;
       visited.add(real);
-      if (existsFile(path.join(child, 'SKILL.md'))) {
+      if (existsRegularFile(path.join(child, 'SKILL.md'))) {
         result.push({ name: entry.name, root: child, symbolic: symbolic || depth > 0 });
-        continue;
       }
       if (depth + 1 >= CODEX_SKILL_SCAN_DEPTH) continue;
       if (boundary && !isWithin(real, boundary)) continue;
@@ -950,7 +1021,7 @@ function discoverSkillRoot(root, metadata, candidates, disabled, warnings) {
   }
   for (const entry of entries) {
     const skillFile = path.join(entry.root, 'SKILL.md');
-    if (!existsFile(skillFile)) continue;
+    if (!(metadata.provider === 'codex' ? existsRegularFile(skillFile) : existsFile(skillFile))) continue;
     // Claude Code keeps account skills synced from claude.ai in
     // skills/synced/ and never loads a skill authored under that name.
     if (metadata.provider === 'claude' && !directSkillRoot && entry.name.toLowerCase() === 'synced') continue;
@@ -964,17 +1035,21 @@ function discoverSkillRoot(root, metadata, candidates, disabled, warnings) {
       warnings.push(`Ignored plugin skill symlink outside its plugin: ${entry.root}`);
       continue;
     }
-    if (isDisabled(disabled, realRoot, skillFile)) continue;
     let markdown;
     try { markdown = fs.readFileSync(skillFile, 'utf8'); }
     catch (error) { warnings.push(`Could not read skill ${skillFile}: ${error.message}`); continue; }
     let identity;
     let skillOverride = 'on';
     if (metadata.provider === 'codex') {
-      const parsed = codexSkillIdentity(markdown);
+      const parsed = codexSkillIdentity(markdown, path.basename(entry.root));
       if (!parsed.valid) { warnings.push(`Ignored ${skillFile}: ${parsed.reason}`); continue; }
+      // Codex matches `[[skills.config]] name` against the plugin qualified
+      // name, such as `github:yeet` (codex-rs ext/skills/src/host.rs).
+      const qualified = metadata.codexNamespace ? `${metadata.codexNamespace}:${parsed.name}` : parsed.name;
+      if (isDisabled(disabled, skillFile, qualified)) continue;
       identity = skillAlias(parsed.name);
     } else {
+      if (isDisabled(disabled, skillFile, null)) continue;
       // Claude Code names a skill directory by its frontmatter `name`, which
       // defaults to the folder name.
       const declared = yamlTopLevelScalar(markdown, 'name');
@@ -1240,12 +1315,17 @@ function commandMap(value) {
     && Object.values(value).every((entry) => entry && typeof entry === 'object' && !Array.isArray(entry)));
 }
 
+// Codex looks for `.codex-plugin`, then `.claude-plugin`, then
+// `.cursor-plugin` manifests and reads all three the same way (codex-rs
+// utils/plugins/src/plugin_namespace.rs). It ignores a `skills` value of the
+// wrong type and falls back to the folder name for a missing plugin name.
 function pluginManifest(pluginRoot, provider = 'codex') {
   const codex = path.join(pluginRoot, '.codex-plugin', 'plugin.json');
   const claude = path.join(pluginRoot, '.claude-plugin', 'plugin.json');
+  const cursor = path.join(pluginRoot, '.cursor-plugin', 'plugin.json');
   const file = provider === 'claude'
     ? (existsFile(claude) ? claude : existsFile(codex) ? codex : null)
-    : (existsFile(codex) ? codex : existsFile(claude) ? claude : null);
+    : [codex, claude, cursor].find(existsFile) || null;
   if (!file) {
     return provider === 'claude'
       ? { file: null, value: {}, valid: true, present: false, error: null }
@@ -1254,6 +1334,16 @@ function pluginManifest(pluginRoot, provider = 'codex') {
   try {
     const value = JSON.parse(fs.readFileSync(file, 'utf8'));
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('manifest root must be an object');
+    if (provider === 'codex') {
+      const ignored = [];
+      if (value.name !== undefined && typeof value.name !== 'string') ignored.push('name');
+      if (value.skills !== undefined && typeof value.skills !== 'string'
+          && !(Array.isArray(value.skills) && value.skills.every((entry) => typeof entry === 'string'))) ignored.push('skills');
+      const cleaned = { ...value };
+      for (const field of ignored) delete cleaned[field];
+      if (typeof cleaned.name === 'string' && !cleaned.name.trim()) delete cleaned.name;
+      return { file, value: cleaned, valid: true, present: true, error: null, ignored };
+    }
     if (typeof value.name !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(value.name)) {
       throw new Error('manifest name is required and must use lowercase words separated by hyphens');
     }
@@ -1275,8 +1365,40 @@ function pluginManifest(pluginRoot, provider = 'codex') {
   }
 }
 
+// A Codex plugin `skills` value replaces the default `skills` folder. Each
+// entry must start with `./`, must not be `./` alone or contain `..`, and must
+// stay inside the plugin; invalid entries are dropped, and when none remains
+// the default folder is used. `.codex-plugin/migrated-command-skills` is added
+// when present (codex-rs plugin-materialization manifest.rs, core-plugins
+// loader.rs plugin_skill_roots).
+function codexPluginSkillRoots(pluginRoot, manifest, warnings) {
+  let configured = manifest && manifest.skills;
+  if (typeof configured === 'string') configured = [configured];
+  if (!Array.isArray(configured)) configured = [];
+  const roots = [];
+  for (const entry of configured) {
+    if (!entry) continue;
+    const relative = entry.startsWith('./') ? entry.slice(2) : null;
+    if (relative === null || !relative || relative.split(isWindows ? /[\\/]/ : /\//).includes('..')
+        || relative.startsWith('/') || (isWindows && (/^[\\]/.test(relative) || /^[A-Za-z]:/.test(relative)))) {
+      warnings.push(`Ignored Codex plugin skill path ${entry}: it must start with ./ and stay inside the plugin.`);
+      continue;
+    }
+    const candidate = path.resolve(pluginRoot, relative);
+    if (!isWithin(candidate, pluginRoot)) {
+      warnings.push(`Ignored plugin skill path outside its plugin: ${entry}`);
+      continue;
+    }
+    roots.push(candidate);
+  }
+  if (!roots.length) roots.push(path.join(pluginRoot, 'skills'));
+  roots.push(path.join(pluginRoot, '.codex-plugin', 'migrated-command-skills'));
+  return [...new Set(roots)].filter(existsDirectory).sort(compareOrdinal);
+}
+
 function pluginSkillRoots(pluginRoot, provider, warnings, inspected = pluginManifest(pluginRoot, provider)) {
   const { file: manifestFile, value: manifest } = inspected;
+  if (provider === 'codex') return codexPluginSkillRoots(pluginRoot, manifest, warnings);
   let configured = manifest && manifest.skills;
   if (typeof configured === 'string') configured = [configured];
   if (!Array.isArray(configured)) configured = [];
@@ -1322,11 +1444,17 @@ function discoverPluginContents(pluginRoot, metadata, candidates, disabled, warn
     warnings.push(`Ignored malformed plugin manifest ${manifestFile || pluginRoot}: ${inspected.error}`);
     return;
   }
+  for (const field of inspected.ignored || []) {
+    warnings.push(`Ignored invalid ${field} in plugin manifest ${manifestFile}.`);
+  }
   const namespace = skillAlias((manifest && manifest.name) || metadata.pluginName || path.basename(pluginRoot), 'plugin');
+  // Codex qualifies plugin skill names with the manifest name, or the plugin
+  // folder name without one.
+  const codexNamespace = metadata.provider === 'codex' ? ((manifest && manifest.name) || path.basename(pluginRoot)) : null;
   const runtimeComponents = pluginRuntimeComponents(pluginRoot, manifest);
   for (const root of pluginSkillRoots(pluginRoot, metadata.provider, warnings, inspected)) {
     discoverSkillRoot(root, {
-      ...metadata, namespace, pluginName: namespace, pluginRootBoundary: pluginRoot, runtimeComponents,
+      ...metadata, namespace, codexNamespace, pluginName: namespace, pluginRootBoundary: pluginRoot, runtimeComponents,
       // A plugin skill path may name one folder holding SKILL.md directly.
       allowDirectSkillRoot: true,
       // Codex scans legacy plugin skill paths recursively.
@@ -1787,7 +1915,7 @@ function adaptedMarkdown(candidate, alias, modelMappings) {
   if (candidate.provider === 'codex' && !candidate.commandFile) {
     // The alias came from the identity discovery validated; publish only the
     // same document, never one that changed or differs since discovery.
-    const identity = codexSkillIdentity(markdown);
+    const identity = codexSkillIdentity(markdown, path.basename(candidate.source));
     if (!identity.valid || skillAlias(identity.name) !== candidate.baseName) {
       throw new SourceChangedError(`skill identity changed after discovery: ${candidate.source}`);
     }
@@ -2019,9 +2147,11 @@ function discover(projectDir, scopeMode = SCOPE_PROJECT) {
   // Codex's skill picker and must therefore be visible in Claudex too. Keep
   // them lower precedence than user/admin sources so a user-installed skill
   // with the same identity retains the short alias.
-  discoverSkillRoot(path.join(codexHome, 'skills', '.system'), {
-    provider: 'codex', kind: 'codex-system', sourceTag: 'codex-system', priority: 90,
-  }, candidates, disabled, warnings);
+  if (codexBundledSkillsEnabled(codexConfigFiles(projectDir, repoRoot, globalOnly))) {
+    discoverSkillRoot(path.join(codexHome, 'skills', '.system'), {
+      provider: 'codex', kind: 'codex-system', sourceTag: 'codex-system', priority: 90,
+    }, candidates, disabled, warnings);
+  }
   discoverSkillRoot(codexAdminSkillsRoot(), {
     provider: 'codex', kind: 'codex-admin', sourceTag: 'codex-admin', priority: 65, recursive: true,
   }, candidates, disabled, warnings);
