@@ -5,7 +5,8 @@ claim against current source before acting on it.
 
 ## CLX-2026-12-15-07: website changelog, 1.7.0 cleanup, upstream recheck (open)
 
-- Status: open until the merged website change is deployed. 2026-12-15, Claude Code session for the repository owner, under
+- Status: open until production `/changelog` renders live, or the
+  fallback cause is understood and accepted. 2026-12-15, Claude Code session for the repository owner, under
   the owner's full release grant.
 - Request: clean up the 1.7.0 leftover worktrees and branches, put the
   release changes on claudex.work, and make sure everything is pushed.
@@ -30,18 +31,32 @@ claim against current source before acting on it.
   in `aeacd0e` with regressions; the record is on the PR. `npm test` 50/50
   in WSL; `wrangler dev` served the live page
   (`x-changelog-source: v1.7.2`), byte identical to the fallback.
-- Not deployed: the Cloudflare token request on 2026-12-15 timed out
-  without an answer, so production still serves `2a0d8f2` and `/changelog`
-  returns 404 there.
+- Deployed 2026-12-15: `7ef5760` from an LF clone with Wrangler (version
+  `f08f029f-9cf1-46c0-b9ec-72cb9226e084`); the token file was deleted after
+  use. Production `/` and `/changelog` are byte identical to `main`, the
+  home page shows "What's new", `www`, `http` and `/changelog.html`
+  redirect in one hop, HSTS and the installer `noindex` header hold.
+- Open: production `/changelog` serves the deployed fallback page, not the
+  live render (no `x-changelog-source` header, answered in 0.4 seconds, so
+  not the 3 second deadline). The same Worker renders live under
+  `wrangler dev`, and GitHub answers this machine with or without a
+  `User-Agent` header, so the cause is likely how GitHub answers Cloudflare's
+  network. PR `BeamoTech/claudex-website#6` (squash `21d96b3`, reviewed,
+  50/50 in WSL) adds an `x-changelog-fallback` header naming the failing
+  step and sends a `User-Agent` header; it is merged but not deployed, because a
+  second token request timed out. Visitors still see the complete v1.7.2
+  changelog either way.
 - Upstream on 2026-12-15: Claude Code 2.1.348 (help wording only), Codex CLI
   0.178.0 (login status and both app server methods still answer),
   CLIProxyAPI 8.1.27 unchanged. No Claudex release needed.
 - Next action: with a Cloudflare token (Workers Scripts and Workers Routes
   edit on `claudex.work`), run `npm run deploy` from an LF clone of `main`
-  (`git -c core.autocrlf=false clone`, Node 22 or later), then verify that
-  production `/changelog` answers 200 with `x-changelog-source: v1.7.2`,
-  that `/` shows the "What's new" section, and that `www` and `http` still
-  redirect in one hop.
+  (`git -c core.autocrlf=false clone`, Node 22 or later), read
+  `x-changelog-fallback` on production `/changelog` (wait 60 seconds after
+  a failure for the cached marker to expire), and fix the named cause so
+  the page answers with `x-changelog-source: v1.7.2`. If GitHub refuses
+  Cloudflare's network, take the release tag from another source such as
+  `raw.githubusercontent.com`.
 - Blockers: the Cloudflare token, which only the owner can provide.
 
 ## CLX-2026-12-15-06: Claudex 1.7.2 package entry output fix (done)
