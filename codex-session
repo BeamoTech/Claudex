@@ -136,6 +136,15 @@ lock_test_pause() {
   while [[ ! -e "$continue_file" ]]; do sleep 0.02; done
 }
 
+# Test only: hold a synchronization after its source check and before it
+# publishes the bridge, to reproduce a sync stalled while a logout runs.
+session_publish_test_pause() {
+  [[ "${CLAUDEX_TEST_MODE:-0}" == 1 ]] || return 0
+  [[ -n "${CLAUDEX_TEST_SESSION_PUBLISH_READY_FILE:-}" && -n "${CLAUDEX_TEST_SESSION_PUBLISH_CONTINUE_FILE:-}" ]] || return 0
+  : > "$CLAUDEX_TEST_SESSION_PUBLISH_READY_FILE"
+  while [[ ! -e "$CLAUDEX_TEST_SESSION_PUBLISH_CONTINUE_FILE" ]]; do sleep 0.02; done
+}
+
 read_generation_nonce() {
   local generation_file="$1/generation" nonce=""
   [[ -r "$generation_file" ]] || return 0
@@ -768,7 +777,7 @@ ensure_codex_token_fresh() {
 
 sync_session() {
   local source_json="" source_fingerprint="" current_json="" current_fingerprint=""
-  local previous_account="" source_account should_write=1 attempt
+  local previous_account="" source_account should_write=1 attempt published_fingerprint=""
   mkdir -p "$bridge_auth_dir"
   chmod 700 "$bridge_auth_dir" 2>/dev/null || true
 
@@ -914,11 +923,33 @@ sync_session() {
       if [[ -z "$previous_account" || -z "$source_account" || "$previous_account" != "$source_account" ]]; then
         clear_account_scoped_state || { cleanup_sensitive_session_state; return 1; }
       fi
+      published_fingerprint=$(json_fingerprint < "$session_temporary")
+      session_publish_test_pause
       if ! mv -f "$session_temporary" "$bridge_auth_file"; then
         cleanup_sensitive_session_state
         return 1
       fi
       session_temporary=""
+      # A logout that gave up waiting for this lock clears the bridge without
+      # it, so a synchronization stalled between its source check and the
+      # publication above could otherwise restore a session after logout.
+      # Codex removes its source before Claudex clears the bridge, so checking
+      # the source after publishing closes that window. Any other change, such
+      # as Codex refreshing its token, is published by the next attempt.
+      if [[ ! -e "$codex_auth_file" ]]; then
+        if [[ -r "$bridge_auth_file" && "$(json_fingerprint < "$bridge_auth_file")" == "$published_fingerprint" ]]; then
+          clear_owned_session_state || { release_session_sync_lock; return 1; }
+        fi
+        release_session_sync_lock
+        fail 'Codex logged out during synchronization; the local Claudex bridge session was withdrawn.'
+        return 11
+      fi
+      current_json=""
+      [[ ! -r "$codex_auth_file" ]] || current_json=$(<"$codex_auth_file") || current_json=""
+      if [[ "$(printf '%s' "$current_json" | json_fingerprint)" != "$source_fingerprint" ]]; then
+        release_session_sync_lock
+        continue
+      fi
     else
       rm -f "$session_temporary"
       session_temporary=""

@@ -77,7 +77,7 @@ try {
   skill(path.join(home, '.agents', 'skills', 'large-three'), 'large-three', `THREE_MARKER\n${'c'.repeat(50000)}`);
   skill(path.join(home, '.agents', 'skills', 'large-unicode'), 'large-unicode', `UNICODE_MARKER\n${'界'.repeat(50000)}`);
   skill(path.join(home, '.agents', 'skills', 'disabled'), 'disabled');
-  write(path.join(codexHome, 'config.toml'), `[[skills.config]]\npath = ${JSON.stringify(path.join(home, '.agents', 'skills', 'disabled'))}\nenabled = false\n`);
+  write(path.join(codexHome, 'config.toml'), `[[skills.config]]\npath = ${JSON.stringify(path.join(home, '.agents', 'skills', 'disabled', 'SKILL.md'))}\nenabled = false\n`);
   skill(path.join(codexHome, 'skills', 'legacy-codex'), 'legacy-codex');
   const systemCodex = path.join(codexHome, 'skills', '.system', 'system-codex');
   skill(systemCodex, 'system-codex', 'Use references/system.md and scripts/system-check.sh.');
@@ -99,7 +99,7 @@ try {
   write(path.join(claudeHome, 'settings.json'), '{"enabledPlugins":{"claude-plugin@market":true}}\n');
 
   const codexPlugin = path.join(codexHome, 'plugins', 'cache', 'market', 'codex-plugin', '2.0.0');
-  write(path.join(codexPlugin, '.codex-plugin', 'plugin.json'), '{"name":"codex-plugin","skills":["workflows"]}\n');
+  write(path.join(codexPlugin, '.codex-plugin', 'plugin.json'), '{"name":"codex-plugin","skills":["./workflows"]}\n');
   skill(path.join(codexPlugin, 'workflows', 'plugin-task'), 'plugin-task');
   const pluginInventory = path.join(temporary, 'plugins.json');
   write(pluginInventory, JSON.stringify({ installed: [{

@@ -313,14 +313,14 @@ function testCodexConfigTrustAndSkillRules() {
   createSkill(skillRoot, 'reenabled');
   const userDisable = [
     '[["skills"."config"]]',
-    `"path" = ${JSON.stringify(skillRoot)}`,
+    `"path" = ${JSON.stringify(path.join(skillRoot, 'SKILL.md'))}`,
     '"enabled" = false',
     '',
   ].join('\n');
   write(path.join(fixture.codexHome, 'config.toml'), userDisable);
   write(path.join(fixture.repo, '.codex', 'config.toml'), [
     '[[skills.config]]',
-    `path = ${JSON.stringify(skillRoot)}`,
+    `path = ${JSON.stringify(path.join(skillRoot, 'SKILL.md'))}`,
     'enabled = true',
     '',
   ].join('\n'));
@@ -342,6 +342,9 @@ function testCodexConfigTrustAndSkillRules() {
     [trustEntry(fixture.repo, 'untrusted'), false, 'an untrusted entry'],
     [trustEntry(fixture.repo, 'trusted'), true, 'a trusted repository root'],
     [trustEntry(fixture.project, 'trusted'), false, 'a trusted subfolder that holds no .codex folder'],
+    // Codex ignores letter case in trust keys on Windows only.
+    [`[projects.${JSON.stringify(fs.realpathSync.native(fixture.repo).toUpperCase())}]\ntrust_level = "trusted"\n`,
+      process.platform === 'win32', 'a trusted entry that differs only in letter case'],
   ]) {
     write(path.join(fixture.codexHome, 'config.toml'), config);
     assert.strictEqual(fallbackApplied(invoke(fixture.environment, fixture.project)), expected,

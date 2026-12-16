@@ -1057,9 +1057,15 @@ function Get-AppServerUsageResponse {
             if ($null -eq $result) { throw "Codex app-server request $phase failed." }
             if ($phase -eq 1) {
                 $phase = 2
-                $process.StandardInput.WriteLine('{"method":"initialized"}')
-                $process.StandardInput.WriteLine('{"id":2,"method":"account/rateLimits/read","params":null}')
-                $process.StandardInput.Flush()
+                # Match Bash: a server that closed its input is reported
+                # clearly, not as a raw pipe error.
+                try {
+                    $process.StandardInput.WriteLine('{"method":"initialized"}')
+                    $process.StandardInput.WriteLine('{"id":2,"method":"account/rateLimits/read","params":null}')
+                    $process.StandardInput.Flush()
+                } catch [IO.IOException] {
+                    throw 'Codex app-server closed before the rate-limit request.'
+                }
             } else {
                 return $result
             }

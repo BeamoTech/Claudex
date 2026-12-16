@@ -5,6 +5,45 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
 
 ## [Unreleased]
 
+## [1.7.3] - 2026-12-15
+
+### Fixed
+
+- A Codex logout no longer leaves a bridged session behind when a
+  synchronization that had stalled for more than five seconds resumes after
+  it. The synchronization now checks the Codex login again after publishing,
+  withdraws the session if Codex logged out meanwhile, and publishes the new
+  token if Codex refreshed it.
+- On Windows, a Codex app server that exits early now fails the usage refresh
+  with the same clear message as on macOS and Linux instead of a raw "pipe is
+  being closed" error.
+- Codex skill rules now work as in Codex 0.178.0: `[[skills.config]]` can
+  select a skill by `name`, including `plugin:skill` names; a `path` rule
+  names the `SKILL.md` file and expands `~`, so a rule naming the skill folder
+  no longer hides a skill that Codex shows (`claudex skills` reports such a
+  rule); `config = [...]` inside `[skills]` is read; and a rule file Codex
+  rejects is ignored as a whole.
+- Codex skills inside another skill's folder, skills without a frontmatter
+  `name`, and skills of Codex plugins with a `.cursor-plugin` manifest or
+  `migrated-command-skills` folder now reach Claude Code. A linked
+  `SKILL.md` file and names over 64 characters are skipped as in Codex, and
+  `[skills.bundled] enabled = false` hides the bundled Codex skills.
+- A Codex plugin `skills` path follows the Codex rules: it must start with
+  `./`, replaces the default `skills/` folder, and falls back to it when no
+  valid path remains.
+
+### Changed
+
+- The pull request labeler runs on pull requests from this repository only.
+
+### Documentation
+
+- Listed the remaining intentional differences from Codex skill discovery,
+  and how to match a Windows administrator policy that Claude Code under WSL
+  inherits.
+- Described the lock owner transition for sessions still running Claudex
+  1.7.0 on macOS during an upgrade.
+
 ## [1.7.2] - 2026-12-15
 
 ### Fixed
@@ -921,7 +960,8 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
 - Claude in Chrome first party profile support.
 - Cross platform regression coverage in GitHub Actions.
 
-[Unreleased]: https://github.com/BeamoTech/Claudex/compare/v1.7.2...HEAD
+[Unreleased]: https://github.com/BeamoTech/Claudex/compare/v1.7.3...HEAD
+[1.7.3]: https://github.com/BeamoTech/Claudex/compare/v1.7.2...v1.7.3
 [1.7.2]: https://github.com/BeamoTech/Claudex/compare/v1.7.1...v1.7.2
 [1.7.1]: https://github.com/BeamoTech/Claudex/compare/v1.7.0...v1.7.1
 [1.7.0]: https://github.com/BeamoTech/Claudex/compare/v1.6.4...v1.7.0

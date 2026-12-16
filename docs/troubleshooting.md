@@ -155,6 +155,15 @@ it applies to. Background logs are in `~/.config/claudex/update/claudex`:
 To stop automatic installs, set `CLAUDEX_AUTO_UPDATE=notify` to be told about
 new releases instead, or `off` to disable checks.
 
+### Sessions from Claudex 1.7.0 during an upgrade on macOS
+
+Since 1.7.1, Claudex records lock owners on macOS and BSD with a start time in
+UTC and still accepts owners written by older releases. A session that still
+runs 1.7.0 cannot read the new form, so in a time zone other than UTC it can
+treat a live lock from a newer session as abandoned and take it over. This
+lasts only while 1.7.0 sessions are open; Linux and Windows are not affected.
+Restart any Claudex session that was open before the upgrade.
+
 ## Compatibility service version after an update
 
 An update installs the newly pinned compatibility service, but a service that an

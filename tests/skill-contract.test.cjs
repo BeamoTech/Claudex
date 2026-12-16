@@ -170,7 +170,9 @@ try {
     codexHome, 'plugins', 'cache', 'market', 'claude-origin', '2.0.0',
   );
   write(path.join(claudeFormatPlugin, '.claude-plugin', 'plugin.json'), JSON.stringify({
-    name: 'claude-origin', version: '2.0.0', skills: './custom-skills/',
+    // Codex reads a Claude manifest like its own: the skills value replaces
+    // the default folder, so this plugin lists both.
+    name: 'claude-origin', version: '2.0.0', skills: ['./skills', './custom-skills/'],
   }));
   writeSkill(path.join(claudeFormatPlugin, 'skills', 'visible'), 'visible');
   writeSkill(path.join(claudeFormatPlugin, 'custom-skills', 'custom-visible'), 'custom-visible');
@@ -237,7 +239,7 @@ try {
 
   write(path.join(codexHome, 'config.toml'), [
     '[[skills.config]]',
-    `path = ${JSON.stringify(disabledPluginSkill)}`,
+    `path = ${JSON.stringify(path.join(disabledPluginSkill, 'SKILL.md'))}`,
     'enabled = false',
     '',
   ].join('\n'));
@@ -362,7 +364,7 @@ try {
     expect(!first.pluginDirs.some((entry) => path.resolve(entry) === path.resolve(claudeFormatPlugin)),
       'unfiltered original Claude-format plugin was forwarded');
     expect(pluginSkillExists(first, 'claude-origin', 'visible'),
-      'default Claude plugin skill is missing when manifest extends skills paths');
+      'default Claude plugin skill is missing when the manifest lists the skills folder');
     expect(pluginSkillExists(first, 'claude-origin', 'custom-visible'),
       'custom Claude plugin skill path is missing');
     expect(!pluginSkillExists(first, 'claude-origin', 'hidden'),
@@ -413,13 +415,13 @@ try {
     '  "TEAM_GUIDE.md", # valid multiline TOML array',
     ']',
     '[[skills.config]]',
-    `path = ${JSON.stringify(inlineDisabled)}`,
+    `path = ${JSON.stringify(path.join(inlineDisabled, 'SKILL.md'))}`,
     'enabled = false',
     '[[skills.config]]',
-    `path = ${JSON.stringify(inlineReenabled)}`,
+    `path = ${JSON.stringify(path.join(inlineReenabled, 'SKILL.md'))}`,
     'enabled = false',
     '[[skills.config]]',
-    `path = ${JSON.stringify(inlineReenabled)}`,
+    `path = ${JSON.stringify(path.join(inlineReenabled, 'SKILL.md'))}`,
     'enabled = true',
     '',
   ].join('\n'));
@@ -438,7 +440,7 @@ try {
   const independentlyInlineDisabled = path.join(inlineHome, '.agents', 'skills', 'independently-inline-disabled');
   writeSkill(independentlyInlineDisabled, 'independently-inline-disabled');
   write(path.join(inlineCodexHome, 'config.toml'),
-    `skills.config = [{ path = ${JSON.stringify(independentlyInlineDisabled)}, enabled = false }]\n`);
+    `skills.config = [{ path = ${JSON.stringify(path.join(independentlyInlineDisabled, 'SKILL.md'))}, enabled = false }]\n`);
   const inlineOnly = invoke(
     environmentFor(inlineHome, inlineConfig, inlineCodexHome, emptyInventory),
     inlineRepo,
@@ -456,6 +458,150 @@ try {
   check('standalone inline-table TOML skills.config remains supported', () => {
     expect(!aliases(inlineOnly).has('independently-inline-disabled'),
       'valid dotted-key inline-table skills.config was ignored');
+  });
+
+  // Codex 0.178.0 discovery and [[skills.config]] rules (codex-rs
+  // config/src/skills_config.rs, ext/skills/src/loader/discovery.rs,
+  // plugin-materialization/src/manifest.rs, core-plugins/src/loader.rs).
+  const rulesHome = path.join(temporary, 'rules home');
+  const rulesConfig = path.join(rulesHome, '.config', 'claudex');
+  const rulesCodexHome = path.join(rulesHome, '.codex');
+  const rulesRepo = path.join(temporary, 'rules repo');
+  fs.mkdirSync(path.join(rulesRepo, '.git'), { recursive: true });
+  const userSkills = path.join(rulesHome, '.agents', 'skills');
+  writeSkill(path.join(userSkills, 'by-name'), 'by-name');
+  writeSkill(path.join(userSkills, 'folder-path'), 'folder-path');
+  writeSkill(path.join(userSkills, 'tilde'), 'tilde');
+  writeSkill(path.join(userSkills, 'both-selectors'), 'both-selectors');
+  writeSkill(path.join(userSkills, 'outer'), 'outer');
+  writeSkill(path.join(userSkills, 'outer', 'inner'), 'inner');
+  write(path.join(userSkills, 'nameless-folder', 'SKILL.md'), '---\ndescription: no name\n---\n\nBody.\n');
+  writeSkill(path.join(userSkills, 'too-long'), 'x'.repeat(65));
+  writeSkill(path.join(rulesCodexHome, 'skills', '.system', 'bundled-skill'), 'bundled-skill');
+  const linkedTarget = path.join(rulesHome, 'outside', 'SKILL.md');
+  write(linkedTarget, '---\nname: linked-file\ndescription: linked\n---\n\nBody.\n');
+  let fileLinks = true;
+  try {
+    fs.mkdirSync(path.join(userSkills, 'linked-file'), { recursive: true });
+    fs.symlinkSync(linkedTarget, path.join(userSkills, 'linked-file', 'SKILL.md'), 'file');
+  } catch { fileLinks = false; }
+
+  const rulesCache = path.join(rulesCodexHome, 'plugins', 'cache', 'market');
+  const rulesPlugin = path.join(rulesCache, 'rules-plugin', '1.0.0');
+  write(path.join(rulesPlugin, '.codex-plugin', 'plugin.json'),
+    JSON.stringify({ name: 'rules-plugin', skills: ['workflows', './../escape', './'] }));
+  writeSkill(path.join(rulesPlugin, 'workflows', 'ignored-task'), 'ignored-task');
+  writeSkill(path.join(rulesPlugin, 'skills', 'default-task'), 'default-task');
+  writeSkill(path.join(rulesPlugin, 'skills', 'plug-hidden'), 'plug-hidden');
+  writeSkill(path.join(rulesPlugin, '.codex-plugin', 'migrated-command-skills', 'migrated-task'), 'migrated-task');
+  const cursorPlugin = path.join(rulesCache, 'cursor-made', '1.0.0');
+  write(path.join(cursorPlugin, '.cursor-plugin', 'plugin.json'), JSON.stringify({ name: 'cursor-made' }));
+  writeSkill(path.join(cursorPlugin, 'skills', 'cursor-task'), 'cursor-task');
+  write(path.join(cursorPlugin, 'commands', 'cursor-command.md'), '---\ndescription: cursor command\n---\n\nRun it.\n');
+  const typedPlugin = path.join(rulesCache, 'typed', '1.0.0');
+  write(path.join(typedPlugin, '.codex-plugin', 'plugin.json'), JSON.stringify({ name: 'typed', skills: 42 }));
+  writeSkill(path.join(typedPlugin, 'skills', 'typed-task'), 'typed-task');
+  const rulesInventory = path.join(temporary, 'rules-plugins.json');
+  write(rulesInventory, JSON.stringify({ installed: ['rules-plugin', 'cursor-made', 'typed'].map((name) => ({
+    pluginId: `${name}@market`, name, marketplaceName: 'market', version: '1.0.0', installed: true, enabled: true,
+  })) }));
+
+  const rulesToml = [
+    '[skills.bundled]',
+    'enabled = false',
+    '[[skills.config]]',
+    'name = "by-name"',
+    'enabled = false',
+    '[[skills.config]]',
+    `path = ${JSON.stringify(path.join(userSkills, 'folder-path'))}`,
+    'enabled = false',
+    '[[skills.config]]',
+    'path = "~/.agents/skills/tilde/SKILL.md"',
+    'enabled = false',
+    '[[skills.config]]',
+    `path = ${JSON.stringify(path.join(userSkills, 'both-selectors', 'SKILL.md'))}`,
+    'name = "both-selectors"',
+    'enabled = false',
+    '[[skills.config]]',
+    'name = "rules-plugin:plug-hidden"',
+    'enabled = false',
+    '',
+  ].join('\n');
+  write(path.join(rulesCodexHome, 'config.toml'), rulesToml);
+  const rulesEnvironment = environmentFor(rulesHome, rulesConfig, rulesCodexHome, rulesInventory);
+  const rules = invoke(rulesEnvironment, rulesRepo);
+  const ruleAliases = aliases(rules);
+
+  check('a name rule disables a Codex skill and a plugin skill by qualified name', () => {
+    expect(!ruleAliases.has('by-name'), 'name = "by-name" did not disable the skill');
+    expect(!pluginSkillExists(rules, 'rules-plugin', 'plug-hidden'), 'name = "rules-plugin:plug-hidden" did not disable the plugin skill');
+  });
+  check('a path rule selects only the SKILL.md file, with ~ expanded', () => {
+    expect(ruleAliases.has('folder-path'), 'a folder path rule hid a skill that Codex keeps');
+    expect(!ruleAliases.has('tilde'), 'a ~ path rule was not expanded');
+  });
+  check('a rule with both path and name is ignored', () => {
+    expect(ruleAliases.has('both-selectors'), 'a rule with both selectors was applied');
+  });
+  check('a skill nested in another skill folder is found', () => {
+    expect(ruleAliases.has('outer') && ruleAliases.has('inner'), `nested skills missing: ${[...ruleAliases].join(', ')}`);
+  });
+  check('a skill without a name uses its folder name; names over 64 characters are rejected', () => {
+    expect(ruleAliases.has('nameless-folder'), 'the folder name fallback was not applied');
+    expect(![...ruleAliases].some((alias) => alias.startsWith('xxxxxxxx')), 'a 65 character name was accepted');
+  });
+  check('[skills.bundled] enabled = false hides bundled skills', () => {
+    expect(!ruleAliases.has('bundled-skill'), 'a bundled skill was bridged although bundled skills are off');
+  });
+  if (fileLinks) {
+    check('a SKILL.md that is a symbolic link is ignored', () => {
+      expect(!ruleAliases.has('linked-file'), 'a linked SKILL.md file was bridged');
+    });
+  }
+  check('Codex plugin skill paths follow the Codex manifest rules', () => {
+    expect(!pluginSkillExists(rules, 'rules-plugin', 'ignored-task'), 'a skills path without ./ was used');
+    expect(pluginSkillExists(rules, 'rules-plugin', 'default-task'), 'no fallback to skills/ when every path was invalid');
+    expect(pluginSkillExists(rules, 'rules-plugin', 'migrated-task'), 'migrated-command-skills was not read');
+    expect(pluginSkillExists(rules, 'cursor-made', 'cursor-task'), 'a .cursor-plugin manifest was not read');
+    expect(pluginSkillExists(rules, 'typed', 'typed-task'), 'a skills value of the wrong type rejected the plugin');
+  });
+
+  check('a Cursor plugin commands folder is not bridged as Claude commands', () => {
+    expect(![...ruleAliases].some((alias) => alias.includes('cursor-command')), 'a Cursor plugin command was bridged');
+  });
+  check('a [[skills.config]] path naming a folder is reported', () => {
+    expect((rules.warnings || []).some((warning) => warning.includes('names a folder')),
+      `no folder path warning: ${JSON.stringify(rules.warnings)}`);
+  });
+
+  // `config = [...]` inside a [skills] table is a rule list; `skills.config`
+  // inside another table is not.
+  write(path.join(rulesCodexHome, 'config.toml'), [
+    '[profiles.other]',
+    'skills.config = [{ name = "outer", enabled = false }]',
+    '[skills]',
+    'config = [{ name = "inner", enabled = false }]',
+    '',
+  ].join('\n'));
+  const tables = aliases(invoke(rulesEnvironment, rulesRepo));
+  check('rule arrays are read only from the [skills] table or the top level', () => {
+    expect(!tables.has('inner'), 'config = [...] inside [skills] was ignored');
+    expect(tables.has('outer'), 'skills.config inside another table was applied');
+  });
+
+  // A bundled setting Codex cannot parse also rejects the rules of its file.
+  write(path.join(rulesCodexHome, 'config.toml'), '[skills.bundled]\nenabled = "no"\n[[skills.config]]\nname = "by-name"\nenabled = false\n');
+  const badBundled = aliases(invoke(rulesEnvironment, rulesRepo));
+  check('an invalid [skills.bundled] value drops the rules of its file', () => {
+    expect(badBundled.has('by-name') && badBundled.has('bundled-skill'), 'rules applied although Codex rejects the [skills] table');
+  });
+
+  // A rule without enabled makes Codex reject the whole [skills] table.
+  write(path.join(rulesCodexHome, 'config.toml'), `${rulesToml}[[skills.config]]\nname = "outer"\n`);
+  const rejected = aliases(invoke(rulesEnvironment, rulesRepo));
+  check('an invalid [[skills.config]] entry drops every rule of that file', () => {
+    expect(rejected.has('by-name') && rejected.has('tilde'), 'rules still applied after Codex would reject the table');
+    expect(rejected.has('bundled-skill'), 'Codex leaves bundled skills on when it cannot parse [skills]');
   });
 } finally {
   fs.rmSync(temporary, { recursive: true, force: true });

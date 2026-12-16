@@ -30,7 +30,8 @@ $script:managedVariables = @(
     'FAKE_APPSERVER_RESPONSE', 'CLAUDEX_TEST_REFRESH_LOCK_AFTER_RENAME_READY_FILE',
     'CLAUDEX_TEST_REFRESH_LOCK_AFTER_RENAME_CONTINUE_FILE', 'CLAUDEX_TEST_REFRESH_LOCK_CONTENDED_READY_FILE',
     'FAKE_CODEX_LOGGED_OUT', 'FAKE_CODEX_LOGOUT_LOG', 'FAKE_REFRESH_LOG', 'FAKE_REFRESH_AUTH', 'FAKE_APPSERVER_ERROR',
-    'CLAUDEX_TEST_TOKEN_CHECK_SECONDS', 'CLAUDEX_USAGE_TIMEOUT_SECONDS'
+    'CLAUDEX_TEST_TOKEN_CHECK_SECONDS', 'CLAUDEX_USAGE_TIMEOUT_SECONDS', 'FAKE_CODEX_LOGOUT_REMOVES_AUTH',
+    'CLAUDEX_TEST_SESSION_PUBLISH_READY_FILE', 'CLAUDEX_TEST_SESSION_PUBLISH_CONTINUE_FILE', 'FAKE_APPSERVER_EXIT_AFTER_INITIALIZE'
 )
 $savedEnvironment = @{}
 foreach ($name in $script:managedVariables + @('PATH')) { $savedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
@@ -45,6 +46,8 @@ if ($arguments.Count -ge 4 -and $arguments[0] -eq '-c' -and $arguments[2] -eq 'l
 }
 if ($arguments -contains 'logout') {
     if ($env:FAKE_CODEX_LOGOUT_LOG) { [IO.File]::AppendAllText($env:FAKE_CODEX_LOGOUT_LOG, "logout`n") }
+    # Real Codex removes its file backed login.
+    if ($env:FAKE_CODEX_LOGOUT_REMOVES_AUTH -eq '1') { Remove-Item -LiteralPath (Join-Path $env:CODEX_HOME 'auth.json') -Force -ErrorAction SilentlyContinue }
     exit 0
 }
 if ($arguments -contains 'app-server' -and $env:FAKE_REFRESH_LOG) {
@@ -65,14 +68,25 @@ if ($arguments -contains 'app-server' -and $env:FAKE_REFRESH_LOG) {
     [Console]::Out.Flush()
     exit 0
 }
-if ($arguments.Count -ge 1 -and $arguments[0] -eq 'app-server' -and $env:FAKE_APPSERVER_ERROR -eq '1') {
-    Write-Output '{"id":1,"result":{}}'
-    Write-Output '{"id":2,"error":{"code":-32600,"message":"rate limits unavailable"}}'
+# Like the real server, the fakes read each request before answering it. A
+# fake that answered and exited early made the helper write into a closed
+# pipe, which failed intermittently under PowerShell 7.
+if ($arguments.Count -ge 1 -and $arguments[0] -eq 'app-server' -and $env:FAKE_APPSERVER_EXIT_AFTER_INITIALIZE -eq '1') {
+    [void] [Console]::In.ReadLine()
+    [Console]::Out.WriteLine('{"id":1,"result":{}}')
+    [Console]::Out.Flush()
+    [Console]::In.Close()
     exit 0
 }
-if ($arguments.Count -ge 1 -and $arguments[0] -eq 'app-server' -and $env:FAKE_APPSERVER_RESPONSE) {
-    Write-Output '{"id":1,"result":{}}'
-    Write-Output ('{"id":2,"result":' + [IO.File]::ReadAllText($env:FAKE_APPSERVER_RESPONSE) + '}')
+if ($arguments.Count -ge 1 -and $arguments[0] -eq 'app-server' -and ($env:FAKE_APPSERVER_ERROR -eq '1' -or $env:FAKE_APPSERVER_RESPONSE)) {
+    [void] [Console]::In.ReadLine()
+    [Console]::Out.WriteLine('{"id":1,"result":{}}')
+    [Console]::Out.Flush()
+    [void] [Console]::In.ReadLine()
+    [void] [Console]::In.ReadLine()
+    if ($env:FAKE_APPSERVER_ERROR -eq '1') { [Console]::Out.WriteLine('{"id":2,"error":{"code":-32600,"message":"rate limits unavailable"}}') }
+    else { [Console]::Out.WriteLine('{"id":2,"result":' + [IO.File]::ReadAllText($env:FAKE_APPSERVER_RESPONSE) + '}') }
+    [Console]::Out.Flush()
     exit 0
 }
 exit 2
@@ -637,6 +651,72 @@ function Test-LogoutWithoutLock {
     else { Write-Pass $name }
 }
 
+# R7b. A synchronization stalled after its source check, while a logout gives
+# up waiting for the lock and clears the bridge without it, must not restore
+# the logged out session when it resumes.
+function Test-LogoutDuringStalledSync {
+    $name = 'logout-during-stalled-sync'
+    $caseRoot = Use-TestHome $name
+    Write-SourceAuth $validAuth
+    $continue = Join-Path $caseRoot 'publish-continue'
+    $env:CLAUDEX_TEST_MODE = '1'
+    $env:CLAUDEX_TEST_SESSION_PUBLISH_READY_FILE = Join-Path $caseRoot 'publish-ready'
+    $env:CLAUDEX_TEST_SESSION_PUBLISH_CONTINUE_FILE = $continue
+    $sync = Start-Helper $sessionHelper @('sync') (Join-Path $caseRoot 'sync')
+    try {
+        if (-not (Wait-TestPath $env:CLAUDEX_TEST_SESSION_PUBLISH_READY_FILE 60)) { Write-Fail $name 'the synchronization never reached publication'; return }
+        Remove-Item Env:CLAUDEX_TEST_SESSION_PUBLISH_READY_FILE, Env:CLAUDEX_TEST_SESSION_PUBLISH_CONTINUE_FILE
+        $env:FAKE_CODEX_LOGOUT_REMOVES_AUTH = '1'
+        $logout = Invoke-Helper $sessionHelper @('logout')
+        [IO.File]::WriteAllText($continue, '', $utf8)
+        if (-not $sync.WaitForExit(90000)) { Write-Fail $name 'the synchronization did not finish'; return }
+        $syncError = [IO.File]::ReadAllText((Join-Path $caseRoot 'sync.err')) + [IO.File]::ReadAllText((Join-Path $caseRoot 'sync.out'))
+        if ($logout.ExitCode -ne 0) { Write-Fail $name "logout failed ($($logout.ExitCode)): $($logout.Output)" }
+        elseif (Test-Path -LiteralPath (Get-BridgePath)) { Write-Fail $name 'the stalled synchronization restored the bridge after logout' }
+        elseif ($sync.ExitCode -ne 11) { Write-Fail $name "the synchronization returned $($sync.ExitCode): $syncError" }
+        elseif (-not $syncError.Contains('logged out during synchronization')) { Write-Fail $name "unexpected message: $syncError" }
+        else { Write-Pass $name }
+    } finally {
+        if (-not (Test-Path -LiteralPath $continue)) { [IO.File]::WriteAllText($continue, '', $utf8) }
+        Stop-Helper $sync
+    }
+}
+
+# R7c. Codex refreshing the same login while a synchronization is paused
+# before publishing must not withdraw the session or the account selection;
+# the synchronization publishes the refreshed token instead.
+function Test-RefreshDuringStalledSync {
+    $name = 'refresh-during-stalled-sync'
+    $caseRoot = Use-TestHome $name
+    Write-SourceAuth (New-JwtAuth 86400 'before')
+    if ((Invoke-Helper $sessionHelper @('sync')).ExitCode -ne 0) { Write-Fail $name 'initial sync failed'; return }
+    Write-SourceAuth (New-JwtAuth 86400 'middle')
+    $selection = Join-Path $env:CLAUDEX_CONFIG_DIR 'codex-usage-account'
+    [IO.File]::WriteAllText($selection, "codex-claudex-managed.json`n", $utf8)
+    $continue = Join-Path $caseRoot 'publish-continue'
+    $env:CLAUDEX_TEST_MODE = '1'
+    $env:CLAUDEX_TEST_SESSION_PUBLISH_READY_FILE = Join-Path $caseRoot 'publish-ready'
+    $env:CLAUDEX_TEST_SESSION_PUBLISH_CONTINUE_FILE = $continue
+    $sync = Start-Helper $sessionHelper @('sync') (Join-Path $caseRoot 'sync')
+    try {
+        if (-not (Wait-TestPath $env:CLAUDEX_TEST_SESSION_PUBLISH_READY_FILE 60)) { Write-Fail $name 'the synchronization never reached publication'; return }
+        Remove-Item Env:CLAUDEX_TEST_SESSION_PUBLISH_READY_FILE, Env:CLAUDEX_TEST_SESSION_PUBLISH_CONTINUE_FILE
+        Write-SourceAuth (New-JwtAuth 86400 'after')
+        $refreshed = ([IO.File]::ReadAllText((Join-Path $env:CODEX_HOME 'auth.json')) | ConvertFrom-Json).tokens.access_token
+        [IO.File]::WriteAllText($continue, '', $utf8)
+        if (-not $sync.WaitForExit(90000)) { Write-Fail $name 'the synchronization did not finish'; return }
+        $syncError = [IO.File]::ReadAllText((Join-Path $caseRoot 'sync.err'))
+        $bridge = if (Test-Path -LiteralPath (Get-BridgePath)) { [IO.File]::ReadAllText((Get-BridgePath)) } else { '' }
+        if ($sync.ExitCode -ne 0) { Write-Fail $name "the synchronization returned $($sync.ExitCode): $syncError" }
+        elseif (-not $bridge.Contains($refreshed)) { Write-Fail $name 'the refreshed token was not published' }
+        elseif (-not (Test-Path -LiteralPath $selection)) { Write-Fail $name 'a same account refresh cleared the usage account selection' }
+        else { Write-Pass $name }
+    } finally {
+        if (-not (Test-Path -LiteralPath $continue)) { [IO.File]::WriteAllText($continue, '', $utf8) }
+        Stop-Helper $sync
+    }
+}
+
 # R8. CLIProxyAPI writes expired as an RFC3339 time. Only a JSON true marks a
 # credential expired; PowerShell treated any string as expired.
 function Test-ExpiredTimeStringUsable {
@@ -709,6 +789,20 @@ function Test-AppServerErrorFailsPromptly {
     else { Write-Pass $name }
 }
 
+# R10b. An app server that exits after initializing fails with the same clear
+# message as Bash, never a raw "pipe is being closed" error.
+function Test-AppServerClosedEarly {
+    $name = 'app-server-closed-early'
+    [void] (Use-TestHome $name)
+    $env:FAKE_APPSERVER_EXIT_AFTER_INITIALIZE = '1'
+    $env:CLAUDEX_USAGE_SOURCE = 'app-server'
+    $env:CLAUDEX_USAGE_TIMEOUT_SECONDS = '30'
+    $result = Invoke-Helper $usageHelper @('--refresh-cache')
+    if ($result.ExitCode -eq 0) { Write-Fail $name 'a closed app server was accepted' }
+    elseif (-not $result.Output.Contains('Codex app-server closed before') -or $result.Output.Contains('pipe')) { Write-Fail $name "unexpected message: $($result.Output)" }
+    else { Write-Pass $name }
+}
+
 # R11. The detail view names the plan instead of printing a raw value such as
 # "Hc_consumption"; an unknown plan shows the neutral ChatGPT name.
 function Test-PlanDetailNames {
@@ -729,8 +823,8 @@ $cases = @(
     'Test-LastRefreshPreserved', 'Test-UsageLimitArgumentBinding', 'Test-NullWindowsAccepted', 'Test-AppServerWindowWithoutDuration', 'Test-MissingUsedPercentUnknown',
     'Test-StatuslineCurrentUsage', 'Test-BridgeHasNoRefreshToken', 'Test-NearExpiryRefreshThroughCodex',
     'Test-RecentRefreshAttemptNotRetried', 'Test-ExpiredTokenRefreshFailure', 'Test-WatcherRefreshesNearExpiry',
-    'Test-LoggedOutMessage', 'Test-LogoutWithoutLock', 'Test-ExpiredTimeStringUsable', 'Test-AppServerPerLimitReached',
-    'Test-AppServerErrorFailsPromptly', 'Test-PlanDetailNames'
+    'Test-LoggedOutMessage', 'Test-LogoutWithoutLock', 'Test-LogoutDuringStalledSync', 'Test-RefreshDuringStalledSync', 'Test-ExpiredTimeStringUsable', 'Test-AppServerPerLimitReached',
+    'Test-AppServerErrorFailsPromptly', 'Test-AppServerClosedEarly', 'Test-PlanDetailNames'
 )
 try {
     foreach ($case in $cases) {
