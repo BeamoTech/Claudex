@@ -31,7 +31,7 @@ $script:managedVariables = @(
     'CLAUDEX_TEST_REFRESH_LOCK_AFTER_RENAME_CONTINUE_FILE', 'CLAUDEX_TEST_REFRESH_LOCK_CONTENDED_READY_FILE',
     'FAKE_CODEX_LOGGED_OUT', 'FAKE_CODEX_LOGOUT_LOG', 'FAKE_REFRESH_LOG', 'FAKE_REFRESH_AUTH', 'FAKE_APPSERVER_ERROR',
     'CLAUDEX_TEST_TOKEN_CHECK_SECONDS', 'CLAUDEX_USAGE_TIMEOUT_SECONDS', 'FAKE_CODEX_LOGOUT_REMOVES_AUTH',
-    'CLAUDEX_TEST_SESSION_PUBLISH_READY_FILE', 'CLAUDEX_TEST_SESSION_PUBLISH_CONTINUE_FILE'
+    'CLAUDEX_TEST_SESSION_PUBLISH_READY_FILE', 'CLAUDEX_TEST_SESSION_PUBLISH_CONTINUE_FILE', 'FAKE_APPSERVER_EXIT_AFTER_INITIALIZE'
 )
 $savedEnvironment = @{}
 foreach ($name in $script:managedVariables + @('PATH')) { $savedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
@@ -68,14 +68,25 @@ if ($arguments -contains 'app-server' -and $env:FAKE_REFRESH_LOG) {
     [Console]::Out.Flush()
     exit 0
 }
-if ($arguments.Count -ge 1 -and $arguments[0] -eq 'app-server' -and $env:FAKE_APPSERVER_ERROR -eq '1') {
-    Write-Output '{"id":1,"result":{}}'
-    Write-Output '{"id":2,"error":{"code":-32600,"message":"rate limits unavailable"}}'
+# Like the real server, the fakes read each request before answering it. A
+# fake that answered and exited early made the helper write into a closed
+# pipe, which failed intermittently under PowerShell 7.
+if ($arguments.Count -ge 1 -and $arguments[0] -eq 'app-server' -and $env:FAKE_APPSERVER_EXIT_AFTER_INITIALIZE -eq '1') {
+    [void] [Console]::In.ReadLine()
+    [Console]::Out.WriteLine('{"id":1,"result":{}}')
+    [Console]::Out.Flush()
+    [Console]::In.Close()
     exit 0
 }
-if ($arguments.Count -ge 1 -and $arguments[0] -eq 'app-server' -and $env:FAKE_APPSERVER_RESPONSE) {
-    Write-Output '{"id":1,"result":{}}'
-    Write-Output ('{"id":2,"result":' + [IO.File]::ReadAllText($env:FAKE_APPSERVER_RESPONSE) + '}')
+if ($arguments.Count -ge 1 -and $arguments[0] -eq 'app-server' -and ($env:FAKE_APPSERVER_ERROR -eq '1' -or $env:FAKE_APPSERVER_RESPONSE)) {
+    [void] [Console]::In.ReadLine()
+    [Console]::Out.WriteLine('{"id":1,"result":{}}')
+    [Console]::Out.Flush()
+    [void] [Console]::In.ReadLine()
+    [void] [Console]::In.ReadLine()
+    if ($env:FAKE_APPSERVER_ERROR -eq '1') { [Console]::Out.WriteLine('{"id":2,"error":{"code":-32600,"message":"rate limits unavailable"}}') }
+    else { [Console]::Out.WriteLine('{"id":2,"result":' + [IO.File]::ReadAllText($env:FAKE_APPSERVER_RESPONSE) + '}') }
+    [Console]::Out.Flush()
     exit 0
 }
 exit 2
@@ -743,6 +754,20 @@ function Test-AppServerErrorFailsPromptly {
     else { Write-Pass $name }
 }
 
+# R10b. An app server that exits after initializing fails with the same clear
+# message as Bash, never a raw "pipe is being closed" error.
+function Test-AppServerClosedEarly {
+    $name = 'app-server-closed-early'
+    [void] (Use-TestHome $name)
+    $env:FAKE_APPSERVER_EXIT_AFTER_INITIALIZE = '1'
+    $env:CLAUDEX_USAGE_SOURCE = 'app-server'
+    $env:CLAUDEX_USAGE_TIMEOUT_SECONDS = '30'
+    $result = Invoke-Helper $usageHelper @('--refresh-cache')
+    if ($result.ExitCode -eq 0) { Write-Fail $name 'a closed app server was accepted' }
+    elseif (-not $result.Output.Contains('Codex app-server closed before') -or $result.Output.Contains('pipe')) { Write-Fail $name "unexpected message: $($result.Output)" }
+    else { Write-Pass $name }
+}
+
 # R11. The detail view names the plan instead of printing a raw value such as
 # "Hc_consumption"; an unknown plan shows the neutral ChatGPT name.
 function Test-PlanDetailNames {
@@ -764,7 +789,7 @@ $cases = @(
     'Test-StatuslineCurrentUsage', 'Test-BridgeHasNoRefreshToken', 'Test-NearExpiryRefreshThroughCodex',
     'Test-RecentRefreshAttemptNotRetried', 'Test-ExpiredTokenRefreshFailure', 'Test-WatcherRefreshesNearExpiry',
     'Test-LoggedOutMessage', 'Test-LogoutWithoutLock', 'Test-LogoutDuringStalledSync', 'Test-ExpiredTimeStringUsable', 'Test-AppServerPerLimitReached',
-    'Test-AppServerErrorFailsPromptly', 'Test-PlanDetailNames'
+    'Test-AppServerErrorFailsPromptly', 'Test-AppServerClosedEarly', 'Test-PlanDetailNames'
 )
 try {
     foreach ($case in $cases) {
