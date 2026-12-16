@@ -3,6 +3,27 @@
 Canonical backlog for incomplete Claudex work. Newest items first. Verify each
 claim against current source before acting on it.
 
+## CLX-2026-12-15-08: Claudex 1.7.3 backlog release (open)
+
+- Status: open until 1.7.3 is released, packaged and on claudex.work.
+  2026-12-15, Claude Code session for the repository owner, under the
+  owner's grant to finish and release everything.
+- Repo/branch: BeamoTech/Claudex `fix/1.7.3-backlog` from `main` `db49114`.
+- Done locally with regressions that fail without the fix:
+  - CLX-2026-12-15-05 logout race: a sync stalled before publishing no
+    longer restores a session after a concurrent logout (`fef6bfe`, both
+    platforms; `logout-during-stalled-sync`).
+  - CLX-2026-12-15-02 pwsh 7 flake: the fake app servers read each request
+    like Codex; `usage-limit.ps1` reports a closed app server as Bash does
+    (`app-server-closed-early`). Helper suites pass in WSL, under pwsh 7
+    twice and under PowerShell 5.1.
+  - CLX-2026-12-14-09 labeler: moved to a same repository `pull_request`
+    trigger; verified only once a PR run starts a job.
+  - macOS lock identity transition documented in `docs/troubleshooting.md`.
+  - Windows trust key case folding test in `tests/skill-security.test.cjs`.
+- Next action: finish CLX-2026-12-15-04, CHANGELOG `[1.7.3]`, full local
+  gates, PR, release, packages, website.
+
 ## CLX-2026-12-15-07: website changelog, 1.7.0 cleanup, upstream recheck (open)
 
 - Status: open until production `/changelog` renders live, or the
