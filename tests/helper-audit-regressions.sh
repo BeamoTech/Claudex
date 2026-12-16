@@ -713,6 +713,36 @@ case_logout_during_stalled_sync() {
   else pass "$name"; fi
 }
 
+# R7c. Codex refreshing the same login while a synchronization is paused
+# before publishing must not withdraw the session or the account selection;
+# the synchronization publishes the refreshed token instead.
+case_refresh_during_stalled_sync() {
+  local name=refresh-during-stalled-sync sync_pid sync_status=0 refreshed
+  new_home "$name"
+  mkdir -p "$tmp/$name"
+  write_auth "$(jwt_auth 86400 before)"
+  "$root/codex-session" sync >/dev/null 2>&1 || { failed "$name" 'initial sync failed'; return; }
+  write_auth "$(jwt_auth 86400 middle)"
+  printf '%s\n' codex-claudex-managed.json > "$CLAUDEX_CONFIG_DIR/codex-usage-account"
+  CLAUDEX_TEST_MODE=1 \
+    CLAUDEX_TEST_SESSION_PUBLISH_READY_FILE="$tmp/$name/publish-ready" \
+    CLAUDEX_TEST_SESSION_PUBLISH_CONTINUE_FILE="$tmp/$name/publish-continue" \
+    "$root/codex-session" sync >/dev/null 2>"$tmp/$name/sync-err" &
+  sync_pid=$!
+  if ! wait_file "$tmp/$name/publish-ready"; then
+    : > "$tmp/$name/publish-continue"; wait "$sync_pid" 2>/dev/null
+    failed "$name" 'the synchronization never reached publication'; return
+  fi
+  write_auth "$(jwt_auth 86400 after)"
+  refreshed=$(jq -r '.tokens.access_token' "$CODEX_HOME/auth.json")
+  : > "$tmp/$name/publish-continue"
+  wait "$sync_pid" || sync_status=$?
+  if (( sync_status != 0 )); then failed "$name" "the synchronization returned $sync_status: $(<"$tmp/$name/sync-err")"
+  elif ! grep -F "$refreshed" "$(bridge_file)" >/dev/null 2>&1; then failed "$name" 'the refreshed token was not published'
+  elif [[ ! -e "$CLAUDEX_CONFIG_DIR/codex-usage-account" ]]; then failed "$name" 'a same account refresh cleared the usage account selection'
+  else pass "$name"; fi
+}
+
 # R8. A JSON-RPC error from the app server fails at once, as on Windows,
 # instead of waiting for the full timeout.
 case_appserver_error_fails_promptly() {
@@ -898,6 +928,7 @@ for case_name in \
   case_logged_out_message \
   case_logout_without_lock \
   case_logout_during_stalled_sync \
+  case_refresh_during_stalled_sync \
   case_appserver_error_fails_promptly \
   case_allowed_false_preserved \
   case_expired_time_string_is_usable \

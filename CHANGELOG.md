@@ -11,16 +11,18 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
 
 - A Codex logout no longer leaves a bridged session behind when a
   synchronization that had stalled for more than five seconds resumes after
-  it. The synchronization now checks the Codex login again after publishing
-  and withdraws the session if Codex logged out meanwhile.
+  it. The synchronization now checks the Codex login again after publishing,
+  withdraws the session if Codex logged out meanwhile, and publishes the new
+  token if Codex refreshed it.
 - On Windows, a Codex app server that exits early now fails the usage refresh
   with the same clear message as on macOS and Linux instead of a raw "pipe is
   being closed" error.
 - Codex skill rules now work as in Codex 0.178.0: `[[skills.config]]` can
   select a skill by `name`, including `plugin:skill` names; a `path` rule
   names the `SKILL.md` file and expands `~`, so a rule naming the skill folder
-  no longer hides a skill that Codex shows; and a rule file Codex rejects is
-  ignored as a whole.
+  no longer hides a skill that Codex shows (`claudex skills` reports such a
+  rule); `config = [...]` inside `[skills]` is read; and a rule file Codex
+  rejects is ignored as a whole.
 - Codex skills inside another skill's folder, skills without a frontmatter
   `name`, and skills of Codex plugins with a `.cursor-plugin` manifest or
   `migrated-command-skills` folder now reach Claude Code. A linked

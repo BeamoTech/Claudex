@@ -497,6 +497,7 @@ try {
   const cursorPlugin = path.join(rulesCache, 'cursor-made', '1.0.0');
   write(path.join(cursorPlugin, '.cursor-plugin', 'plugin.json'), JSON.stringify({ name: 'cursor-made' }));
   writeSkill(path.join(cursorPlugin, 'skills', 'cursor-task'), 'cursor-task');
+  write(path.join(cursorPlugin, 'commands', 'cursor-command.md'), '---\ndescription: cursor command\n---\n\nRun it.\n');
   const typedPlugin = path.join(rulesCache, 'typed', '1.0.0');
   write(path.join(typedPlugin, '.codex-plugin', 'plugin.json'), JSON.stringify({ name: 'typed', skills: 42 }));
   writeSkill(path.join(typedPlugin, 'skills', 'typed-task'), 'typed-task');
@@ -563,6 +564,36 @@ try {
     expect(pluginSkillExists(rules, 'rules-plugin', 'migrated-task'), 'migrated-command-skills was not read');
     expect(pluginSkillExists(rules, 'cursor-made', 'cursor-task'), 'a .cursor-plugin manifest was not read');
     expect(pluginSkillExists(rules, 'typed', 'typed-task'), 'a skills value of the wrong type rejected the plugin');
+  });
+
+  check('a Cursor plugin commands folder is not bridged as Claude commands', () => {
+    expect(![...ruleAliases].some((alias) => alias.includes('cursor-command')), 'a Cursor plugin command was bridged');
+  });
+  check('a [[skills.config]] path naming a folder is reported', () => {
+    expect((rules.warnings || []).some((warning) => warning.includes('names a folder')),
+      `no folder path warning: ${JSON.stringify(rules.warnings)}`);
+  });
+
+  // `config = [...]` inside a [skills] table is a rule list; `skills.config`
+  // inside another table is not.
+  write(path.join(rulesCodexHome, 'config.toml'), [
+    '[profiles.other]',
+    'skills.config = [{ name = "outer", enabled = false }]',
+    '[skills]',
+    'config = [{ name = "inner", enabled = false }]',
+    '',
+  ].join('\n'));
+  const tables = aliases(invoke(rulesEnvironment, rulesRepo));
+  check('rule arrays are read only from the [skills] table or the top level', () => {
+    expect(!tables.has('inner'), 'config = [...] inside [skills] was ignored');
+    expect(tables.has('outer'), 'skills.config inside another table was applied');
+  });
+
+  // A bundled setting Codex cannot parse also rejects the rules of its file.
+  write(path.join(rulesCodexHome, 'config.toml'), '[skills.bundled]\nenabled = "no"\n[[skills.config]]\nname = "by-name"\nenabled = false\n');
+  const badBundled = aliases(invoke(rulesEnvironment, rulesRepo));
+  check('an invalid [skills.bundled] value drops the rules of its file', () => {
+    expect(badBundled.has('by-name') && badBundled.has('bundled-skill'), 'rules applied although Codex rejects the [skills] table');
   });
 
   // A rule without enabled makes Codex reject the whole [skills] table.

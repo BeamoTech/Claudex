@@ -682,6 +682,41 @@ function Test-LogoutDuringStalledSync {
     }
 }
 
+# R7c. Codex refreshing the same login while a synchronization is paused
+# before publishing must not withdraw the session or the account selection;
+# the synchronization publishes the refreshed token instead.
+function Test-RefreshDuringStalledSync {
+    $name = 'refresh-during-stalled-sync'
+    $caseRoot = Use-TestHome $name
+    Write-SourceAuth (New-JwtAuth 86400 'before')
+    if ((Invoke-Helper $sessionHelper @('sync')).ExitCode -ne 0) { Write-Fail $name 'initial sync failed'; return }
+    Write-SourceAuth (New-JwtAuth 86400 'middle')
+    $selection = Join-Path $env:CLAUDEX_CONFIG_DIR 'codex-usage-account'
+    [IO.File]::WriteAllText($selection, "codex-claudex-managed.json`n", $utf8)
+    $continue = Join-Path $caseRoot 'publish-continue'
+    $env:CLAUDEX_TEST_MODE = '1'
+    $env:CLAUDEX_TEST_SESSION_PUBLISH_READY_FILE = Join-Path $caseRoot 'publish-ready'
+    $env:CLAUDEX_TEST_SESSION_PUBLISH_CONTINUE_FILE = $continue
+    $sync = Start-Helper $sessionHelper @('sync') (Join-Path $caseRoot 'sync')
+    try {
+        if (-not (Wait-TestPath $env:CLAUDEX_TEST_SESSION_PUBLISH_READY_FILE 60)) { Write-Fail $name 'the synchronization never reached publication'; return }
+        Remove-Item Env:CLAUDEX_TEST_SESSION_PUBLISH_READY_FILE, Env:CLAUDEX_TEST_SESSION_PUBLISH_CONTINUE_FILE
+        Write-SourceAuth (New-JwtAuth 86400 'after')
+        $refreshed = ([IO.File]::ReadAllText((Join-Path $env:CODEX_HOME 'auth.json')) | ConvertFrom-Json).tokens.access_token
+        [IO.File]::WriteAllText($continue, '', $utf8)
+        if (-not $sync.WaitForExit(90000)) { Write-Fail $name 'the synchronization did not finish'; return }
+        $syncError = [IO.File]::ReadAllText((Join-Path $caseRoot 'sync.err'))
+        $bridge = if (Test-Path -LiteralPath (Get-BridgePath)) { [IO.File]::ReadAllText((Get-BridgePath)) } else { '' }
+        if ($sync.ExitCode -ne 0) { Write-Fail $name "the synchronization returned $($sync.ExitCode): $syncError" }
+        elseif (-not $bridge.Contains($refreshed)) { Write-Fail $name 'the refreshed token was not published' }
+        elseif (-not (Test-Path -LiteralPath $selection)) { Write-Fail $name 'a same account refresh cleared the usage account selection' }
+        else { Write-Pass $name }
+    } finally {
+        if (-not (Test-Path -LiteralPath $continue)) { [IO.File]::WriteAllText($continue, '', $utf8) }
+        Stop-Helper $sync
+    }
+}
+
 # R8. CLIProxyAPI writes expired as an RFC3339 time. Only a JSON true marks a
 # credential expired; PowerShell treated any string as expired.
 function Test-ExpiredTimeStringUsable {
@@ -788,7 +823,7 @@ $cases = @(
     'Test-LastRefreshPreserved', 'Test-UsageLimitArgumentBinding', 'Test-NullWindowsAccepted', 'Test-AppServerWindowWithoutDuration', 'Test-MissingUsedPercentUnknown',
     'Test-StatuslineCurrentUsage', 'Test-BridgeHasNoRefreshToken', 'Test-NearExpiryRefreshThroughCodex',
     'Test-RecentRefreshAttemptNotRetried', 'Test-ExpiredTokenRefreshFailure', 'Test-WatcherRefreshesNearExpiry',
-    'Test-LoggedOutMessage', 'Test-LogoutWithoutLock', 'Test-LogoutDuringStalledSync', 'Test-ExpiredTimeStringUsable', 'Test-AppServerPerLimitReached',
+    'Test-LoggedOutMessage', 'Test-LogoutWithoutLock', 'Test-LogoutDuringStalledSync', 'Test-RefreshDuringStalledSync', 'Test-ExpiredTimeStringUsable', 'Test-AppServerPerLimitReached',
     'Test-AppServerErrorFailsPromptly', 'Test-AppServerClosedEarly', 'Test-PlanDetailNames'
 )
 try {

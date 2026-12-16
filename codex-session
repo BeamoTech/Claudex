@@ -934,18 +934,20 @@ sync_session() {
       # it, so a synchronization stalled between its source check and the
       # publication above could otherwise restore a session after logout.
       # Codex removes its source before Claudex clears the bridge, so checking
-      # the source after publishing closes that window.
-      current_json=""
-      [[ ! -r "$codex_auth_file" ]] || current_json=$(<"$codex_auth_file") || current_json=""
-      if [[ "$(printf '%s' "$current_json" | json_fingerprint)" != "$source_fingerprint" ]]; then
+      # the source after publishing closes that window. Any other change, such
+      # as Codex refreshing its token, is published by the next attempt.
+      if [[ ! -e "$codex_auth_file" ]]; then
         if [[ -r "$bridge_auth_file" && "$(json_fingerprint < "$bridge_auth_file")" == "$published_fingerprint" ]]; then
           clear_owned_session_state || { release_session_sync_lock; return 1; }
         fi
         release_session_sync_lock
-        if [[ ! -e "$codex_auth_file" ]]; then
-          fail 'Codex logged out during synchronization; the local Claudex bridge session was withdrawn.'
-          return 11
-        fi
+        fail 'Codex logged out during synchronization; the local Claudex bridge session was withdrawn.'
+        return 11
+      fi
+      current_json=""
+      [[ ! -r "$codex_auth_file" ]] || current_json=$(<"$codex_auth_file") || current_json=""
+      if [[ "$(printf '%s' "$current_json" | json_fingerprint)" != "$source_fingerprint" ]]; then
+        release_session_sync_lock
         continue
       fi
     else

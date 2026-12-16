@@ -68,7 +68,9 @@ strings, replaces the default `skills/` folder. Each path must start with
 other paths are reported and ignored, and when none remains the default
 `skills/` folder is used. A `skills` value of another type is ignored. Skills
 in `.codex-plugin/migrated-command-skills` are included when that folder
-exists. Plugin skills are named `plugin:skill` after the manifest `name`.
+exists. Plugin skills are named `plugin:skill` after the manifest `name`. A
+`commands/` folder is bridged only from a `.claude-plugin` manifest; Codex
+offers the commands of its own plugins as `migrated-command-skills`.
 
 ## Codex instructions
 
@@ -238,14 +240,18 @@ system or project config files.
 - A rule selects a skill by `path` or by `name`, never both; a rule with both
   or neither is ignored.
 - `path` names the skill's `SKILL.md` file. A path to the skill folder
-  selects nothing. `~` and paths relative to the config folder are resolved.
+  selects nothing, and `claudex skills` reports it. `~` and paths relative to
+  the config folder are resolved.
 - `name` must equal the skill name exactly, including letter case. A plugin
   skill is matched by its qualified name, such as `github:yeet`.
 - When several rules select one skill, the last one decides, so a later
   `enabled = true` turns a skill back on.
-- A rule without a boolean `enabled`, or a `path` or `name` that is not a
-  string, makes Codex reject the whole `[skills]` table: every rule in the
-  file is then ignored and bundled skills stay on.
+- Rules are read from `[[skills.config]]` tables, a top level
+  `skills.config = [...]` array, or `config = [...]` inside `[skills]`.
+- A rule without a boolean `enabled`, a `path` or `name` that is not a
+  string, or a `[skills.bundled]` `enabled` that is not a boolean makes Codex
+  reject the whole `[skills]` table: every rule in the file is then ignored
+  and bundled skills stay on.
 
 Rules passed to a single Codex run with `codex -c` do not exist outside that
 run, so they do not affect Claudex.

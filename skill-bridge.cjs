@@ -799,8 +799,21 @@ function readCodexSkillRules(file) {
     events.push({ index: header.index, ...readConfig(source.slice(bodyStart, bodyEnd)) });
   }
 
-  const inlinePattern = /(?:^|\n)\s*(?:"skills"|'skills'|skills)\s*\.\s*(?:"config"|'config'|config)\s*=\s*\[/gm;
+  // `skills.config = [...]` at the top level, or `config = [...]` inside a
+  // `[skills]` table; the same keys inside any other table are not rules.
+  const headers = [...source.matchAll(/^\s*(\[\[?)\s*([^\][]+?)\s*\]\]?\s*(?:#.*)?$/gm)]
+    .map((header) => ({ index: header.index, keys: splitTomlDottedKey(header[2]) || [], array: header[1] === '[[' }));
+  const tableAt = (index) => {
+    let current = null;
+    for (const header of headers) if (header.index < index) current = header;
+    return current;
+  };
+  const inlinePattern = /(?:^|\n)\s*(?:(?:"skills"|'skills'|skills)\s*\.\s*)?(?:"config"|'config'|config)\s*=\s*\[/gm;
   for (const inline of source.matchAll(inlinePattern)) {
+    const table = tableAt(inline.index + (inline[0].startsWith('\n') ? 1 : 0));
+    const dotted = /skills['"]?\s*\./.test(inline[0]);
+    const inSkillsTable = Boolean(table && !table.array && table.keys.length === 1 && table.keys[0] === 'skills');
+    if (dotted ? Boolean(table) : !inSkillsTable) continue;
     const open = inline.index + inline[0].lastIndexOf('[');
     const close = tomlBalancedEnd(source, open, '[', ']');
     if (close < 0) continue;
@@ -817,11 +830,12 @@ function readCodexSkillRules(file) {
     }
   }
 
-  invalid = invalid || events.some((event) => typeof event.enabled !== 'boolean');
+  invalid = invalid || events.some((event) => typeof event.enabled !== 'boolean')
+    || codexBundledSetting(source) === 'invalid';
   return { events: events.sort((left, right) => left.index - right.index), invalid, present: true };
 }
 
-function parseDisabledCodexSkills() {
+function parseDisabledCodexSkills(warnings = []) {
   const rules = [];
   for (const file of [path.join(codexHome, 'config.toml')]) {
     const baseDirectory = path.dirname(file);
@@ -834,6 +848,9 @@ function parseDisabledCodexSkills() {
       if (hasPath) {
         const expanded = expandHome(event.path);
         const configured = path.isAbsolute(expanded) ? expanded : path.resolve(baseDirectory, expanded);
+        if (existsDirectory(configured)) {
+          warnings.push(`Codex [[skills.config]] path ${event.path} names a folder and selects nothing; name the skill's SKILL.md file.`);
+        }
         rules.push({ path: canonical(configured), enabled: event.enabled });
       } else if (name) {
         rules.push({ name, enabled: event.enabled });
@@ -843,6 +860,34 @@ function parseDisabledCodexSkills() {
   return rules;
 }
 
+// `[skills.bundled] enabled` in one Codex config file: true, false, null when
+// unset, or 'invalid' for a value Codex cannot parse.
+function codexBundledSetting(source) {
+  let setting = null;
+  let table = null;
+  for (const line of source.split(/\r?\n/)) {
+    const header = line.match(/^\s*\[\s*([^\][]+?)\s*\]\s*(?:#.*)?$/);
+    if (header) { table = splitTomlDottedKey(header[1]); continue; }
+    if (/^\s*\[/.test(line)) { table = null; continue; }
+    const assignment = tomlAssignment(line);
+    if (!assignment) continue;
+    const keys = [...(table || []), ...assignment.keys];
+    let value = null;
+    if (keys.length === 3 && keys[0] === 'skills' && keys[1] === 'bundled' && keys[2] === 'enabled') value = assignment.value;
+    else if (keys.length === 2 && keys[0] === 'skills' && keys[1] === 'bundled') {
+      const inline = assignment.value.match(/^\{([\s\S]*)\}$/);
+      for (const piece of inline ? splitTomlTopLevel(inline[1]) : []) {
+        const field = tomlAssignment(piece);
+        if (field && field.keys.length === 1 && field.keys[0] === 'enabled') value = field.value;
+      }
+    }
+    if (value === null) continue;
+    if (!/^(?:true|false)$/.test(value.trim())) return 'invalid';
+    setting = value.trim() === 'true';
+  }
+  return setting;
+}
+
 // `[skills.bundled] enabled = false` in the effective Codex config hides the
 // bundled skills in CODEX_HOME/skills/.system (codex-rs skills_config.rs
 // bundled_skills_enabled_from_stack); the last layer that sets it wins. A
@@ -850,30 +895,11 @@ function parseDisabledCodexSkills() {
 function codexBundledSkillsEnabled(files) {
   let enabled = true;
   for (const file of files) {
-    let source;
-    try { source = fs.readFileSync(file, 'utf8'); } catch { continue; }
+    if (!existsFile(file)) continue;
     if (readCodexSkillRules(file).invalid) return true;
-    let table = null;
-    for (const line of source.split(/\r?\n/)) {
-      const header = line.match(/^\s*\[\s*([^\][]+?)\s*\]\s*(?:#.*)?$/);
-      if (header) { table = splitTomlDottedKey(header[1]); continue; }
-      if (/^\s*\[/.test(line)) { table = null; continue; }
-      const assignment = tomlAssignment(line);
-      if (!assignment) continue;
-      const keys = [...(table || []), ...assignment.keys];
-      let value = null;
-      if (keys.length === 3 && keys[0] === 'skills' && keys[1] === 'bundled' && keys[2] === 'enabled') value = assignment.value;
-      else if (keys.length === 2 && keys[0] === 'skills' && keys[1] === 'bundled') {
-        const inline = assignment.value.match(/^\{([\s\S]*)\}$/);
-        for (const piece of inline ? splitTomlTopLevel(inline[1]) : []) {
-          const field = tomlAssignment(piece);
-          if (field && field.keys.length === 1 && field.keys[0] === 'enabled') value = field.value;
-        }
-      }
-      if (value === null) continue;
-      if (!/^(?:true|false)$/.test(value.trim())) return true;
-      enabled = value.trim() === 'true';
-    }
+    let setting = null;
+    try { setting = codexBundledSetting(fs.readFileSync(file, 'utf8')); } catch { continue; }
+    if (setting !== null) enabled = setting;
   }
   return enabled;
 }
@@ -1461,7 +1487,9 @@ function discoverPluginContents(pluginRoot, metadata, candidates, disabled, warn
       recursive: metadata.provider === 'codex' && canonical(root) !== canonical(pluginRoot),
     }, candidates, disabled, warnings);
   }
-  if (!/\.codex-plugin[\\/]plugin\.json$/i.test(manifestFile || '')) {
+  // Codex exposes commands only through migrated-command-skills, so commands
+  // folders are bridged for Claude manifests only, not Codex or Cursor ones.
+  if (!/\.(?:codex|cursor)-plugin[\\/]plugin\.json$/i.test(manifestFile || '')) {
     // A manifest `commands` value replaces the default ./commands folder, as
     // Claude Code documents for plugin.json; list ./commands to keep it.
     const configuredCommands = manifest && manifest.commands;
@@ -2112,7 +2140,7 @@ function discover(projectDir, scopeMode = SCOPE_PROJECT) {
   const codexConfig = effectiveCodexProjectConfig(projectDir, repoRoot, globalOnly);
   const instructions = discoverInstructions(projectDir, repoRoot, warnings, codexConfig, globalOnly);
   const directories = globalOnly ? [] : ancestry(projectDir, repoRoot);
-  const disabled = parseDisabledCodexSkills();
+  const disabled = parseDisabledCodexSkills(warnings);
   const claudeSettings = mergedClaudeSettings(projectDir, repoRoot, globalOnly);
   const nativeClaudeSettings = mergedClaudeSettings(projectDir, repoRoot, globalOnly, configDir);
   const nativeNames = discoverNativeReservedNames(globalOnly ? null : projectDir, repoRoot);

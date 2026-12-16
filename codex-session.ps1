@@ -1263,19 +1263,18 @@ function Sync-Session {
                 # check and the publication above could otherwise restore a
                 # session after logout. Codex removes its source before Claudex
                 # clears the bridge, so checking the source after publishing
-                # closes that window.
-                try { $afterFingerprint = Get-TextFingerprint ([IO.File]::ReadAllText($codexAuthFile)) }
-                catch { $afterFingerprint = 'unreadable' }
-                if ($afterFingerprint -ne $sourceFingerprint) {
+                # closes that window. Any other change, such as Codex refreshing
+                # its token, is published by the next attempt.
+                if (-not (Test-Path -LiteralPath $codexAuthFile)) {
                     try { $bridgeFingerprint = Get-TextFingerprint ([IO.File]::ReadAllText($bridgeAuthFile)) }
                     catch { $bridgeFingerprint = '' }
                     if ($bridgeFingerprint -eq $publishedFingerprint) { Clear-OwnedSessionState }
-                    if (-not (Test-Path -LiteralPath $codexAuthFile)) {
-                        Write-Failure 'Codex logged out during synchronization; the local Claudex bridge session was withdrawn.'
-                        return 11
-                    }
-                    continue
+                    Write-Failure 'Codex logged out during synchronization; the local Claudex bridge session was withdrawn.'
+                    return 11
                 }
+                try { $afterFingerprint = Get-TextFingerprint ([IO.File]::ReadAllText($codexAuthFile)) }
+                catch { $afterFingerprint = 'unreadable' }
+                if ($afterFingerprint -ne $sourceFingerprint) { continue }
             }
             $script:lastSessionSyncFingerprint = $sourceFingerprint
             return 0
