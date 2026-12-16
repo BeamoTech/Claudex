@@ -3,9 +3,9 @@
 Canonical backlog for incomplete Claudex work. Newest items first. Verify each
 claim against current source before acting on it.
 
-## CLX-2026-12-15-08: Claudex 1.7.3 backlog release (open)
+## CLX-2026-12-15-08: Claudex 1.7.3 backlog release (done)
 
-- Status: open until 1.7.3 is released, packaged and on claudex.work.
+- Status: done 2026-12-16; 1.7.3 is released, packaged and on claudex.work.
   2026-12-15, Claude Code session for the repository owner, under the
   owner's grant to finish and release everything.
 - Repo/branch: BeamoTech/Claudex `fix/1.7.3-backlog` from `main` `db49114`,
@@ -34,9 +34,30 @@ claim against current source before acting on it.
   all fixed in `b641be3` with regressions. Disputed with source evidence:
   name trimming and the version folder name fallback match `codex-rs`.
 - Checks: `npm test`, `check-docs`, skill suites on Windows and WSL; full
-  `./test.sh` in WSL passed on `f1c90fe`. Pending on `b641be3`: full
-  `./test.sh` and `test.ps1`, then hosted CI on the PR.
-- Next action: PR, CI, merge, tag `v1.7.3`, packages, website.
+  `./test.sh` (WSL) and `test.ps1` (Windows PowerShell 5.1, clean clone)
+  passed on `b641be3`. PR #45: all 11 checks passed on `480d1d9`, including
+  the labeler job, which now starts and succeeds (closes the labeler part of
+  CLX-2026-12-14-09). Squash merged as `4fe0b02`, tree equal to `480d1d9`.
+- Release: annotated tag `v1.7.3` on `4fe0b02`; release workflow run
+  49729199219 passed the full matrix and published an immutable latest
+  release. `claudex-1.7.3.tar.gz`
+  `395cfac90825d94b2d9035c41532f49cf7ee6c8978e6492b632098fdee764216` and
+  `claudex-1.7.3-windows.zip`
+  `60dcf7808b360e1e69da5d2d9c90509d3ac425e834ee6f7011f37d10f7a304ea`,
+  recomputed locally and equal to `SHA256SUMS`; both archives report
+  1.7.3.
+- Packages: `BeamoTech/homebrew-tap` `776199b` and `BeamoTech/scoop-bucket`
+  `a779563`; `verify-claudex.yml` runs 49732428732 and 49732442167 passed.
+- Website: PR `BeamoTech/claudex-website#8` (squash `f0e12ea`, independent
+  review with three wording fixes, 56/56 in WSL) features 1.7.3 and
+  regenerates the fallback page. Deployed as version
+  `91613a98-c63c-4fbf-8727-4853fcb8b36a` with routes this time. Production
+  home page equals `main`; `/changelog` renders v1.7.3 live, byte identical
+  to the fallback. The first stored token was rejected as invalid and the
+  second had already expired; the third worked. All three token files were
+  deleted.
+- Next action: none. Greptile availability stays open in
+  CLX-2026-12-14-09.
 
 ## CLX-2026-12-15-07: website changelog, 1.7.0 cleanup, upstream recheck (done)
 
@@ -401,9 +422,9 @@ claim against current source before acting on it.
   (app `greptile-apps`) is created on every new commit and stays `queued`,
   so GitHub delivers the events and Greptile never processes them. The
   cause is on Greptile's side (dashboard repository selection or plan).
-- Next action: confirm the labeler job runs on the 1.7.3 PR; owner checks
-  the Greptile dashboard (repository selection, review triggers, plan
-  status) for the BeamoTech org.
+- Labeler: fixed; the job ran and succeeded on PR #45 (2026-12-16).
+- Next action: owner checks the Greptile dashboard (repository selection,
+  review triggers, plan status) for the BeamoTech org.
 - Blockers: the Greptile dashboard needs the owner's login. Until review
   returns, every PR needs a recorded independent review of the final diff
   (AGENTS.md, Greptile rules).
