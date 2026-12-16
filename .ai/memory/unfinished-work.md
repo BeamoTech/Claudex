@@ -3,6 +3,47 @@
 Canonical backlog for incomplete Claudex work. Newest items first. Verify each
 claim against current source before acting on it.
 
+## CLX-2026-12-15-07: website changelog, 1.7.0 cleanup, upstream recheck (open)
+
+- Status: open until the merged website change is deployed. 2026-12-15, Claude Code session for the repository owner, under
+  the owner's full release grant.
+- Request: clean up the 1.7.0 leftover worktrees and branches, put the
+  release changes on claudex.work, and make sure everything is pushed.
+- Cleanup done: six clean T3 worktrees under `~/.t3/worktrees/Claudex`
+  removed through Git, with the seven `t3/*` branches and
+  `fix/gpt6-models-and-production-audit`; every branch was an ancestor of
+  that branch, whose tree equals `d0ada93`. WSL clones `~/claudex-autoupdate`,
+  `~/claudex-final`, `~/claudex-helper-audit`, `~/claudex-launcher-fix`,
+  `~/claudex-old`, `~/claudex-ae92-base` and `~/claudex-ae92-fixed`, the sync
+  script and the Claudex test logs from 2026-12-14 removed after checking
+  that every file and commit in them already exists in the repository
+  history (only line endings of the `.cmd` files differed). Logs of other
+  projects in the WSL home were kept. Website branches of merged PRs #1 to #4
+  deleted locally and on GitHub.
+- Website: PR `BeamoTech/claudex-website#5` squash merged as `7ef5760`
+  (tree identical to the reviewed head `aeacd0e`). The Worker renders
+  `/changelog` from the `CHANGELOG.md` of the latest release tag (10 minute
+  edge cache, failures cached 60 seconds, one 3 second deadline) and falls
+  back to `public/changelog.html`; the home page gains a "What's new"
+  section for 1.7.0 to 1.7.2. An independent AI review of `86d37c4` found
+  four Worker issues, three copy inaccuracies and one parser gap, all fixed
+  in `aeacd0e` with regressions; the record is on the PR. `npm test` 50/50
+  in WSL; `wrangler dev` served the live page
+  (`x-changelog-source: v1.7.2`), byte identical to the fallback.
+- Not deployed: the Cloudflare token request on 2026-12-15 timed out
+  without an answer, so production still serves `2a0d8f2` and `/changelog`
+  returns 404 there.
+- Upstream on 2026-12-15: Claude Code 2.1.348 (help wording only), Codex CLI
+  0.178.0 (login status and both app server methods still answer),
+  CLIProxyAPI 8.1.27 unchanged. No Claudex release needed.
+- Next action: with a Cloudflare token (Workers Scripts and Workers Routes
+  edit on `claudex.work`), run `npm run deploy` from an LF clone of `main`
+  (`git -c core.autocrlf=false clone`, Node 22 or later), then verify that
+  production `/changelog` answers 200 with `x-changelog-source: v1.7.2`,
+  that `/` shows the "What's new" section, and that `www` and `http` still
+  redirect in one hop.
+- Blockers: the Cloudflare token, which only the owner can provide.
+
 ## CLX-2026-12-15-06: Claudex 1.7.2 package entry output fix (done)
 
 - Status: done. 2026-12-15, Claude Code session for the repository owner,
@@ -322,7 +363,8 @@ claim against current source before acting on it.
     (`microsoft/winget-pkgs` PR 403006); CODEOWNERS, MAINTAINERS and LICENSE
     name `jallieson` (`322085a`); Claude Code and Codex CLI stay unpinned by
     decision (`docs/installation.md`).
-- Local cleanup from 1.7.0, not yet done: six clean T3 worktrees under
+- Local cleanup from 1.7.0: done 2026-12-15 (CLX-2026-12-15-07). Original:
+  six clean T3 worktrees under
   `~/.t3/worktrees/Claudex`, the seven local `t3/*` branches, the local
   `fix/gpt6-models-and-production-audit` branch (tree identical to
   `d0ada93`), and WSL clones `~/claudex-autoupdate`, `~/claudex-final`,
@@ -333,9 +375,8 @@ claim against current source before acting on it.
   `~/b32`, `~/cc-preload-bisect`, the `bash:3.2` image, agent worktrees)
   was removed on 2026-12-15.
 - Acceptance criteria: the release approval decision recorded here; the
-  local cleanup done or each item kept with a reason.
-- Next action: owner decides on a release approval gate; clean up the 1.7.0
-  leftovers listed above.
+  local cleanup done or each item kept with a reason (done).
+- Next action: owner decides on a release approval gate.
 - Blockers: the owner decision; nothing else.
 ## CLX-2026-12-14-07: Claudex 1.7.0 release closeout
 

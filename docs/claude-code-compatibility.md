@@ -1,7 +1,10 @@
 # Claude Code and Codex compatibility
 
 This matrix was rechecked with live safe `--help` and `--version` probes against
-Claude Code 2.1.347 and Codex CLI 0.172.0 in December 2026. The default Claudex mode
+Claude Code 2.1.347 and Codex CLI 0.172.0 in December 2026. Claude Code 2.1.348
+changes only help wording, and Codex CLI 0.178.0 still provides `codex login
+status` and the app server `account/read` and `account/rateLimits/read`
+methods (checked 2026-12-15). The default Claudex mode
 is a Claude Code harness
 backed by Codex GPT models, not a fork of either coding harness. Its interactive
 UI, tools, transcripts, and machine output protocol remain Claude Code's. Codex

@@ -173,7 +173,10 @@ Private config: `~/.config/claudex/env`; `env.example` documents model, permissi
 
 ## Releasing
 
-Release clean `main` after CI passes: align `CHANGELOG.md` and `package.json`, turn Unreleased into SemVer, tag/push `vMAJOR.MINOR.PATCH`, publish GitHub Release, then update Homebrew/Scoop with exact asset hashes.
+Release clean `main` after CI passes: align `CHANGELOG.md` and `package.json`, turn Unreleased into SemVer, tag/push `vMAJOR.MINOR.PATCH`, publish GitHub Release, then update Homebrew/Scoop with exact asset hashes. The
+claudex.work `/changelog` page follows the latest release by itself; in the
+`claudex-website` repository, run `npm run changelog`, update the "What's new"
+cards, test and deploy so the fallback page and home page match the release.
 
 <!-- BEGIN BEAMO UNFINISHED WORK -->
 ## Unfinished work
