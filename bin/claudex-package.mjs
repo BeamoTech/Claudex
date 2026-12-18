@@ -308,10 +308,21 @@ function run(command, args, env = process.env) {
   });
 }
 
+function windowsPowerShellEnv(baseEnv) {
+  const cleaned = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    // Strip an inherited PowerShell 7 PSModulePath so Windows PowerShell 5.1
+    // builds its own module path instead of loading incompatible PS7 types.
+    if (key.toLowerCase() === 'psmodulepath') continue;
+    cleaned[key] = value;
+  }
+  return cleaned;
+}
+
 async function runInstaller(login) {
   process.stderr.write(`claudex: preparing ${packageName} ${version}...\n`);
   const installerEnvironment = {
-    ...process.env,
+    ...(isWindows ? windowsPowerShellEnv(process.env) : process.env),
     CLAUDEX_BIN_DIR: binDir,
     CLAUDEX_INSTALL_METHOD: installMethod,
     CLAUDEX_PACKAGE_ROOT: packageRoot,
@@ -417,7 +428,7 @@ if (isWindows) {
     '-File',
     launcherPath,
     ...args,
-  ]);
+  ], windowsPowerShellEnv(process.env));
 } else {
   status = await run(launcherPath, args);
 }

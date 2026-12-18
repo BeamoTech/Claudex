@@ -279,13 +279,19 @@ function Get-LockDirectoryIdentity([string] $Path) {
     if ($isWindowsPlatform) { return [Claudex.CredentialSyncCleanup]::GetDirectoryIdentity($Path) }
     $stat = Get-Command stat -ErrorAction SilentlyContinue
     if (-not $stat) { return '' }
-    foreach ($arguments in @(@('-f', '%d:%i', $Path), @('-c', '%d:%i', $Path))) {
-        try {
-            $result = @(& $stat.Source @arguments 2>$null)
-            if ($LASTEXITCODE -eq 0 -and $result.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace([string] $result[0])) {
-                return ([string] $result[0]).Trim()
-            }
-        } catch { }
+    $savedErrorPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        foreach ($arguments in @(@('-f', '%d:%i', $Path), @('-c', '%d:%i', $Path))) {
+            try {
+                $result = @(& $stat.Source @arguments 2>$null)
+                if ($LASTEXITCODE -eq 0 -and $result.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace([string] $result[0])) {
+                    return ([string] $result[0]).Trim()
+                }
+            } catch { }
+        }
+    } finally {
+        $ErrorActionPreference = $savedErrorPreference
     }
     return ''
 }
@@ -877,13 +883,20 @@ function Invoke-CodexCommand($Codex, [string[]] $Arguments, [switch] $DiscardOut
     $commandPath = [string] $Codex.Source
     $extension = [IO.Path]::GetExtension($commandPath).ToLowerInvariant()
     $global:LASTEXITCODE = $null
-    if ($Codex.CommandType -eq 'ExternalScript' -or $extension -eq '.ps1') {
-        # A script shim can call exit, so run it outside this process. Passing a
-        # base64 encoded JSON payload keeps paths and argv as data even when
-        # they contain percent signs, metacharacters, quotes, or whitespace.
-        $payload = @{ Path = $commandPath; Arguments = @($Arguments) } | ConvertTo-Json -Compress
-        $payloadBase64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($payload))
-        $bootstrap = @'
+    # Windows PowerShell 5 promotes redirected native stderr to a terminating
+    # NativeCommandError under Stop; `codex login status` writes its normal
+    # status line to stderr with exit code 0.
+    $savedErrorPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        if ($Codex.CommandType -eq 'ExternalScript' -or $extension -eq '.ps1') {
+            # A script shim can call exit, so run it outside this process. Passing a
+            # base64 encoded JSON payload keeps paths and argv as data even when
+            # they contain percent signs, metacharacters, quotes, or whitespace.
+            $payload = @{ Path = $commandPath; Arguments = @($Arguments) } | ConvertTo-Json -Compress
+            $payloadBase64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($payload))
+            $bootstrap = @'
+$ErrorActionPreference = 'Continue'
 $payloadJson = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__CLAUDEX_PAYLOAD__'))
 $payload = $payloadJson | ConvertFrom-Json
 $commandArguments = @($payload.Arguments | ForEach-Object { [string] $_ })
@@ -895,17 +908,20 @@ if ($null -ne $commandExitCode) { exit [int] $commandExitCode }
 if ($commandSucceeded) { exit 0 }
 exit 1
 '@.Replace('__CLAUDEX_PAYLOAD__', $payloadBase64)
-        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($bootstrap))
-        $powerShellPath = (Get-Process -Id $PID).Path
-        $childArguments = @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded)
-        if ($DiscardOutput) { & $powerShellPath @childArguments *> $null }
-        else { & $powerShellPath @childArguments }
-    } else {
-        if ($DiscardOutput) { & $commandPath @Arguments *> $null }
-        else { & $commandPath @Arguments }
+            $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($bootstrap))
+            $powerShellPath = (Get-Process -Id $PID).Path
+            $childArguments = @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded)
+            if ($DiscardOutput) { & $powerShellPath @childArguments *> $null }
+            else { & $powerShellPath @childArguments }
+        } else {
+            if ($DiscardOutput) { & $commandPath @Arguments *> $null }
+            else { & $commandPath @Arguments }
+        }
+        $commandSucceeded = $?
+        $commandExitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $savedErrorPreference
     }
-    $commandSucceeded = $?
-    $commandExitCode = $LASTEXITCODE
     $script:lastCodexCommandExitCode = if ($null -ne $commandExitCode) { [int] $commandExitCode } elseif ($commandSucceeded) { 0 } else { 1 }
     $global:LASTEXITCODE = $script:lastCodexCommandExitCode
 }
@@ -1338,7 +1354,13 @@ function Get-ManagedBackgroundRegistryState {
         $claude = Get-Command claude -ErrorAction SilentlyContinue | Select-Object -First 1
         if (-not $claude) { return 'unknown' }
         $global:LASTEXITCODE = $null
-        $raw = (& $claude.Source agents --json 2>$null | Out-String)
+        $savedErrorPreference = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $raw = (& $claude.Source agents --json 2>$null | Out-String)
+        } finally {
+            $ErrorActionPreference = $savedErrorPreference
+        }
         if (($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) -or -not $raw.TrimStart().StartsWith('[')) { return 'unknown' }
         try { $records = $raw | ConvertFrom-Json } catch { return 'unknown' }
         if ($null -eq $records) {

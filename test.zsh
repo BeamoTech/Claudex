@@ -2342,7 +2342,7 @@ chmod +x "$prefix/bin/codex"
 EOF
 cat > "$codex_install_home/.config/claudex/bin/cliproxyapi" <<'EOF'
 #!/usr/bin/env bash
-[[ "${1:-}" == -version ]] && { printf '%s\n' 'Version: 8.1.27'; exit; }
+[[ "${1:-}" == -version ]] && { printf '%s\n' 'Version: 8.1.31'; exit; }
 exit 0
 EOF
 chmod +x "$codex_install_bin/npm" "$codex_install_home/.config/claudex/bin/cliproxyapi"

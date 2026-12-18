@@ -913,14 +913,21 @@ public static class ClaudexNativeDirectoryIdentity {
     }
     $stat = Get-Command stat -ErrorAction SilentlyContinue
     if (-not $stat) { return '' }
-    try { $identity = (& $stat.Source -c '%d:%i' -- $Directory 2>$null | Select-Object -First 1).Trim() }
-    catch { $identity = '' }
-    if ($identity -notmatch '^[0-9]+:[0-9]+$') {
-        try { $identity = (& $stat.Source -f '%d:%i' $Directory 2>$null | Select-Object -First 1).Trim() }
+    $savedErrorPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $identity = ''
+        try { $identity = (& $stat.Source -c '%d:%i' -- $Directory 2>$null | Select-Object -First 1).Trim() }
         catch { $identity = '' }
+        if ($identity -notmatch '^[0-9]+:[0-9]+$') {
+            try { $identity = (& $stat.Source -f '%d:%i' $Directory 2>$null | Select-Object -First 1).Trim() }
+            catch { $identity = '' }
+        }
+        if ($identity -match '^[0-9]+:[0-9]+$') { return $identity }
+        return ''
+    } finally {
+        $ErrorActionPreference = $savedErrorPreference
     }
-    if ($identity -match '^[0-9]+:[0-9]+$') { return $identity }
-    return ''
 }
 
 function Remove-LegacyLockDirectoryFiles([string] $Directory) {
@@ -1339,8 +1346,14 @@ function Invoke-InternalClaudeUpdate {
         ))
         $log = Join-Path $internalClaudeUpdateDirectory 'claude-update.log'
         $global:LASTEXITCODE = $null
-        & $internalClaudeUpdatePath update *> $log
-        $updateSucceeded = if ($null -ne $LASTEXITCODE) { $LASTEXITCODE -eq 0 } else { $? }
+        $savedErrorPreference = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            & $internalClaudeUpdatePath update *> $log
+            $updateSucceeded = if ($null -ne $LASTEXITCODE) { $LASTEXITCODE -eq 0 } else { $? }
+        } finally {
+            $ErrorActionPreference = $savedErrorPreference
+        }
         if ($updateSucceeded) {
             $temporary = Join-Path $internalClaudeUpdateDirectory ('.last-success.' + [guid]::NewGuid().ToString('N') + '.tmp')
             [IO.File]::WriteAllText($temporary, ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds().ToString() + "`n"), $utf8)
@@ -1454,10 +1467,15 @@ if ($nativeHarness) {
 function Get-NodeMajorVersion {
     $nodeCommand = Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $nodeCommand) { return 0 }
-    try { $versionText = [string] ((& $nodeCommand.Source --version 2>$null | Select-Object -First 1)) }
-    catch { return 0 }
+    $savedErrorPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $versionText = [string] ((& $nodeCommand.Source --version 2>$null | Select-Object -First 1))
+    } catch { return 0 } finally {
+        $ErrorActionPreference = $savedErrorPreference
+    }
     $major = 0
-    if ($versionText -match '^v?(\d+)(?:\.|$)' -and [int]::TryParse($Matches[1], [ref] $major)) { return $major }
+    if ($versionText -cmatch '^v?(\d+)(?:\.|$)' -and [int]::TryParse($Matches[1], [ref] $major)) { return $major }
     return 0
 }
 
@@ -1494,7 +1512,7 @@ if (Test-Path -LiteralPath $configFile -PathType Leaf) {
     $configLineNumber = 0
     foreach ($line in [IO.File]::ReadAllLines($configFile)) {
         $configLineNumber++
-        if ($line -match '^\s*(export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$') {
+        if ($line -cmatch '^\s*(export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$') {
             $exported = [bool] $Matches[1]
             $name = $Matches[2]
             $value = ConvertFrom-ClaudexEnvAssignment $Matches[3] "line $configLineNumber of $configFile"
@@ -1575,9 +1593,9 @@ if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -ceq 'self-update') {
 
 if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -cin @('--login', '--logout', '--auth-status')) {
     if (-not (Test-Path -LiteralPath $codexSessionHelper -PathType Leaf)) { Fail 'authentication helper is missing; reinstall Claudex.' }
-    $action = switch -CaseSensitive ($ClaudeArguments[0]) { '--login' { 'login' } '--logout' { 'logout' } default { 'status' } }
+    $codexAuthAction = switch -CaseSensitive ($ClaudeArguments[0]) { '--login' { 'login' } '--logout' { 'logout' } default { 'status' } }
     Invoke-WithoutPrivateManagedEnvironment -PreserveNames @('CLAUDEX_CONFIG_DIR', 'CLAUDEX_CODEX_AUTH_DIR', 'CLAUDEX_CODEX_SOURCE_AUTH_FILE') -Action {
-        & $codexSessionHelper $action
+        & $codexSessionHelper $codexAuthAction
     }
     Exit-Claudex $script:lastPrivateBoundaryExitCode
 }
@@ -2748,7 +2766,13 @@ function Get-ManagedBackgroundRegistryState {
         $claude = Resolve-HarnessCommand 'claude'
         if (-not $claude -or -not $claude.Source) { return 'unknown' }
         $global:LASTEXITCODE = $null
-        $raw = (& $claude.Source agents --json 2>$null | Out-String)
+        $savedErrorPreference = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $raw = (& $claude.Source agents --json 2>$null | Out-String)
+        } finally {
+            $ErrorActionPreference = $savedErrorPreference
+        }
         if (($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) -or -not $raw.TrimStart().StartsWith('[')) { return 'unknown' }
         try { $records = $raw | ConvertFrom-Json } catch { return 'unknown' }
         if ($null -eq $records) {
@@ -2871,8 +2895,13 @@ function Load-ClaudeCapabilities([string] $ProbeBunOptions = '') {
                 $env:BUN_OPTIONS = $ProbeBunOptions
                 $env:CLAUDEX_PRELOAD_PROBE_FILE = $probeFile
             }
+            $savedErrorPreference = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
             try { & $script:claudeInvocation --help 2>$null }
-            finally { Remove-Item Env:CLAUDEX_PRELOAD_PROBE_FILE -ErrorAction SilentlyContinue }
+            finally {
+                $ErrorActionPreference = $savedErrorPreference
+                Remove-Item Env:CLAUDEX_PRELOAD_PROBE_FILE -ErrorAction SilentlyContinue
+            }
         } | Out-String)
         if ($probeFile) {
             $probeItem = Get-Item -LiteralPath $probeFile -ErrorAction SilentlyContinue
@@ -2911,7 +2940,10 @@ function Update-AutoModeRules {
         $defaultsAreFresh = $false
         try {
             $defaults = (Invoke-WithoutPrivateManagedEnvironment -Action {
-                & $script:claudeInvocation auto-mode defaults 2>$null
+                $savedErrorPreference = $ErrorActionPreference
+                $ErrorActionPreference = 'Continue'
+                try { & $script:claudeInvocation auto-mode defaults 2>$null }
+                finally { $ErrorActionPreference = $savedErrorPreference }
             } | Out-String) | ConvertFrom-Json
             foreach ($property in @('allow', 'environment', 'soft_deny', 'hard_deny')) {
                 if ($null -eq $defaults.PSObject.Properties[$property]) { throw "missing auto mode default: $property" }
@@ -3227,11 +3259,25 @@ function Invoke-Doctor {
     $proxyBinary = Find-ProxyExecutable
     $proxyVersion = 'unavailable'
     if ($proxyBinary) {
-        $versionLines = @(Invoke-WithoutPrivateManagedEnvironment -Action { & $proxyBinary -version 2>&1 })
-        if ($versionLines.Count -gt 0) { $proxyVersion = [string] $versionLines[0] }
+        $versionLines = try {
+            @(Invoke-WithoutPrivateManagedEnvironment -Action {
+                $savedErrorPreference = $ErrorActionPreference
+                $ErrorActionPreference = 'Continue'
+                try { & $proxyBinary -version 2>&1 }
+                finally { $ErrorActionPreference = $savedErrorPreference }
+            })
+        } catch { @() }
+        $stdoutVersionLine = $versionLines | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] } | Select-Object -First 1
+        if ($null -ne $stdoutVersionLine) { $proxyVersion = [string] $stdoutVersionLine }
+        elseif ($versionLines.Count -gt 0) { $proxyVersion = [string] $versionLines[0] }
     }
     $claudeVersion = try {
-        (Invoke-WithoutPrivateManagedEnvironment -Action { & claude --version 2>$null } | Select-Object -First 1)
+        (Invoke-WithoutPrivateManagedEnvironment -Action {
+            $savedErrorPreference = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try { & $script:claudeInvocation --version 2>$null }
+            finally { $ErrorActionPreference = $savedErrorPreference }
+        } | Select-Object -First 1)
     } catch { 'unavailable' }
     Write-Output "Claude Code: $claudeVersion"
     Write-Output "CLIProxyAPI: $proxyVersion"
@@ -3487,7 +3533,7 @@ function Get-ChatGptPlanLabelFromCache {
         if ($snapshot -isnot [Management.Automation.PSCustomObject]) { return $null }
         $planValue = if ($null -ne $snapshot.PSObject.Properties['plan_type']) { $snapshot.plan_type } else { $null }
         $plan = if ($planValue -is [string]) { $planValue } else { '' }
-        $normalized = ($plan.ToLowerInvariant() -replace '[^a-z0-9]', '')
+        $normalized = ($plan.ToLowerInvariant() -creplace '[^a-z0-9]', '')
         switch ($normalized) {
             { $_ -in @('free', 'chatgptfree', 'freeworkspace') } { return 'ChatGPT Free' }
             { $_ -in @('go', 'chatgptgo') } { return 'ChatGPT Go' }
@@ -3518,7 +3564,10 @@ function Set-ChatGptPlanLabel {
     if (-not $planLabel -and (Test-Path -LiteralPath $usageHelper -PathType Leaf)) {
         try {
             Invoke-WithoutPrivateManagedEnvironment -PreserveNames @('CLAUDEX_CONFIG_DIR', 'CLAUDEX_CODEX_AUTH_DIR') -Action {
-                & $usageHelper -RefreshCache *> $null
+                $savedErrorPreference = $ErrorActionPreference
+                $ErrorActionPreference = 'Continue'
+                try { & $usageHelper -RefreshCache *> $null }
+                finally { $ErrorActionPreference = $savedErrorPreference }
             }
         } catch { }
         $planLabel = Get-ChatGptPlanLabelFromCache
@@ -3841,7 +3890,7 @@ function Set-MousePointer([string] $Shape) {
 
 $rewriteResumeFooter = ((-not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected) -or $env:CLAUDEX_TEST_TTY_OUTPUT -eq '1')
 if ($suppressResumeFooter) { $rewriteResumeFooter = $false }
-if ($requestedResumeSessionId -notmatch '^[0-9a-fA-F-]{36}$') { $requestedResumeSessionId = '' }
+if ($requestedResumeSessionId -cnotmatch '^[0-9a-fA-F-]{36}$') { $requestedResumeSessionId = '' }
 $resumeMarker = $null
 if ($rewriteResumeFooter) {
     $resumeMarker = Join-Path $configDir ('.resume-start-' + [guid]::NewGuid().ToString('N'))
@@ -3894,7 +3943,7 @@ function Update-ResumeFooter([string] $Marker) {
     $matchingCandidates = @()
     foreach ($candidate in $candidates) {
         $candidateSessionId = [IO.Path]::GetFileNameWithoutExtension($candidate.Name)
-        if ($candidateSessionId -notmatch '^[0-9a-fA-F-]{36}$') { continue }
+        if ($candidateSessionId -cnotmatch '^[0-9a-fA-F-]{36}$') { continue }
         $matchesRootSession = $false
         foreach ($line in @(Get-Content -LiteralPath $candidate.FullName -Tail 200 -ErrorAction SilentlyContinue)) {
             try {
@@ -3916,7 +3965,7 @@ function Update-ResumeFooter([string] $Marker) {
     if ($matchingCandidates.Count -ne 1) { return }
     $latest = $matchingCandidates[0]
     $sessionId = [IO.Path]::GetFileNameWithoutExtension($latest.Name)
-    if ($sessionId -notmatch '^[0-9a-fA-F-]{36}$') { return }
+    if ($sessionId -cnotmatch '^[0-9a-fA-F-]{36}$') { return }
     $resumeCommand = if ($directChrome) { 'claudex --claude-chrome --resume' } else { 'claudex --resume' }
     # The same two lines the Unix launcher prints after Claude Code's footer.
     $footer = "`nResume this session with Claudex:`n$resumeCommand $sessionId`n"

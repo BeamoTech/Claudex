@@ -5,6 +5,37 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
 
 ## [Unreleased]
 
+## [1.7.4] - 2026-12-18
+
+### Fixed
+
+- On Windows, `claudex --login`, `claudex --logout`, and `claudex --auth-status`
+  no longer fail with a PowerShell `ValidateSet` error on `Action` (a local
+  variable was shadowed by the boundary wrapper's `-Action` parameter).
+- On Windows PowerShell 5.1, `codex-session.ps1` no longer treats a signed in
+  Codex session as logged out when `codex login status` writes its normal status
+  line to stderr.
+- On Windows PowerShell 5.1, `claudex --doctor`, `install.ps1`, `claudex.ps1`,
+  and `usage-limit.ps1` no longer promote redirected native stderr to a
+  terminating `NativeCommandError` under `$ErrorActionPreference = 'Stop'`,
+  including the `CLIProxyAPI -version` probe that previously aborted `--doctor`
+  and caused `install.ps1` to roll back or download the proxy again.
+- On Windows with a Turkish (`tr-TR`) system locale, regex checks in
+  `claudex.ps1`, `install.ps1`, `self-update.ps1`, `statusline.ps1`, and
+  `usage-limit.ps1` now use case sensitive or culture invariant matching so
+  managed env variables containing `I` (`CLAUDEX_PROXY_CONFIG`,
+  `CLAUDEX_PROXY_BIN`, `CLAUDEX_CODEX_AUTH_DIR`), session IDs, lock tokens, and
+  the retired `BeamoINT` origin guard work reliably.
+- On Windows, `claudex.cmd`, `bin/claudex-package.mjs`, and `bootstrap.ps1`
+  clear an inherited `PSModulePath` before starting Windows PowerShell 5.1 so
+  launching Claudex from PowerShell 7 no longer collides with PowerShell 7
+  module type data.
+
+### Changed
+
+- Upgraded the verified CLIProxyAPI dependency to 8.1.31 with independently
+  verified SHA-256 checksums for macOS, Linux, and Windows x64 and ARM64.
+
 ## [1.7.3] - 2026-12-15
 
 ### Fixed
@@ -960,7 +991,8 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
 - Claude in Chrome first party profile support.
 - Cross platform regression coverage in GitHub Actions.
 
-[Unreleased]: https://github.com/BeamoTech/Claudex/compare/v1.7.3...HEAD
+[Unreleased]: https://github.com/BeamoTech/Claudex/compare/v1.7.4...HEAD
+[1.7.4]: https://github.com/BeamoTech/Claudex/compare/v1.7.3...v1.7.4
 [1.7.3]: https://github.com/BeamoTech/Claudex/compare/v1.7.2...v1.7.3
 [1.7.2]: https://github.com/BeamoTech/Claudex/compare/v1.7.1...v1.7.2
 [1.7.1]: https://github.com/BeamoTech/Claudex/compare/v1.7.0...v1.7.1

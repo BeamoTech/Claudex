@@ -3,6 +3,44 @@
 Canonical backlog for incomplete Claudex work. Newest items first. Verify each
 claim against current source before acting on it.
 
+## CLX-2026-12-18-01: Claudex 1.7.4 Windows issue fixes, proxy bump, and cleanup (in progress)
+
+- Status: in progress. 2026-12-18, Antigravity session for the repository owner.
+- Repo/branch: BeamoTech/Claudex `fix/1.7.4-windows-issues-and-proxy` from
+  `main` `1fd48c1`.
+- Cleanup completed:
+  - Fast forwarded local `BeamoTech/homebrew-tap` (`776199b`) and
+    `BeamoTech/scoop-bucket` (`a779563`) to `origin/main` and deleted their
+    stale merged `greptile-review-rules` remote branches.
+  - Removed empty `.claude` directory in the Claudex checkout, stale WSL
+    `~/webtest` copy, and 211 leftover `claudex-*` Windows temp entries.
+  - Removed duplicate `unfinished-work.md` bullet in `.ai/memory/MEMORY.md` and
+    aligned `CLX-2026-12-14-08` status text with its done heading.
+- Fixes implemented (issues #30 and #36):
+  - Renamed `$action` to `$codexAuthAction` in `claudex.ps1` so
+    `Invoke-WithoutPrivateManagedEnvironment`'s `-Action` parameter no longer
+    shadows it on `claudex --login`, `--logout`, and `--auth-status`.
+  - Scoped `$ErrorActionPreference = 'Continue'` around redirected native
+    commands under `Stop` in `codex-session.ps1`, `claudex.ps1`, `install.ps1`,
+    `usage-limit.ps1`, and `self-update.ps1`, preferring stdout over stderr on
+    `CLIProxyAPI -version` probes.
+  - Switched ASCII regex checks in `claudex.ps1`, `install.ps1`,
+    `self-update.ps1`, `statusline.ps1`, and `usage-limit.ps1` to case
+    sensitive or culture invariant matching so Turkish (`tr-TR`) Windows
+    preserves `CLAUDEX_PROXY_CONFIG`, `CLAUDEX_PROXY_BIN`,
+    `CLAUDEX_CODEX_AUTH_DIR`, session IDs, lock tokens, and the retired
+    `BeamoINT` origin guard.
+  - Cleared inherited `PSModulePath` in `claudex.cmd`,
+    `bin/claudex-package.mjs`, and `bootstrap.ps1` before starting Windows
+    PowerShell 5.1 so launching from PowerShell 7 avoids module type collisions.
+  - Bumped verified CLIProxyAPI pin to 8.1.31 with independently verified
+    SHA-256 checksums across all six official release archives.
+- Remaining acceptance criteria: full local Unix and Windows suites pass,
+  recorded independent review on the PR, hosted CI passes, release `v1.7.4`,
+  update Homebrew and Scoop manifests with verified hashes, close issues #30
+  and #36, and sync `claudex-website`.
+- Next action: finish local gates, run independent review, open PR.
+
 ## CLX-2026-12-15-08: Claudex 1.7.3 backlog release (done)
 
 - Status: done 2026-12-16; 1.7.3 is released, packaged and on claudex.work.
@@ -431,8 +469,9 @@ claim against current source before acting on it.
 
 ## CLX-2026-12-14-08: follow ups deferred from the 1.7.0 work (done)
 
-- Status: open for one owner decision only. 2026-12-14, Claude Code session
-  for the repository owner; updated 2026-12-15 after the 1.7.1 release.
+- Status: done 2026-12-15 (all engineering items shipped in 1.7.1, all owner
+  decisions settled, and local cleanup finished in CLX-2026-12-15-07).
+  2026-12-14, Claude Code session for the repository owner.
 - Engineering items: all done in Claudex 1.7.1 (`d15c550`) with regressions.
   Unix `GITHUB_TOKEN` parity and command time limits (CLX-2026-12-15-03 A
   and B); one update schedule, notify to on applies at the next launch, and

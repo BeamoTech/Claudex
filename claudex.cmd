@@ -1,3 +1,5 @@
 @echo off
+setlocal
+set "PSModulePath="
 powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0claudex.ps1" %*
-exit /b %ERRORLEVEL%
+endlocal & exit /b %ERRORLEVEL%

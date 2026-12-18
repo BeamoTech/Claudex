@@ -54,7 +54,7 @@ exec "$CLAUDEX_TEST_REAL_STAT" "$@"
 EOF
 cat > "$config/bin/cliproxyapi" <<'EOF'
 #!/usr/bin/env bash
-[[ "${1:-}" == -version ]] && { printf '%s\n' 'Version: 8.1.27'; exit 0; }
+[[ "${1:-}" == -version ]] && { printf '%s\n' 'Version: 8.1.31'; exit 0; }
 exit 0
 EOF
 chmod +x "$fake_bin/codex" "$fake_bin/claude" "$fake_bin/stat" "$config/bin/cliproxyapi"
@@ -207,7 +207,7 @@ exec "$(command -v npm)" "\$@"
 EOF
 cat > "$managed_config/bin/cliproxyapi" <<'EOF'
 #!/usr/bin/env bash
-[[ "${1:-}" == -version ]] && { printf '%s\n' 'Version: 8.1.27'; exit 0; }
+[[ "${1:-}" == -version ]] && { printf '%s\n' 'Version: 8.1.31'; exit 0; }
 exit 0
 EOF
 cat > "$managed_config/install.json" <<EOF
