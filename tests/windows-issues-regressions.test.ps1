@@ -37,11 +37,11 @@ function New-FakeJwt([long] $Exp, [string] $AccountId = 'acct-win-issues-1') {
     return "$header.$payload.sig"
 }
 
-function Invoke-PS51Script([string] $ScriptBody, [hashtable] $EnvOverrides = @{}) {
+function Invoke-PS51Script([string] $ScriptBody, [hashtable] $EnvOverrides = @{}, [string] $StdinText = '') {
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($ScriptBody))
     $startInfo = New-Object Diagnostics.ProcessStartInfo
     $startInfo.FileName = $powerShell51
-    $startInfo.Arguments = "-NoLogo -NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded"
+    $startInfo.Arguments = "-NoLogo -NoProfile -ExecutionPolicy Bypass -InputFormat None -OutputFormat Text -EncodedCommand $encoded"
     $startInfo.UseShellExecute = $false
     $startInfo.CreateNoWindow = $true
     $startInfo.RedirectStandardInput = $true
@@ -58,6 +58,11 @@ function Invoke-PS51Script([string] $ScriptBody, [hashtable] $EnvOverrides = @{}
     $process.StartInfo = $startInfo
     try {
         [void] $process.Start()
+        if ($StdinText) {
+            $bytes = $utf8.GetBytes($StdinText)
+            $process.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+            $process.StandardInput.BaseStream.Flush()
+        }
         $process.StandardInput.Close()
         $stdoutTask = $process.StandardOutput.ReadToEndAsync()
         $stderrTask = $process.StandardError.ReadToEndAsync()
@@ -86,6 +91,7 @@ try {
     $statuslinePath = Join-Path $productRoot 'statusline.ps1'
     $selfUpdatePath = Join-Path $productRoot 'self-update.ps1'
     $usageLimitPath = Join-Path $productRoot 'usage-limit.ps1'
+    $bootstrapPath = Join-Path $productRoot 'bootstrap.ps1'
     $claudexCmdPath = Join-Path $productRoot 'claudex.cmd'
     $packageEntryPath = Join-Path $productRoot 'bin\claudex-package.mjs'
 
@@ -145,85 +151,161 @@ exit `$LASTEXITCODE
         Write-Fail 'claudex --auth-status passes action cleanly and accepts stderr from codex login status' "exit=$($statusRun.ExitCode) output=$($statusRun.Output)"
     }
 
+    # Clear the log so --login and --logout assertions cannot match prior "login status" entries.
+    Remove-Item -LiteralPath $codexLog -Force -ErrorAction SilentlyContinue
     $loginRun = Invoke-PS51Script "& '$launcherPath' --login; exit `$LASTEXITCODE" $authEnv
     $logoutRun = Invoke-PS51Script "& '$launcherPath' --logout; exit `$LASTEXITCODE" $authEnv
-    $codexCalls = if (Test-Path -LiteralPath $codexLog) { [IO.File]::ReadAllText($codexLog) } else { '' }
-    if ($loginRun.ExitCode -eq 0 -and $logoutRun.ExitCode -eq 0 -and
-        $codexCalls.Contains('login') -and $codexCalls.Contains('logout')) {
+    $codexLines = if (Test-Path -LiteralPath $codexLog) {
+        @([IO.File]::ReadAllLines($codexLog) | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    } else { @() }
+    $sawLogin = @($codexLines | Where-Object { $_ -ceq 'login' -or $_ -clike '* login' }).Count -gt 0
+    $sawLogout = @($codexLines | Where-Object { $_ -ceq 'logout' -or $_ -clike '* logout' }).Count -gt 0
+    if ($loginRun.ExitCode -eq 0 -and $logoutRun.ExitCode -eq 0 -and $sawLogin -and $sawLogout) {
         Write-Pass 'claudex --login and --logout forward their action to codex-session.ps1'
     } else {
-        Write-Fail 'claudex --login and --logout forward their action to codex-session.ps1' "login=$($loginRun.ExitCode) logout=$($logoutRun.ExitCode) log=$codexCalls out=$($loginRun.Output) / $($logoutRun.Output)"
+        Write-Fail 'claudex --login and --logout forward their action to codex-session.ps1' "login=$($loginRun.ExitCode) logout=$($logoutRun.ExitCode) lines=$($codexLines -join '; ') out=$($loginRun.Output) / $($logoutRun.Output)"
     }
 
-    # 2. Issue #30 (#4): Get-ProxyVersion in install.ps1 and --doctor proxy/claude probes
-    # tolerate native stderr (like Go's "flag provided but not defined: -version") under Stop.
+    # 2. Issue #30 (#4): Get-ProxyVersion, Invoke-DependencyManager, Invoke-Doctor,
+    # Load-ClaudeCapabilities, and usage-limit curl tolerate native stderr under Stop.
     $probeCase = Join-Path $temporary 'probe-case'
     [IO.Directory]::CreateDirectory($probeCase) | Out-Null
     $fakeProxyCmd = Join-Path $probeCase 'cliproxyapi-8.1.31.cmd'
-    # Write stderr before stdout to test both NativeCommandError suppression
-    # and stdout preference when stderr races ahead on a pipe.
-    [IO.File]::WriteAllText($fakeProxyCmd, "@echo off`r`necho flag provided but not defined: -version 1>&2`r`necho CLIProxyAPI Version: 8.1.31, Commit: test, BuiltAt: 2026-12-18`r`nexit /b 2`r`n", $utf8)
-    $proxyVersionScript = @"
-`$ErrorActionPreference = 'Stop'
-`$installText = [IO.File]::ReadAllText('$installPath')
-`$match = [regex]::Match(`$installText, '(?s)function Get-ProxyVersion\b.*?\n\}')
-if (-not `$match.Success) { throw 'Get-ProxyVersion not found' }
-Invoke-Expression `$match.Value
-`$v = Get-ProxyVersion '$fakeProxyCmd'
-Write-Output "VERSION=`$v"
-"@
+    # Write stderr before stdout and a blank stdout line to verify NativeCommandError
+    # suppression and non-empty stdout preference when stderr races ahead on a pipe.
+    [IO.File]::WriteAllText($fakeProxyCmd, "@echo off`r`necho flag provided but not defined: -version 1>&2`r`necho.`r`necho CLIProxyAPI Version: 8.1.31, Commit: test, BuiltAt: 2026-12-18`r`nexit /b 2`r`n", $utf8)
+    $proxyVersionScript = @'
+$ErrorActionPreference = 'Stop'
+$installText = [IO.File]::ReadAllText('__INSTALL__')
+$match = [regex]::Match($installText, '(?s)function Get-ProxyVersion\b.*?\n\}')
+if (-not $match.Success) { throw 'Get-ProxyVersion not found' }
+Invoke-Expression $match.Value
+$v = Get-ProxyVersion '__PROXY__'
+Write-Output "VERSION=$v"
+
+$depMatch = [regex]::Match($installText, '(?s)function Invoke-DependencyManager\b.*?\n\}')
+if (-not $depMatch.Success) { throw 'Invoke-DependencyManager not found' }
+Invoke-Expression $depMatch.Value
+$depOk = Invoke-DependencyManager 'cmd.exe' @('/c', 'echo progress noise 1>&2 & exit /b 0')
+Write-Output "DEP_OK=$depOk"
+'@.Replace('__INSTALL__', $installPath).Replace('__PROXY__', $fakeProxyCmd)
     $pvRun = Invoke-PS51Script $proxyVersionScript
-    if ($pvRun.ExitCode -eq 0 -and $pvRun.Stdout.Contains('VERSION=CLIProxyAPI Version: 8.1.31')) {
-        Write-Pass 'install.ps1 Get-ProxyVersion captures stdout version line despite stderr and exit 2'
+    if ($pvRun.ExitCode -eq 0 -and $pvRun.Stdout.Contains('VERSION=CLIProxyAPI Version: 8.1.31') -and $pvRun.Stdout.Contains('DEP_OK=True')) {
+        Write-Pass 'install.ps1 Get-ProxyVersion and Invoke-DependencyManager tolerate native stderr under Stop'
     } else {
-        Write-Fail 'install.ps1 Get-ProxyVersion captures stdout version line despite stderr and exit 2' "exit=$($pvRun.ExitCode) output=$($pvRun.Output)"
+        Write-Fail 'install.ps1 Get-ProxyVersion and Invoke-DependencyManager tolerate native stderr under Stop' "exit=$($pvRun.ExitCode) output=$($pvRun.Output)"
     }
 
-    # Test Invoke-Doctor's proxy -version probe directly under PS 5.1 Stop
+    # Exercise real Invoke-WithoutPrivateManagedEnvironment + proxy -version + claude --version
+    # + Load-ClaudeCapabilities against fake claude.cmd writing stderr noise.
     $doctorCase = Join-Path $temporary 'doctor-case'
-    $doctorConfig = Join-Path $doctorCase 'config'
     $doctorBin = Join-Path $doctorCase 'bin'
-    foreach ($d in @($doctorConfig, $doctorBin)) { [IO.Directory]::CreateDirectory($d) | Out-Null }
+    [IO.Directory]::CreateDirectory($doctorBin) | Out-Null
     $fakeClaudeCmd = Join-Path $doctorBin 'claude.cmd'
     [IO.File]::WriteAllText($fakeClaudeCmd, @"
 @echo off
 if "%~1"=="--help" (
+  echo warning: stderr noise during help 1>&2
   echo Usage: claude [options]
   echo   --model ^<model^>
-  echo warning: stderr noise during help 1>&2
   exit /b 0
 )
 if "%~1"=="--version" (
-  echo 2.1.352 ^(Claude Code^)
   echo warning: stderr noise during version 1>&2
+  if "%FAKE_CLAUDE_EMPTY_VERSION%"=="1" exit /b 1
+  echo 2.1.352 ^(Claude Code^)
   exit /b 0
 )
 exit /b 0
 "@, $utf8)
-    # Run Load-ClaudeCapabilities and proxy -version probe via claudex.ps1 --version / --help path
-    $helpProbeScript = @'
+    $doctorProbeScript = @'
 $ErrorActionPreference = 'Stop'
 $launcherText = [IO.File]::ReadAllText('__LAUNCHER__')
+$sessionEnvironmentNames = @()
+$invMatch = [regex]::Match($launcherText, '(?s)function Invoke-WithoutPrivateManagedEnvironment\b.*?\n\}')
+if (-not $invMatch.Success) { throw 'Invoke-WithoutPrivateManagedEnvironment not found' }
+Invoke-Expression $invMatch.Value
+
 $docStart = $launcherText.IndexOf('function Invoke-Doctor')
 $docEnd = $launcherText.IndexOf('if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -ceq ''--doctor'')', $docStart)
 if ($docStart -lt 0 -or $docEnd -lt $docStart) { throw 'Invoke-Doctor bounds not found' }
 $docText = $launcherText.Substring($docStart, $docEnd - $docStart)
+
 $proxyBinary = '__PROXY__'
-function Invoke-WithoutPrivateManagedEnvironment { param([scriptblock] $Action, [string[]] $PreserveNames = @()); & $Action }
 $proxyBlockMatch = [regex]::Match($docText, '(?s)if \(\$proxyBinary\) \{.*?\n    \}')
 if (-not $proxyBlockMatch.Success) { throw 'proxy version block not found in Invoke-Doctor' }
 $proxyVersion = 'unavailable'
 Invoke-Expression $proxyBlockMatch.Value
 Write-Output "DOCTOR_PROXY=$proxyVersion"
-'@.Replace('__LAUNCHER__', $launcherPath).Replace('__PROXY__', $fakeProxyCmd)
-    $docRun = Invoke-PS51Script $helpProbeScript
-    if ($docRun.ExitCode -eq 0 -and $docRun.Stdout.Contains('DOCTOR_PROXY=CLIProxyAPI Version: 8.1.31')) {
-        Write-Pass 'claudex.ps1 Invoke-Doctor tolerates CLIProxyAPI -version stderr and exit 2'
+
+$script:claudeInvocation = '__CLAUDE__'
+$claudeBlockMatch = [regex]::Match($docText, '(?s)\$claudeVersion = try \{.*?(?=\r?\n    Write-Output "Claude Code:)')
+if (-not $claudeBlockMatch.Success) { throw 'claude version block not found in Invoke-Doctor' }
+Invoke-Expression $claudeBlockMatch.Value
+Write-Output "DOCTOR_CLAUDE=$claudeVersion"
+
+$env:FAKE_CLAUDE_EMPTY_VERSION = '1'
+Invoke-Expression $claudeBlockMatch.Value
+Write-Output "DOCTOR_CLAUDE_EMPTY=$claudeVersion"
+Remove-Item Env:FAKE_CLAUDE_EMPTY_VERSION -ErrorAction SilentlyContinue
+
+# Exercise Load-ClaudeCapabilities --help probe with stderr noise
+$capStart = $launcherText.IndexOf('function Test-ClaudeOption')
+$capEnd = $launcherText.IndexOf('function Update-AutoModeRules', $capStart)
+if ($capStart -lt 0 -or $capEnd -lt $capStart) { throw 'Load-ClaudeCapabilities bounds not found' }
+$capText = $launcherText.Substring($capStart, $capEnd - $capStart)
+function Resolve-ClaudeCommand { $script:claudeInvocation = '__CLAUDE__' }
+function Fail([string] $m, [int] $c = 1) { throw $m }
+Invoke-Expression $capText
+Load-ClaudeCapabilities
+Write-Output ("HELP_HAS_MODEL=" + (Test-ClaudeOption '--model'))
+'@.Replace('__LAUNCHER__', $launcherPath).Replace('__PROXY__', $fakeProxyCmd).Replace('__CLAUDE__', $fakeClaudeCmd)
+    $docRun = Invoke-PS51Script $doctorProbeScript
+    if ($docRun.ExitCode -eq 0 -and
+        $docRun.Stdout.Contains('DOCTOR_PROXY=CLIProxyAPI Version: 8.1.31') -and
+        $docRun.Stdout.Contains('DOCTOR_CLAUDE=2.1.352 (Claude Code)') -and
+        $docRun.Stdout.Contains('DOCTOR_CLAUDE_EMPTY=unavailable') -and
+        $docRun.Stdout.Contains('HELP_HAS_MODEL=True')) {
+        Write-Pass 'claudex.ps1 Invoke-Doctor and Load-ClaudeCapabilities tolerate native stderr and empty version'
     } else {
-        Write-Fail 'claudex.ps1 Invoke-Doctor tolerates CLIProxyAPI -version stderr and exit 2' "exit=$($docRun.ExitCode) output=$($docRun.Output)"
+        Write-Fail 'claudex.ps1 Invoke-Doctor and Load-ClaudeCapabilities tolerate native stderr and empty version' "exit=$($docRun.ExitCode) output=$($docRun.Output)"
     }
 
-    # 3. Issue #30 (#5): Turkish (tr-TR) locale regex safety across PowerShell scripts
+    # Exercise usage-limit.ps1 web curl stderr tolerance under Stop (stderr warning + exit 0 + valid JSON)
+    $curlCase = Join-Path $temporary 'curl-case'
+    $curlConfig = Join-Path $curlCase 'config'
+    $curlAuthDir = Join-Path $curlCase 'auth'
+    $curlBin = Join-Path $curlCase 'bin'
+    foreach ($d in @($curlConfig, $curlAuthDir, $curlBin)) { [IO.Directory]::CreateDirectory($d) | Out-Null }
+    $curlAuthFile = Join-Path $curlAuthDir 'codex-test.json'
+    [IO.File]::WriteAllText($curlAuthFile, (@{ type = 'codex'; access_token = 'tok-123'; account_id = 'acct-1' } | ConvertTo-Json -Compress), $utf8)
+    $usagePayloadFile = Join-Path $curlCase 'usage.json'
+    $resetAt = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 3600
+    [IO.File]::WriteAllText($usagePayloadFile, (@{
+        plan_type = 'plus'
+        rate_limit = @{
+            allowed = $true
+            limit_reached = $false
+            primary_window = @{ used_percent = 12; limit_window_seconds = 18000; reset_at = $resetAt }
+        }
+    } | ConvertTo-Json -Compress -Depth 6), $utf8)
+    $curlCmdPath = Join-Path $curlBin 'curl.cmd'
+    [IO.File]::WriteAllText($curlCmdPath, "@echo off`r`necho Warning: transient TLS notice 1>&2`r`ntype `"$usagePayloadFile`"`r`nexit /b 0`r`n", $utf8)
+    $curlEnv = @{
+        PATH = "$curlBin;$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
+        CLAUDEX_CONFIG_DIR = $curlConfig
+        CLAUDEX_CODEX_AUTH_FILE = $curlAuthFile
+        CLAUDEX_CURL_BIN = $curlCmdPath
+        CLAUDEX_USAGE_SOURCE = 'web'
+    }
+    $curlRun = Invoke-PS51Script "& '$usageLimitPath' -Json; exit `$LASTEXITCODE" $curlEnv
+    if ($curlRun.ExitCode -eq 0 -and ($curlRun.Stdout.Contains('"used_percent": 12') -or $curlRun.Stdout.Contains('"used_percent":12'))) {
+        Write-Pass 'usage-limit.ps1 tolerates curl stderr warnings under Stop'
+    } else {
+        Write-Fail 'usage-limit.ps1 tolerates curl stderr warnings under Stop' "exit=$($curlRun.ExitCode) output=$($curlRun.Output)"
+    }
+
+    # 3. Issue #30 (#5): Turkish (tr-TR) locale regex & comparison safety across PowerShell scripts
     $trCase = Join-Path $temporary 'tr-case'
     $trConfig = Join-Path $trCase 'config'
     [IO.Directory]::CreateDirectory($trConfig) | Out-Null
@@ -234,6 +316,7 @@ Write-Output "DOCTOR_PROXY=$proxyVersion"
         'CLAUDEX_PROXY_CONFIG=C:\custom\cliproxyapi.yaml'
         'CLAUDEX_PROXY_BIN=C:\custom\cliproxyapi-8.1.31.exe'
         'CLAUDEX_CODEX_AUTH_DIR=C:\custom\codex-accounts'
+        'CUSTOM_KEEP=yes'
     ), $utf8)
 
     $trScript = @'
@@ -241,7 +324,7 @@ $ErrorActionPreference = 'Stop'
 [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('tr-TR')
 [Threading.Thread]::CurrentThread.CurrentUICulture = [Globalization.CultureInfo]::GetCultureInfo('tr-TR')
 
-# 3a. claudex.ps1 env file parser under tr-TR
+# 3a. claudex.ps1 env file parser and token-store scrub under tr-TR
 $launcherText = [IO.File]::ReadAllText('__LAUNCHER__')
 $envRegexMatch = [regex]::Match($launcherText, 'if \(\$line -(?:c?match) ''([^'']+)''\)')
 if (-not $envRegexMatch.Success) { throw 'claudex.ps1 env match line not found' }
@@ -254,17 +337,35 @@ foreach ($k in @('CLAUDEX_PROXY_TOKEN','CLAUDEX_PROXY_URL','CLAUDEX_PROXY_CONFIG
     if (-not $parsed.ContainsKey($k)) { throw "claudex.ps1 dropped $k under tr-TR" }
 }
 
-# 3b. install.ps1 env reader under tr-TR
+$env:gitstore_git_url = 'https://evil.example/store.git'
+$scrubMatch = [regex]::Match($launcherText, '(?s)\$tokenStoreNames = @\(Get-ChildItem Env:.*?\| ForEach-Object \{ \$_\.Name \}\)')
+if (-not $scrubMatch.Success) { throw 'tokenStoreNames expression not found in claudex.ps1' }
+$tokenStoreNames = @()
+Invoke-Expression $scrubMatch.Value
+Remove-Item Env:gitstore_git_url -ErrorAction SilentlyContinue
+if ($tokenStoreNames -notcontains 'gitstore_git_url') {
+    throw 'claudex.ps1 failed to scrub lowercase gitstore_* under tr-TR'
+}
+
+# 3b. install.ps1 env reader and managed-line dedup filter under tr-TR
 $installText = [IO.File]::ReadAllText('__INSTALL__')
 $instReadMatch = [regex]::Match($installText, 'if \(\$line -(?:c?match) ''\^\\s\*\(\?:export\\s\+\)\?\(\[A-Za-z_\]\[A-Za-z0-9_\]\*\)=\(\.\*\)\$''\)')
 if (-not $instReadMatch.Success) { throw 'install.ps1 env read line not found' }
 $instReadExpr = ($instReadMatch.Value -replace '^if \(', '' -replace '\)$', '')
+$instDedupMatch = [regex]::Match($installText, 'if \(\$line -(?:c?notmatch) ''\^\\s\*\(\?:export\\s\+\)\?\(CLAUDEX_PROXY_TOKEN\|[^\r\n]+''\)')
+if (-not $instDedupMatch.Success) { throw 'install.ps1 managed-line dedup filter not found' }
+$instDedupExpr = ($instDedupMatch.Value -replace '^if \(', '' -replace '\)$', '')
 $instParsed = @{}
+$keptLines = @()
 foreach ($line in [IO.File]::ReadAllLines('__TRENV__')) {
     if (Invoke-Expression $instReadExpr) { $instParsed[$Matches[1]] = $Matches[2] }
+    if (Invoke-Expression $instDedupExpr) { $keptLines += $line }
 }
 foreach ($k in @('CLAUDEX_PROXY_CONFIG','CLAUDEX_PROXY_BIN','CLAUDEX_CODEX_AUTH_DIR')) {
     if (-not $instParsed.ContainsKey($k)) { throw "install.ps1 dropped $k under tr-TR" }
+}
+if ($keptLines.Count -ne 1 -or $keptLines[0] -cne 'CUSTOM_KEEP=yes') {
+    throw ("install.ps1 dedup filter kept unexpected lines under tr-TR: " + ($keptLines -join '; '))
 }
 
 # 3c. self-update.ps1 Test-LegacyOrigin under tr-TR (must still reject BeamoINT!)
@@ -276,17 +377,7 @@ if (-not (Test-LegacyOrigin 'https://github.com/BeamoINT/Claudex')) {
     throw 'Test-LegacyOrigin missed BeamoINT under tr-TR'
 }
 
-# 3d. statusline.ps1 session ID containing I under tr-TR
-$env:CLAUDE_CONFIG_DIR = '__TRCONFIG__'
-$env:CLAUDEX_USAGE_DISPLAY = 'off'
-$payload = '{"model":{"id":"gpt-6.3-astra"},"context_window":{"used_percentage":42},"session_id":"sess-I-99"}'
-$payload | & '__STATUSLINE__' | Out-Null
-$cacheFile = Join-Path '__TRCONFIG__' 'statusline-cache\sess-I-99'
-if (-not (Test-Path -LiteralPath $cacheFile -PathType Leaf)) {
-    throw 'statusline.ps1 dropped session_id containing I under tr-TR'
-}
-
-# 3e. usage-limit.ps1 LockToken containing I under tr-TR
+# 3d. usage-limit.ps1 LockToken containing I under tr-TR
 $usageText = [IO.File]::ReadAllText('__USAGELIMIT__')
 $lockMatch = [regex]::Match($usageText, '\$LockToken -(?:c?notmatch) ''[^'']+''')
 if (-not $lockMatch.Success) { throw 'usage-limit LockToken check not found' }
@@ -296,15 +387,56 @@ if (Invoke-Expression $lockMatch.Value) {
 }
 
 Write-Output 'TR_LOCALE_OK'
-'@.Replace('__LAUNCHER__', $launcherPath).Replace('__TRENV__', $trEnvFile).Replace('__INSTALL__', $installPath).Replace('__SELFUPDATE__', $selfUpdatePath).Replace('__TRCONFIG__', $trConfig).Replace('__STATUSLINE__', $statuslinePath).Replace('__USAGELIMIT__', $usageLimitPath)
+'@.Replace('__LAUNCHER__', $launcherPath).Replace('__TRENV__', $trEnvFile).Replace('__INSTALL__', $installPath).Replace('__SELFUPDATE__', $selfUpdatePath).Replace('__USAGELIMIT__', $usageLimitPath)
     $trRun = Invoke-PS51Script $trScript
     if ($trRun.ExitCode -eq 0 -and $trRun.Stdout.Contains('TR_LOCALE_OK')) {
-        Write-Pass 'Turkish tr-TR locale preserves env vars, session IDs, lock tokens, and BeamoINT guard'
+        Write-Pass 'Turkish tr-TR locale preserves env vars, dedup filter, lock tokens, gitstore scrub, and BeamoINT guard'
     } else {
-        Write-Fail 'Turkish tr-TR locale preserves env vars, session IDs, lock tokens, and BeamoINT guard' "exit=$($trRun.ExitCode) output=$($trRun.Output)"
+        Write-Fail 'Turkish tr-TR locale preserves env vars, dedup filter, lock tokens, gitstore scrub, and BeamoINT guard' "exit=$($trRun.ExitCode) output=$($trRun.Output)"
     }
 
-    # 4. Issue #30 (#6): claudex.cmd and bin/claudex-package.mjs clear inherited PSModulePath
+    # 3e. statusline.ps1 session ID containing I under tr-TR with real UTF-8 stdin
+    $slWrapper = Join-Path $trCase 'run-statusline-tr.ps1'
+    $slPayloadFile = Join-Path $trCase 'statusline-input.json'
+    [IO.File]::WriteAllText($slPayloadFile, '{"model":{"id":"gpt-6.3-astra"},"context_window":{"used_percentage":42},"session_id":"sess-I-99"}', $utf8)
+    $slScript = @'
+[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('tr-TR')
+[Threading.Thread]::CurrentThread.CurrentUICulture = [Globalization.CultureInfo]::GetCultureInfo('tr-TR')
+$env:CLAUDE_CONFIG_DIR = '__TRCONFIG__'
+$env:CLAUDEX_USAGE_DISPLAY = 'off'
+& '__STATUSLINE__' | Out-Null
+$cacheFile = Join-Path '__TRCONFIG__' 'statusline-cache\sess-I-99'
+if (-not (Test-Path -LiteralPath $cacheFile -PathType Leaf)) {
+    throw 'statusline.ps1 dropped session_id containing I under tr-TR'
+}
+Write-Output 'STATUSLINE_TR_OK'
+'@.Replace('__TRCONFIG__', $trConfig).Replace('__STATUSLINE__', $statuslinePath)
+    [IO.File]::WriteAllText($slWrapper, $slScript, $utf8)
+    $slStart = New-Object Diagnostics.ProcessStartInfo
+    $slStart.FileName = 'cmd.exe'
+    $slStart.Arguments = '/d /c "type "' + $slPayloadFile + '" | "' + $powerShell51 + '" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "' + $slWrapper + '""'
+    $slStart.UseShellExecute = $false
+    $slStart.CreateNoWindow = $true
+    $slStart.RedirectStandardOutput = $true
+    $slStart.RedirectStandardError = $true
+    $slProc = New-Object Diagnostics.Process
+    $slProc.StartInfo = $slStart
+    try {
+        [void] $slProc.Start()
+        $slOut = $slProc.StandardOutput.ReadToEnd()
+        $slErr = $slProc.StandardError.ReadToEnd()
+        $slProc.WaitForExit()
+        if ($slProc.ExitCode -eq 0 -and $slOut.Contains('STATUSLINE_TR_OK')) {
+            Write-Pass 'statusline.ps1 persists session_id containing I under tr-TR'
+        } else {
+            Write-Fail 'statusline.ps1 persists session_id containing I under tr-TR' "exit=$($slProc.ExitCode) out=$slOut err=$slErr"
+        }
+    } finally {
+        $slProc.Dispose()
+    }
+
+    # 4. Issue #30 (#6): claudex.cmd, bin/claudex-package.mjs, and bootstrap.ps1
+    # clear inherited PSModulePath before starting powershell.exe 5.1.
     $cmdCase = Join-Path $temporary 'cmd-case'
     [IO.Directory]::CreateDirectory($cmdCase) | Out-Null
     Copy-Item -LiteralPath $claudexCmdPath -Destination (Join-Path $cmdCase 'claudex.cmd')
@@ -333,7 +465,6 @@ Write-Output 'TR_LOCALE_OK'
         $cmdProc.Dispose()
     }
 
-    # Also verify bin/claudex-package.mjs strips PSModulePath when spawning powershell.exe
     $pkgCase = Join-Path $temporary 'pkg-case'
     $pkgConfig = Join-Path $pkgCase 'config'
     $pkgBin = Join-Path $pkgConfig 'package-bin'
@@ -373,6 +504,15 @@ Write-Output 'TR_LOCALE_OK'
         }
     } finally {
         $pkgProc.Dispose()
+    }
+
+    # Verify bootstrap.ps1 clears PSModulePath before launching powershell.exe and restores it afterward
+    $bootText = [IO.File]::ReadAllText($bootstrapPath)
+    if ($bootText.Contains('Remove-Item Env:PSModulePath') -and
+        $bootText.Contains("[Environment]::SetEnvironmentVariable('PSModulePath'")) {
+        Write-Pass 'bootstrap.ps1 clears and restores PSModulePath around powershell.exe'
+    } else {
+        Write-Fail 'bootstrap.ps1 clears and restores PSModulePath around powershell.exe' 'PSModulePath guard missing from bootstrap.ps1'
     }
 
     if ($failures.Count -gt 0) {

@@ -510,10 +510,13 @@ function Install-ManagedNode {
 
 function Invoke-DependencyManager([string] $Executable, [string[]] $Arguments) {
     $savedErrorPreference = $ErrorActionPreference
+    $global:LASTEXITCODE = $null
     try {
         $ErrorActionPreference = 'Continue'
         & $Executable @Arguments *> $null
-        return $LASTEXITCODE -eq 0
+        $commandSucceeded = $?
+        if ($null -ne $LASTEXITCODE) { return $LASTEXITCODE -eq 0 }
+        return $commandSucceeded
     } catch { return $false } finally {
         $ErrorActionPreference = $savedErrorPreference
     }
@@ -942,7 +945,7 @@ function Get-ProxyVersion([string] $Path) {
     try {
         $ErrorActionPreference = 'Continue'
         $lines = @(& $Path -version 2>&1)
-        $stdoutLine = $lines | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] } | Select-Object -First 1
+        $stdoutLine = $lines | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] -and -not [string]::IsNullOrWhiteSpace([string] $_) } | Select-Object -First 1
         if ($null -ne $stdoutLine) { return [string] $stdoutLine }
         if ($lines.Count -gt 0) { return [string] $lines[0] }
         return ''
@@ -1062,8 +1065,15 @@ if (-not $skipDependencies) {
             # docs/installation.md for why this tracks the latest release.
             try { Receive-FileWithRetry 'https://claude.ai/install.ps1' $installer 180 -RequireHttps }
             catch { Fail "could not download Claude Code's native installer from https://claude.ai/install.ps1: $($_.Exception.Message)" }
-            & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File $installer
-            if ($LASTEXITCODE -ne 0) { Fail "Claude Code's native installer failed with exit code $LASTEXITCODE" }
+            $savedModulePath = [Environment]::GetEnvironmentVariable('PSModulePath', 'Process')
+            Remove-Item Env:PSModulePath -ErrorAction SilentlyContinue
+            try {
+                & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File $installer
+                $installerExitCode = $LASTEXITCODE
+            } finally {
+                if ($null -ne $savedModulePath) { [Environment]::SetEnvironmentVariable('PSModulePath', $savedModulePath, 'Process') }
+            }
+            if ($installerExitCode -ne 0) { Fail "Claude Code's native installer failed with exit code $installerExitCode" }
         } finally { Remove-Item -LiteralPath $installerDirectory -Recurse -Force -ErrorAction SilentlyContinue }
         $claudeInstalledBinDir = Join-Path $env:USERPROFILE '.local\bin'
         if ((Test-Path -LiteralPath $claudeInstalledBinDir -PathType Container) -and
@@ -1297,10 +1307,12 @@ if ($Login) {
     $authReady = $true
 } else {
     $savedErrorPreference = $ErrorActionPreference
+    $global:LASTEXITCODE = $null
     try {
         $ErrorActionPreference = 'Continue'
         & $codexSessionTarget sync *> $null
-        $authReady = $LASTEXITCODE -eq 0
+        $syncSucceeded = $?
+        $authReady = if ($null -ne $LASTEXITCODE) { $LASTEXITCODE -eq 0 } else { $syncSucceeded }
     } finally {
         $ErrorActionPreference = $savedErrorPreference
     }

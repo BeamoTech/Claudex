@@ -3,9 +3,10 @@ $utf8 = New-Object Text.UTF8Encoding($false)
 [Console]::OutputEncoding = $utf8
 
 $raw = [Console]::In.ReadToEnd()
+if ($null -ne $raw) { $raw = $raw.TrimStart([char]0xFEFF) }
 if ([string]::IsNullOrWhiteSpace($raw)) {
     $pipelineInput = @($input)
-    if ($pipelineInput.Count -gt 0) { $raw = $pipelineInput -join "`n" }
+    if ($pipelineInput.Count -gt 0) { $raw = ($pipelineInput -join "`n").TrimStart([char]0xFEFF) }
 }
 $data = $null
 try { $data = $raw | ConvertFrom-Json } catch { $data = $null }

@@ -20,16 +20,17 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
   terminating `NativeCommandError` under `$ErrorActionPreference = 'Stop'`,
   including the `CLIProxyAPI -version` probe that previously aborted `--doctor`
   and caused `install.ps1` to roll back or download the proxy again.
-- On Windows with a Turkish (`tr-TR`) system locale, regex checks in
+- On Windows with a Turkish (`tr-TR`) system locale, regex and prefix checks in
   `claudex.ps1`, `install.ps1`, `self-update.ps1`, `statusline.ps1`, and
   `usage-limit.ps1` now use case sensitive or culture invariant matching so
   managed env variables containing `I` (`CLAUDEX_PROXY_CONFIG`,
-  `CLAUDEX_PROXY_BIN`, `CLAUDEX_CODEX_AUTH_DIR`), session IDs, lock tokens, and
-  the retired `BeamoINT` origin guard work reliably.
-- On Windows, `claudex.cmd`, `bin/claudex-package.mjs`, and `bootstrap.ps1`
-  clear an inherited `PSModulePath` before starting Windows PowerShell 5.1 so
-  launching Claudex from PowerShell 7 no longer collides with PowerShell 7
-  module type data.
+  `CLAUDEX_PROXY_BIN`, `CLAUDEX_CODEX_AUTH_DIR`), session IDs, lock tokens, the
+  CLIProxyAPI token store environment scrub (`gitstore_*`), and the retired
+  `BeamoINT` origin guard work reliably.
+- On Windows, `claudex.cmd`, `bin/claudex-package.mjs`, `bootstrap.ps1`,
+  `claudex.ps1`, and `install.ps1` clear an inherited `PSModulePath` before
+  starting Windows PowerShell 5.1 so launching Claudex from PowerShell 7 no
+  longer collides with PowerShell 7 module type data.
 
 ### Changed
 

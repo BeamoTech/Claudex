@@ -20,26 +20,50 @@ claim against current source before acting on it.
   - Renamed `$action` to `$codexAuthAction` in `claudex.ps1` so
     `Invoke-WithoutPrivateManagedEnvironment`'s `-Action` parameter no longer
     shadows it on `claudex --login`, `--logout`, and `--auth-status`.
-  - Scoped `$ErrorActionPreference = 'Continue'` around redirected native
-    commands under `Stop` in `codex-session.ps1`, `claudex.ps1`, `install.ps1`,
-    `usage-limit.ps1`, and `self-update.ps1`, preferring stdout over stderr on
-    `CLIProxyAPI -version` probes.
-  - Switched ASCII regex checks in `claudex.ps1`, `install.ps1`,
+  - Scoped `$ErrorActionPreference = 'Continue'` (with `$global:LASTEXITCODE =
+    $null` resets) around redirected native commands under `Stop` in
+    `codex-session.ps1`, `claudex.ps1`, `install.ps1`, `usage-limit.ps1`, and
+    `self-update.ps1`, preferring non empty stdout over stderr on
+    `CLIProxyAPI -version` probes and returning `unavailable` when
+    `claude --version` produces no output.
+  - Switched ASCII regex and prefix checks in `claudex.ps1`, `install.ps1`,
     `self-update.ps1`, `statusline.ps1`, and `usage-limit.ps1` to case
     sensitive or culture invariant matching so Turkish (`tr-TR`) Windows
     preserves `CLAUDEX_PROXY_CONFIG`, `CLAUDEX_PROXY_BIN`,
-    `CLAUDEX_CODEX_AUTH_DIR`, session IDs, lock tokens, and the retired
-    `BeamoINT` origin guard.
+    `CLAUDEX_CODEX_AUTH_DIR`, session IDs, lock tokens, the CLIProxyAPI
+    `gitstore_*` token store scrub, and the retired `BeamoINT` origin guard.
+  - Stripped leading UTF-8 BOM from stdin in `statusline.ps1`.
   - Cleared inherited `PSModulePath` in `claudex.cmd`,
-    `bin/claudex-package.mjs`, and `bootstrap.ps1` before starting Windows
-    PowerShell 5.1 so launching from PowerShell 7 avoids module type collisions.
+    `bin/claudex-package.mjs`, `bootstrap.ps1`, `claudex.ps1`, and
+    `install.ps1` before starting Windows PowerShell 5.1 so launching from
+    PowerShell 7 avoids module type collisions.
   - Bumped verified CLIProxyAPI pin to 8.1.31 with independently verified
     SHA-256 checksums across all six official release archives.
-- Remaining acceptance criteria: full local Unix and Windows suites pass,
-  recorded independent review on the PR, hosted CI passes, release `v1.7.4`,
+- Independent review (round 1 on `2de75db`, AI reviewer): 4 medium and 4 low
+  findings (`gitstore_*` `-like` bypass under `tr-TR`, `claudex --login` test
+  assertion, dead `$fakeClaudeCmd`, missing test coverage for `install.ps1`
+  dedup / `Invoke-DependencyManager` / `usage-limit.ps1` curl / `bootstrap.ps1`,
+  `PSModulePath` clearing on direct `claudex.ps1`/`install.ps1` calls, empty
+  `Claude Code:` in `--doctor`, blank leading stdout line on `-version`, and
+  missing `$LASTEXITCODE` resets), all fixed with regressions in the follow up
+  commit.
+- Checks completed locally: 11/11 cases in
+  `tests/windows-issues-regressions.test.ps1` fail on `main` (`1fd48c1`) and
+  pass on both Windows PowerShell 5.1 and PowerShell 7; `npm test`,
+  `scripts/check-docs.mjs`, `tests/powershell-encoding.test.cjs`,
+  `tests/windows-private-environment.test.cjs`, `bash -n`, and
+  `git diff --check` passed; full `./test.sh` and
+  `./scripts/check-release-artifacts.sh` passed in WSL Ubuntu on `2de75db`
+  (follow up commit changes Windows `.ps1` and docs only).
+- Checks pending: full `test.ps1` plus `tests/self-update-lock-regressions.ps1`
+  under Windows PowerShell 5.1 on the final head, final independent review on
+  the final head, and hosted CI matrix (macOS, Ubuntu, Windows, Node 18,
+  legacy Linux, package artifacts, CodeQL, dependency review).
+- Remaining acceptance criteria: full Windows suite passes, final independent
+  review approves the final head, PR checks pass on GitHub, release `v1.7.4`,
   update Homebrew and Scoop manifests with verified hashes, close issues #30
   and #36, and sync `claudex-website`.
-- Next action: finish local gates, run independent review, open PR.
+- Next action: finish full Windows suite and final review, then push and open PR.
 
 ## CLX-2026-12-15-08: Claudex 1.7.3 backlog release (done)
 

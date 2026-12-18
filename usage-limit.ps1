@@ -922,14 +922,18 @@ function Get-WebUsageResponse {
         [IO.File]::WriteAllLines($curlConfig, $configLines, $utf8)
         Protect-PrivatePath $curlConfig $false
         $savedErrorPreference = $ErrorActionPreference
+        $global:LASTEXITCODE = $null
         try {
             $ErrorActionPreference = 'Continue'
             $output = @(& $curlCommand --silent --show-error --fail --connect-timeout 3 --max-time $timeoutSeconds --config $curlConfig -- $usageUrl 2>$null)
+            $curlSucceeded = $?
             $curlExitCode = $LASTEXITCODE
         } finally {
             $ErrorActionPreference = $savedErrorPreference
         }
-        if ($curlExitCode -ne 0) { throw 'OpenAI usage refresh failed.' }
+        if (($null -ne $curlExitCode -and $curlExitCode -ne 0) -or ($null -eq $curlExitCode -and -not $curlSucceeded)) {
+            throw 'OpenAI usage refresh failed.'
+        }
         $raw = $output -join "`n"
     } finally {
         if (Test-Path -LiteralPath $curlConfig) { Remove-Item -LiteralPath $curlConfig -Force }

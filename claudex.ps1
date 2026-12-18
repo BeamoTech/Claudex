@@ -1586,7 +1586,15 @@ if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -ceq 'self-update') {
         (Get-Command powershell.exe -CommandType Application).Source
     } else { (Get-Process -Id $PID).Path }
     Invoke-WithoutPrivateManagedEnvironment -PreserveNames @('CLAUDEX_CONFIG_DIR') -Action {
-        & $powerShellHost -NoLogo -NoProfile -ExecutionPolicy Bypass -File $selfUpdateHelper $selfUpdateSwitch
+        $savedModulePath = [Environment]::GetEnvironmentVariable('PSModulePath', 'Process')
+        $clearedModulePath = [IO.Path]::GetFileName($powerShellHost).Equals('powershell.exe', [StringComparison]::OrdinalIgnoreCase)
+        if ($clearedModulePath) { Remove-Item Env:PSModulePath -ErrorAction SilentlyContinue }
+        try { & $powerShellHost -NoLogo -NoProfile -ExecutionPolicy Bypass -File $selfUpdateHelper $selfUpdateSwitch }
+        finally {
+            if ($clearedModulePath -and $null -ne $savedModulePath) {
+                [Environment]::SetEnvironmentVariable('PSModulePath', $savedModulePath, 'Process')
+            }
+        }
     }
     Exit-Claudex $script:lastPrivateBoundaryExitCode
 }
@@ -2599,10 +2607,16 @@ function Ensure-Proxy([string[]] $RequiredModels = @()) {
         # CLIProxyAPI switches its token store to Git, PostgreSQL, or object
         # storage, cloud deploy mode, or another writable path when these
         # variables are set; it must use only the local Claudex credential
-        # directory. PowerShell name matching ignores case, as CLIProxyAPI
-        # accepts both cases.
+        # directory. Use OrdinalIgnoreCase so Turkish and other locales still
+        # match lowercase names such as gitstore_*.
         $tokenStoreNames = @(Get-ChildItem Env: | Where-Object {
-            $_.Name -in @('HOME_JWT', 'DEPLOY', 'WRITABLE_PATH') -or $_.Name -like 'GITSTORE_*' -or $_.Name -like 'PGSTORE_*' -or $_.Name -like 'OBJECTSTORE_*'
+            $envName = [string] $_.Name
+            $envName.Equals('HOME_JWT', [StringComparison]::OrdinalIgnoreCase) -or
+                $envName.Equals('DEPLOY', [StringComparison]::OrdinalIgnoreCase) -or
+                $envName.Equals('WRITABLE_PATH', [StringComparison]::OrdinalIgnoreCase) -or
+                $envName.StartsWith('GITSTORE_', [StringComparison]::OrdinalIgnoreCase) -or
+                $envName.StartsWith('PGSTORE_', [StringComparison]::OrdinalIgnoreCase) -or
+                $envName.StartsWith('OBJECTSTORE_', [StringComparison]::OrdinalIgnoreCase)
         } | ForEach-Object { $_.Name })
         $spawnedProxy = Invoke-WithoutPrivateManagedEnvironment -PreserveNames @() -Action {
             $savedTokenStore = @{}
@@ -3109,10 +3123,16 @@ function Start-ClaudeUpdateCheck {
     try {
         Invoke-WithoutPrivateManagedEnvironment -Action {
             $previousWorkerNonce = [Environment]::GetEnvironmentVariable('CLAUDEX_INTERNAL_UPDATE_NONCE', 'Process')
+            $savedModulePath = [Environment]::GetEnvironmentVariable('PSModulePath', 'Process')
+            $clearedModulePath = [IO.Path]::GetFileName($powerShellHost).Equals('powershell.exe', [StringComparison]::OrdinalIgnoreCase)
             try {
+                if ($clearedModulePath) { Remove-Item Env:PSModulePath -ErrorAction SilentlyContinue }
                 $env:CLAUDEX_INTERNAL_UPDATE_NONCE = $workerNonce
                 Start-Process @parameters | Out-Null
             } finally {
+                if ($clearedModulePath -and $null -ne $savedModulePath) {
+                    [Environment]::SetEnvironmentVariable('PSModulePath', $savedModulePath, 'Process')
+                }
                 if ($null -eq $previousWorkerNonce) { Remove-Item Env:CLAUDEX_INTERNAL_UPDATE_NONCE -ErrorAction SilentlyContinue }
                 else { $env:CLAUDEX_INTERNAL_UPDATE_NONCE = $previousWorkerNonce }
             }
@@ -3224,7 +3244,15 @@ function Start-ClaudexUpdateCheck {
         }
         if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { $parameters.WindowStyle = 'Hidden' }
         Invoke-WithoutPrivateManagedEnvironment -PreserveNames @('CLAUDEX_CONFIG_DIR') -Action {
-            Start-Process @parameters | Out-Null
+            $savedModulePath = [Environment]::GetEnvironmentVariable('PSModulePath', 'Process')
+            $clearedModulePath = [IO.Path]::GetFileName($powerShellHost).Equals('powershell.exe', [StringComparison]::OrdinalIgnoreCase)
+            if ($clearedModulePath) { Remove-Item Env:PSModulePath -ErrorAction SilentlyContinue }
+            try { Start-Process @parameters | Out-Null }
+            finally {
+                if ($clearedModulePath -and $null -ne $savedModulePath) {
+                    [Environment]::SetEnvironmentVariable('PSModulePath', $savedModulePath, 'Process')
+                }
+            }
         }
     } catch {
         # Background update failures are persisted by the helper when it
@@ -3267,7 +3295,7 @@ function Invoke-Doctor {
                 finally { $ErrorActionPreference = $savedErrorPreference }
             })
         } catch { @() }
-        $stdoutVersionLine = $versionLines | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] } | Select-Object -First 1
+        $stdoutVersionLine = $versionLines | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] -and -not [string]::IsNullOrWhiteSpace([string] $_) } | Select-Object -First 1
         if ($null -ne $stdoutVersionLine) { $proxyVersion = [string] $stdoutVersionLine }
         elseif ($versionLines.Count -gt 0) { $proxyVersion = [string] $versionLines[0] }
     }
@@ -3279,6 +3307,7 @@ function Invoke-Doctor {
             finally { $ErrorActionPreference = $savedErrorPreference }
         } | Select-Object -First 1)
     } catch { 'unavailable' }
+    if ([string]::IsNullOrWhiteSpace([string] $claudeVersion)) { $claudeVersion = 'unavailable' }
     Write-Output "Claude Code: $claudeVersion"
     Write-Output "CLIProxyAPI: $proxyVersion"
     Invoke-WithoutPrivateManagedEnvironment -PreserveNames @(
