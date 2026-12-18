@@ -3,11 +3,38 @@
 Canonical backlog for incomplete Claudex work. Newest items first. Verify each
 claim against current source before acting on it.
 
-## CLX-2026-12-18-01: Claudex 1.7.4 Windows issue fixes, proxy bump, and cleanup (in progress)
+## CLX-2026-12-18-02: deploy claudex.work 1.7.4 home page card (open)
 
-- Status: in progress. 2026-12-18, Antigravity session for the repository owner.
-- Repo/branch: BeamoTech/Claudex `fix/1.7.4-windows-issues-and-proxy` from
-  `main` `1fd48c1`.
+- Status: open (merged on `main`, awaiting Cloudflare deploy token).
+  2026-12-18, Antigravity session for the repository owner.
+- Repo/ref: `BeamoTech/claudex-website` `main` at `f2965c6` (PR #9, squash
+  merged from `release/1.7.4` `b8e613b` after independent review and 56/56
+  passing tests in WSL).
+- Live state: `https://claudex.work/changelog` already renders `v1.7.4` live
+  from the Worker (HTTP 200, verified 2026-12-18). The home page "What's new"
+  1.7.4 card in `public/index.html` and the updated `public/changelog.html`
+  fallback are pushed to `main` (`f2965c6`) but not yet deployed because the
+  Cloudflare API token prompt timed out after 3 minutes and Wrangler is not
+  authenticated on this host.
+- Remaining acceptance criteria: deploy `BeamoTech/claudex-website` `main`
+  (`f2965c6`) from an LF checkout with `npm run deploy`, delete the temporary
+  token file immediately after deploy, and verify production `/` shows
+  Claudex 1.7.4 while `/changelog`, redirects, and HSTS remain healthy.
+- Blockers: requires a Cloudflare API token with Workers Scripts Edit and
+  Workers Routes Edit permissions (expiry after 2026-12-18 UTC) via
+  `request_secret`.
+- Next action: request a Cloudflare API token from the owner, deploy from a
+  clean LF clone in WSL, verify production, and mark this item done.
+
+## CLX-2026-12-18-01: Claudex 1.7.4 Windows issue fixes, proxy bump, and cleanup (done)
+
+- Status: done 2026-12-18; Claudex 1.7.4 is released, packaged, verified on
+  Homebrew and Scoop, issues #30 and #36 are closed, and the website PR is
+  merged (`CLX-2026-12-18-02` tracks the pending Cloudflare home page deploy).
+  Antigravity session for the repository owner.
+- Repo/branch: `BeamoTech/Claudex` `fix/1.7.4-windows-issues-and-proxy` from
+  `main` `1fd48c1`, PR #47 squash merged as `ac7b496` (tree identical to
+  reviewed head `3932413`).
 - Cleanup completed:
   - Fast forwarded local `BeamoTech/homebrew-tap` (`776199b`) and
     `BeamoTech/scoop-bucket` (`a779563`) to `origin/main` and deleted their
@@ -36,36 +63,46 @@ claim against current source before acting on it.
   - Stripped inherited PowerShell 7 `PSModulePath` directories at startup in
     `claudex.ps1`, `install.ps1`, `codex-session.ps1`, `usage-limit.ps1`, and
     `self-update.ps1` under Windows PowerShell 5.1 (preserving `claudex.cmd`'s
-    exact pinned bytes for live updates), and cleared `PSModulePath` in
+    exact pinned bytes for live updates and third party module paths like SQL
+    Server, restoring caller `PSModulePath` in
+    `Restore-ClaudexSessionEnvironment`), and cleared `PSModulePath` in
     `bin/claudex-package.mjs`, `bootstrap.ps1`, `claudex.ps1`, and
     `install.ps1` before starting `powershell.exe`.
   - Bumped verified CLIProxyAPI pin to 8.1.31 with independently verified
     SHA-256 checksums across all six official release archives.
-- Independent review (round 1 on `2de75db`, AI reviewer): 4 medium and 4 low
-  findings (`gitstore_*` `-like` bypass under `tr-TR`, `claudex --login` test
-  assertion, dead `$fakeClaudeCmd`, missing test coverage for `install.ps1`
-  dedup / `Invoke-DependencyManager` / `usage-limit.ps1` curl / `bootstrap.ps1`,
-  `PSModulePath` clearing on direct `claudex.ps1`/`install.ps1` calls, empty
-  `Claude Code:` in `--doctor`, blank leading stdout line on `-version`, and
-  missing `$LASTEXITCODE` resets), all fixed with regressions in the follow up
-  commit.
-- Checks completed locally: 11/11 cases in
-  `tests/windows-issues-regressions.test.ps1` fail on `main` (`1fd48c1`) and
-  pass on both Windows PowerShell 5.1 and PowerShell 7; `npm test`,
-  `scripts/check-docs.mjs`, `tests/powershell-encoding.test.cjs`,
-  `tests/windows-private-environment.test.cjs`, `bash -n`, and
-  `git diff --check` passed; full `./test.sh` and
-  `./scripts/check-release-artifacts.sh` passed in WSL Ubuntu on `2de75db`
-  (follow up commit changes Windows `.ps1` and docs only).
-- Checks pending: full `test.ps1` plus `tests/self-update-lock-regressions.ps1`
-  under Windows PowerShell 5.1 on the final head, final independent review on
-  the final head, and hosted CI matrix (macOS, Ubuntu, Windows, Node 18,
-  legacy Linux, package artifacts, CodeQL, dependency review).
-- Remaining acceptance criteria: full Windows suite passes, final independent
-  review approves the final head, PR checks pass on GitHub, release `v1.7.4`,
-  update Homebrew and Scoop manifests with verified hashes, close issues #30
-  and #36, and sync `claudex-website`.
-- Next action: finish full Windows suite and final review, then push and open PR.
+- Independent reviews (Greptile unavailable): round 1 on `2de75db` (4 medium
+  and 4 low findings, all fixed with regressions in `8e6dade`), then round 2
+  on `8e6dade`, final delta on `351149e`, and final delta on `3932413` all
+  approved with zero blocking findings and recorded on PR #47.
+- Checks: 11/11 cases in `tests/windows-issues-regressions.test.ps1` fail on
+  `1fd48c1` and pass on Windows PowerShell 5.1 and PowerShell 7; full
+  `./test.sh` and `./scripts/check-release-artifacts.sh` passed in WSL Ubuntu;
+  full `test.ps1` plus `tests/self-update-lock-regressions.ps1` passed locally
+  under Windows PowerShell 5.1; all 10 hosted checks passed on PR #47
+  (`3932413`), including `macos-15`, `ubuntu-24.04`, `windows-2025`,
+  `ubuntu-20.04-managed-node`, `node-18-shared-runtime`, `package-artifacts`,
+  both CodeQL jobs, Dependency review, and Label changed areas.
+- Release: annotated tag `v1.7.4` on `ac7b496`; release workflow run
+  50392295103 passed the full matrix and published an immutable Latest
+  release. `claudex-1.7.4.tar.gz`
+  `dcb5d180f34321fa4edcb17c24ac8c238a064473c9ee6516f9bd828075986eaf` and
+  `claudex-1.7.4-windows.zip`
+  `f5428d7e48bb41b576bc7567805b91a05c53b334a37b9287001670b78e13f4fd`,
+  recomputed locally and equal to `SHA256SUMS` and GitHub digests; both
+  archives report 1.7.4.
+- Packages: `BeamoTech/homebrew-tap` `c22ec05` (`verify-claudex.yml` run
+  50395987881 passed) and `BeamoTech/scoop-bucket` `e4f1dc4`
+  (`verify-claudex.yml` run 50396002016 passed).
+- Issues: #30 and #36 closed by PR #47 with release notes comments; feature
+  request #29 (Codex Fast mode) stays open because Claude Code gates `/fast`
+  on Anthropic entitlements locally and Claudex never patches its signed
+  binary.
+- Website: PR `BeamoTech/claudex-website#9` squash merged as `f2965c6`
+  (independent review on `c196d46` plus 3 copy fixes in `b8e613b`, 56/56 tests
+  in WSL). Production `/changelog` already renders `v1.7.4` live; home page
+  deploy tracked in `CLX-2026-12-18-02`.
+- Next action: none. Greptile availability stays open in `CLX-2026-12-14-09`,
+  and the Cloudflare home page deploy is tracked in `CLX-2026-12-18-02`.
 
 ## CLX-2026-12-15-08: Claudex 1.7.3 backlog release (done)
 
