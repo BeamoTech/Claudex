@@ -59,7 +59,7 @@ readonly self_update_target="$config_dir/self-update"
 readonly install_receipt_target="$config_dir/install.json"
 readonly proxy_config_target="$config_dir/cliproxyapi.yaml"
 readonly launcher_target="$bin_dir/claudex"
-readonly proxy_version="8.1.27"
+readonly proxy_version="8.1.31"
 # Managed Node.js fallback: an exact release with SHA-256 digests pinned below
 # for every archive this installer can download (see install_managed_node).
 readonly managed_node_version="22.24.0"
@@ -777,10 +777,10 @@ proxy_asset_details() {
     *) fail "unsupported CPU architecture: $(uname -m)" ;;
   esac
   case "${os}_${arch}" in
-    darwin_aarch64) checksum=04b2f0fba8ee619fb6b4cd23322c590f2396328282697a599d7a55eb3b21874d ;;
-    darwin_amd64) checksum=53ee6c815cd6795a9a2e7e9ed1259e711362629a406cfb7e7fc05bd2fd8aacf8 ;;
-    linux_aarch64) checksum=95752c449c7dc7d7c25ffd32ec1930e6e693b906db568c04920ab6134edc56d9 ;;
-    linux_amd64) checksum=ea650c0354225ad82502e95175d5c78eb03cb5ab50136b196b06cbaa3ee5a549 ;;
+    darwin_aarch64) checksum=e0e4f3a13b8d13306547d9b43e434f6c914695349eb3016261c89a164661c792 ;;
+    darwin_amd64) checksum=a214d3cab24aeb27c53f745a4a9006f56592600eafee5289ac253803274194a4 ;;
+    linux_aarch64) checksum=a7c829d109a723defd29961f2a5f372c625cacadb30eb68658f4656770993b23 ;;
+    linux_amd64) checksum=bda7e6a0c1f706afeef2034e4493972c2422a53748c3d843543ec4ea4aca3bb6 ;;
   esac
   printf '%s %s %s\n' "$os" "$arch" "$checksum"
 }

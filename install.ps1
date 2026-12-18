@@ -3,6 +3,13 @@ param([switch] $Login)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
 
+if ($PSVersionTable.PSVersion.Major -lt 6 -and $env:PSModulePath) {
+    $env:PSModulePath = (@($env:PSModulePath -split ';' | Where-Object {
+        $entry = $_.Trim()
+        $entry -and -not [regex]::IsMatch($entry, '(?:^|[\\/])(?:Documents|Program Files(?: \(x86\))?)[\\/]PowerShell(?:[\\/][^\\/;]+)?[\\/]Modules(?:[\\/]|$)|(?:^|[\\/])PowerShell[\\/][6-9][^\\/;]*[\\/]Modules(?:[\\/]|$)|[\\/]Microsoft\.PowerShell(?:Preview)?_\d', [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant)
+    }) -join ';')
+}
+
 function Get-AbsoluteInstallDirectory([string] $Value, [string] $VariableName) {
     try {
         $location = Get-Location
@@ -16,7 +23,7 @@ function Get-AbsoluteInstallDirectory([string] $Value, [string] $VariableName) {
 }
 
 $root = $PSScriptRoot
-$proxyVersion = '8.1.27'
+$proxyVersion = '8.1.31'
 # Managed Node.js fallback: an exact release with SHA-256 digests pinned in
 # Install-ManagedNode for every archive this installer can download.
 $managedNodeVersion = '22.24.0'
@@ -402,7 +409,7 @@ function Assert-ClaudexEnvFileReadable {
     $lineNumber = 0
     foreach ($line in [IO.File]::ReadAllLines($envFile)) {
         $lineNumber++
-        if ($line -notmatch '^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$') { continue }
+        if ($line -cnotmatch '^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$') { continue }
         $lineName = $Matches[1]
         $lineValue = $Matches[2]
         if ($null -eq (ConvertFrom-ClaudexEnvValue $lineValue) -and -not (Test-LegacyProxyTokenLine $line)) {
@@ -432,10 +439,15 @@ function ConvertTo-ClaudexEnvLine([string] $Name, [string] $Value) {
 function Get-NodeMajorVersion {
     $nodeCommand = Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $nodeCommand) { return 0 }
-    try { $versionText = [string] ((& $nodeCommand.Source --version 2>$null | Select-Object -First 1)) }
-    catch { return 0 }
+    $savedErrorPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $versionText = [string] ((& $nodeCommand.Source --version 2>$null | Select-Object -First 1))
+    } catch { return 0 } finally {
+        $ErrorActionPreference = $savedErrorPreference
+    }
     $major = 0
-    if ($versionText -match '^v?(\d+)(?:\.|$)' -and [int]::TryParse($Matches[1], [ref] $major)) { return $major }
+    if ($versionText -cmatch '^v?(\d+)(?:\.|$)' -and [int]::TryParse($Matches[1], [ref] $major)) { return $major }
     return 0
 }
 
@@ -504,10 +516,17 @@ function Install-ManagedNode {
 }
 
 function Invoke-DependencyManager([string] $Executable, [string[]] $Arguments) {
+    $savedErrorPreference = $ErrorActionPreference
+    $global:LASTEXITCODE = $null
     try {
+        $ErrorActionPreference = 'Continue'
         & $Executable @Arguments *> $null
-        return $LASTEXITCODE -eq 0
-    } catch { return $false }
+        $commandSucceeded = $?
+        if ($null -ne $LASTEXITCODE) { return $LASTEXITCODE -eq 0 }
+        return $commandSucceeded
+    } catch { return $false } finally {
+        $ErrorActionPreference = $savedErrorPreference
+    }
 }
 
 function Install-NodeAndNpm {
@@ -769,7 +788,7 @@ function Restore-InstallTransactionEntries([string] $RootPath, $Entries, [string
         # Accept only another Claudex managed proxy name in the same directory.
         $isEarlierManagedProxy = $expectedPath.Equals([IO.Path]::GetFullPath($managedProxy), [StringComparison]::OrdinalIgnoreCase) -and
             [IO.Path]::GetDirectoryName($recordedPath).Equals([IO.Path]::GetDirectoryName($expectedPath), [StringComparison]::OrdinalIgnoreCase) -and
-            [IO.Path]::GetFileName($recordedPath) -match '^cliproxyapi(-\d+\.\d+\.\d+)?\.exe$'
+            [IO.Path]::GetFileName($recordedPath).ToLowerInvariant() -cmatch '^cliproxyapi(-\d+\.\d+\.\d+)?\.exe$'
         if (-not $recordedPath.Equals($expectedPath, [StringComparison]::OrdinalIgnoreCase) -and -not $isEarlierManagedProxy) {
             $restoreErrors += "transaction manifest contains an unexpected target: $recordedPath"
             continue
@@ -880,7 +899,7 @@ function Remove-SupersededManagedProxies {
     $keep = @([IO.Path]::GetFullPath($managedProxy))
     if ($runtimeProxyBin) { try { $keep += [IO.Path]::GetFullPath($runtimeProxyBin) } catch { } }
     foreach ($candidate in @(Get-ChildItem -LiteralPath $managedBinDir -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -eq 'cliproxyapi.exe' -or $_.Name -match '^cliproxyapi-\d+\.\d+\.\d+\.exe$' })) {
+        Where-Object { $_.Name.ToLowerInvariant() -ceq 'cliproxyapi.exe' -or $_.Name.ToLowerInvariant() -cmatch '^cliproxyapi-\d+\.\d+\.\d+\.exe$' })) {
         $candidatePath = [IO.Path]::GetFullPath($candidate.FullName)
         if (@($keep | Where-Object { $_.Equals($candidatePath, [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0) { continue }
         try { [IO.File]::Delete($candidatePath) } catch { }
@@ -929,7 +948,17 @@ foreach ($sourceFile in @('claudex.ps1', 'claudex.cmd', 'codex-session.ps1', 'st
 
 function Get-ProxyVersion([string] $Path) {
     if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
-    try { return [string] ((& $Path -version 2>&1 | Select-Object -First 1)) } catch { return '' }
+    $savedErrorPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $lines = @(& $Path -version 2>&1)
+        $stdoutLine = $lines | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] -and -not [string]::IsNullOrWhiteSpace([string] $_) } | Select-Object -First 1
+        if ($null -ne $stdoutLine) { return [string] $stdoutLine }
+        if ($lines.Count -gt 0) { return [string] $lines[0] }
+        return ''
+    } catch { return '' } finally {
+        $ErrorActionPreference = $savedErrorPreference
+    }
 }
 
 function Find-ProxyExecutable {
@@ -944,8 +973,8 @@ function Find-ProxyExecutable {
 function Install-Proxy {
     $architecture = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
     switch ($architecture) {
-        'x64' { $arch = 'amd64'; $expected = '231194088689626e8623e4519cfda6a434a969f900e1b5205a67a6d86661bd42' }
-        'arm64' { $arch = 'aarch64'; $expected = '9ec11a930b923e1bf1d0b79aec636ed0bd649112256790b1bf0f50c23b788eca' }
+        'x64' { $arch = 'amd64'; $expected = '08425d64d599b34d6e2ad15dff17372aa5e95189bd20758205dc6fea7e317650' }
+        'arm64' { $arch = 'aarch64'; $expected = '2772ddadac184bb8dc902676203f96b5b4a2742fe473b564265bbf4270440493' }
         default { Fail "unsupported Windows CPU architecture: $architecture" }
     }
     $asset = "CLIProxyAPI_${proxyVersion}_windows_${arch}.zip"
@@ -1043,8 +1072,15 @@ if (-not $skipDependencies) {
             # docs/installation.md for why this tracks the latest release.
             try { Receive-FileWithRetry 'https://claude.ai/install.ps1' $installer 180 -RequireHttps }
             catch { Fail "could not download Claude Code's native installer from https://claude.ai/install.ps1: $($_.Exception.Message)" }
-            & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File $installer
-            if ($LASTEXITCODE -ne 0) { Fail "Claude Code's native installer failed with exit code $LASTEXITCODE" }
+            $savedModulePath = [Environment]::GetEnvironmentVariable('PSModulePath', 'Process')
+            Remove-Item Env:PSModulePath -ErrorAction SilentlyContinue
+            try {
+                & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File $installer
+                $installerExitCode = $LASTEXITCODE
+            } finally {
+                if ($null -ne $savedModulePath) { [Environment]::SetEnvironmentVariable('PSModulePath', $savedModulePath, 'Process') }
+            }
+            if ($installerExitCode -ne 0) { Fail "Claude Code's native installer failed with exit code $installerExitCode" }
         } finally { Remove-Item -LiteralPath $installerDirectory -Recurse -Force -ErrorAction SilentlyContinue }
         $claudeInstalledBinDir = Join-Path $env:USERPROFILE '.local\bin'
         if ((Test-Path -LiteralPath $claudeInstalledBinDir -PathType Container) -and
@@ -1055,7 +1091,7 @@ if (-not $skipDependencies) {
     if ((Get-ProxyVersion $managedProxy) -notlike "*Version: $proxyVersion*") { Install-Proxy }
 } elseif ((Get-ProxyVersion $managedProxy) -notlike "*Version: $proxyVersion*" -and
     @(Get-ChildItem -LiteralPath $managedBinDir -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -eq 'cliproxyapi.exe' -or $_.Name -match '^cliproxyapi-\d+\.\d+\.\d+\.exe$' }).Count -gt 0) {
+        Where-Object { $_.Name.ToLowerInvariant() -ceq 'cliproxyapi.exe' -or $_.Name.ToLowerInvariant() -cmatch '^cliproxyapi-\d+\.\d+\.\d+\.exe$' }).Count -gt 0) {
     # Archive self updates skip third party dependency installs, but this
     # release pins the managed compatibility service at a versioned path. When
     # an earlier managed copy exists, install the pinned one so the launcher
@@ -1107,7 +1143,7 @@ $existingVariables = [ordered]@{}
 $existingLines = @()
 if (Test-Path -LiteralPath $envFile -PathType Leaf) {
     foreach ($line in [IO.File]::ReadAllLines($envFile)) {
-        if ($line -match '^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$') {
+        if ($line -cmatch '^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$') {
             $name = $Matches[1]
             $rawValue = $Matches[2].Trim()
             # A legacy proxy token keeps the literal value earlier releases
@@ -1124,7 +1160,7 @@ if (Test-Path -LiteralPath $envFile -PathType Leaf) {
         }
         # Managed lines are rewritten below, whether or not they carried an
         # export prefix, so a stale copy can never override the new value.
-        if ($line -notmatch '^\s*(?:export\s+)?(CLAUDEX_PROXY_TOKEN|CLAUDEX_PROXY_URL|CLAUDEX_PROXY_CONFIG|CLAUDEX_PROXY_BIN|CLAUDEX_CODEX_AUTH_DIR)\s*=') { $existingLines += $line }
+        if ($line -cnotmatch '^\s*(?:export\s+)?(CLAUDEX_PROXY_TOKEN|CLAUDEX_PROXY_URL|CLAUDEX_PROXY_CONFIG|CLAUDEX_PROXY_BIN|CLAUDEX_CODEX_AUTH_DIR)\s*=') { $existingLines += $line }
     }
 }
 $proxyToken = if ($env:CLAUDEX_PROXY_TOKEN) { $env:CLAUDEX_PROXY_TOKEN } elseif ($existingVariables['CLAUDEX_PROXY_TOKEN']) { $existingVariables['CLAUDEX_PROXY_TOKEN'] } else { '' }
@@ -1172,7 +1208,7 @@ $existingProxyBinLeaf = if ($existingProxyBin) { Split-Path $existingProxyBin -L
 $existingProxyBinParent = if ($existingProxyBin) { Split-Path $existingProxyBin -Parent } else { '' }
 $previousManagedProxy = $existingProxyBin -and
     ([IO.Path]::GetFullPath($existingProxyBinParent) -eq [IO.Path]::GetFullPath($managedBinDir)) -and
-    ($existingProxyBinLeaf -eq 'cliproxyapi.exe' -or $existingProxyBinLeaf -match '^cliproxyapi-\d+\.\d+\.\d+\.exe$')
+    ($existingProxyBinLeaf.ToLowerInvariant() -ceq 'cliproxyapi.exe' -or $existingProxyBinLeaf.ToLowerInvariant() -cmatch '^cliproxyapi-\d+\.\d+\.\d+\.exe$')
 $runtimeProxyBin = if ($env:CLAUDEX_PROXY_BIN) { $env:CLAUDEX_PROXY_BIN } elseif ($existingProxyBin -and -not $previousManagedProxy) { $existingProxyBin } else { $managedProxyForEnv }
 $managedLines = @(
     (ConvertTo-ClaudexEnvLine 'CLAUDEX_PROXY_TOKEN' $proxyToken),
@@ -1277,8 +1313,16 @@ if ($Login) {
     if ($LASTEXITCODE -ne 0) { Fail "Codex login failed with exit code $LASTEXITCODE" }
     $authReady = $true
 } else {
-    & $codexSessionTarget sync *> $null
-    $authReady = $LASTEXITCODE -eq 0
+    $savedErrorPreference = $ErrorActionPreference
+    $global:LASTEXITCODE = $null
+    try {
+        $ErrorActionPreference = 'Continue'
+        & $codexSessionTarget sync *> $null
+        $syncSucceeded = $?
+        $authReady = if ($null -ne $LASTEXITCODE) { $LASTEXITCODE -eq 0 } else { $syncSucceeded }
+    } finally {
+        $ErrorActionPreference = $savedErrorPreference
+    }
 }
 if (-not $authReady -and -not $skipDependencies -and (Test-InteractiveInstall)) {
     [Console]::WriteLine('Codex sign-in is required. Opening the official browser login now...')

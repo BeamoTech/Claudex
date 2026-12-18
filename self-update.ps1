@@ -18,6 +18,13 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
 
+if ($PSVersionTable.PSVersion.Major -lt 6 -and $env:PSModulePath) {
+    $env:PSModulePath = (@($env:PSModulePath -split ';' | Where-Object {
+        $entry = $_.Trim()
+        $entry -and -not [regex]::IsMatch($entry, '(?:^|[\\/])(?:Documents|Program Files(?: \(x86\))?)[\\/]PowerShell(?:[\\/][^\\/;]+)?[\\/]Modules(?:[\\/]|$)|(?:^|[\\/])PowerShell[\\/][6-9][^\\/;]*[\\/]Modules(?:[\\/]|$)|[\\/]Microsoft\.PowerShell(?:Preview)?_\d', [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant)
+    }) -join ';')
+}
+
 # Releases always come from the canonical repository. Receipts written before
 # the move to BeamoTech name the former BeamoINT owner; accept that spelling as
 # the same installation, but never resolve releases through the old name,
@@ -222,13 +229,19 @@ namespace Claudex
     # identity there instead of a mutable timestamp when a native stat is present.
     $stat = Get-Command stat -ErrorAction SilentlyContinue
     if (-not $stat) { return '' }
-    foreach ($arguments in @(@('-c', '%d:%i', '--', $Path), @('-f', '%d:%i', $Path))) {
-        try {
-            $result = @(& $stat.Source @arguments 2>$null)
-            if ($LASTEXITCODE -eq 0 -and $result.Count -gt 0 -and ([string] $result[0]).Trim() -match '^[0-9]+:[0-9]+$') {
-                return ([string] $result[0]).Trim()
-            }
-        } catch { }
+    $savedErrorPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        foreach ($arguments in @(@('-c', '%d:%i', '--', $Path), @('-f', '%d:%i', $Path))) {
+            try {
+                $result = @(& $stat.Source @arguments 2>$null)
+                if ($LASTEXITCODE -eq 0 -and $result.Count -gt 0 -and ([string] $result[0]).Trim() -match '^[0-9]+:[0-9]+$') {
+                    return ([string] $result[0]).Trim()
+                }
+            } catch { }
+        }
+    } finally {
+        $ErrorActionPreference = $savedErrorPreference
     }
     return ''
 }
@@ -936,7 +949,7 @@ function Assert-SafeZip([string] $Archive, [string] $ExpectedRoot) {
         $seenPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         foreach ($entry in $zip.Entries) {
             $name = $entry.FullName.Replace('\', '/')
-            if (-not $name -or $name.StartsWith('/') -or $name.StartsWith('\') -or $name.Contains([char]0) -or $name -match '^[A-Za-z]:' -or $name.Contains(':')) {
+            if (-not $name -or $name.StartsWith('/') -or $name.StartsWith('\') -or $name.Contains([char]0) -or $name -cmatch '^[A-Za-z]:' -or $name.Contains(':')) {
                 throw "release archive contains an unsafe path: $name"
             }
             $segments = @($name.TrimEnd('/').Split('/'))
@@ -946,7 +959,7 @@ function Assert-SafeZip([string] $Archive, [string] $ExpectedRoot) {
             foreach ($segment in $segments) {
                 if ($segment.EndsWith('.') -or $segment.EndsWith(' ')) { throw "release archive contains a Windows-ambiguous path: $name" }
                 $deviceStem = $segment.Split('.')[0]
-                if ($deviceStem -match '^(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$') { throw "release archive contains a reserved Windows path: $name" }
+                if ([regex]::IsMatch($deviceStem, '^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$', [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant)) { throw "release archive contains a reserved Windows path: $name" }
             }
             $collisionKey = $name.TrimEnd('/')
             if (-not $seenPaths.Add($collisionKey)) { throw "release archive contains a duplicate or case-colliding path: $name" }
@@ -993,7 +1006,7 @@ function ConvertTo-CmdArgument([string] $Value) {
     # the first % stays literal and the empty substring of %cd% expands to
     # nothing, which also stops a following %NAME% from expanding. This
     # matches the launcher's ConvertTo-CmdArgument.
-    if ($Value -match '^[A-Za-z0-9_@.+,=/:\-]+$') { return $Value }
+    if ($Value -cmatch '^[A-Za-z0-9_@.+,=/:\-]+$') { return $Value }
     return '"' + $Value.Replace('%', '%%cd:~,%').Replace('"', '""') + '"'
 }
 
@@ -1096,7 +1109,7 @@ function Get-ManagerPackage($Receipt, [string] $Default) {
     }
     if ([string]::IsNullOrWhiteSpace([string]$candidate)) { return $Default }
     $candidate = [string]$candidate
-    if ($candidate -notmatch '^[A-Za-z0-9@._/+:-]+$') { throw 'installation receipt contains an unsafe package name' }
+    if ($candidate -cnotmatch '^[A-Za-z0-9@._/+:-]+$') { throw 'installation receipt contains an unsafe package name' }
     return $candidate
 }
 
@@ -1111,7 +1124,7 @@ function Get-GitOriginUrl([string] $Directory) {
 }
 
 function Test-LegacyOrigin([string] $Url) {
-    return $Url -match '(?i)github\.com[/:]beamoint/'
+    return [regex]::IsMatch($Url, 'github\.com[/:]beamoint/', [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant)
 }
 
 function Assert-HomebrewTapsTrusted([string] $Brew) {

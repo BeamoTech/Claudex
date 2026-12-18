@@ -121,8 +121,17 @@ try {
     $env:CLAUDEX_INSTALL_METHOD = 'archive'
     $arguments = @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $sourceRoot 'install.ps1'))
     if ($Login) { $arguments += '-Login' }
-    & powershell.exe @arguments
-    if ($LASTEXITCODE -ne 0) { Fail "Claudex installer failed with exit code $LASTEXITCODE" }
+    $savedModulePath = [Environment]::GetEnvironmentVariable('PSModulePath', 'Process')
+    try {
+        # Clear an inherited PowerShell 7 PSModulePath so Windows PowerShell 5.1
+        # loads its own built-in modules cleanly.
+        Remove-Item Env:PSModulePath -ErrorAction SilentlyContinue
+        & powershell.exe @arguments
+        $installerExitCode = $LASTEXITCODE
+    } finally {
+        if ($null -ne $savedModulePath) { [Environment]::SetEnvironmentVariable('PSModulePath', $savedModulePath, 'Process') }
+    }
+    if ($installerExitCode -ne 0) { Fail "Claudex installer failed with exit code $installerExitCode" }
 } finally {
     if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Recurse -Force -ErrorAction SilentlyContinue }
 }

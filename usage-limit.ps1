@@ -21,6 +21,13 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
 
+if ($PSVersionTable.PSVersion.Major -lt 6 -and $env:PSModulePath) {
+    $env:PSModulePath = (@($env:PSModulePath -split ';' | Where-Object {
+        $entry = $_.Trim()
+        $entry -and -not [regex]::IsMatch($entry, '(?:^|[\\/])(?:Documents|Program Files(?: \(x86\))?)[\\/]PowerShell(?:[\\/][^\\/;]+)?[\\/]Modules(?:[\\/]|$)|(?:^|[\\/])PowerShell[\\/][6-9][^\\/;]*[\\/]Modules(?:[\\/]|$)|[\\/]Microsoft\.PowerShell(?:Preview)?_\d', [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant)
+    }) -join ';')
+}
+
 function Write-UsageHelp {
     Write-Output 'Usage: claudex --usage-limit [--cached|--json|--refresh|--accounts|--account SELECTOR]'
 }
@@ -96,7 +103,7 @@ $ownsRefreshLock = $false
 $ownedRefreshToken = ''
 $legacyRefreshLockMaxAgeSeconds = [Math]::Max(30, ($timeoutSeconds * 3) + 10)
 $isWindowsPlatform = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
-if ($LockHeld -and ($LockToken -notmatch '^[A-Za-z0-9._-]{8,128}$')) {
+if ($LockHeld -and ($LockToken -cnotmatch '^[A-Za-z0-9._-]{8,128}$')) {
     throw '-LockHeld requires a valid -LockToken generation.'
 }
 
@@ -328,12 +335,19 @@ public static class ClaudexNativeDirectoryIdentity {
     }
     $stat = Get-Command stat -ErrorAction SilentlyContinue
     if (-not $stat) { return '' }
-    try { $identity = (& $stat.Source -c '%d:%i' -- $Directory 2>$null | Select-Object -First 1).Trim() } catch { $identity = '' }
-    if ($identity -notmatch '^[0-9]+:[0-9]+$') {
-        try { $identity = (& $stat.Source -f '%d:%i' $Directory 2>$null | Select-Object -First 1).Trim() } catch { $identity = '' }
+    $savedErrorPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $identity = ''
+        try { $identity = (& $stat.Source -c '%d:%i' -- $Directory 2>$null | Select-Object -First 1).Trim() } catch { $identity = '' }
+        if ($identity -notmatch '^[0-9]+:[0-9]+$') {
+            try { $identity = (& $stat.Source -f '%d:%i' $Directory 2>$null | Select-Object -First 1).Trim() } catch { $identity = '' }
+        }
+        if ($identity -match '^[0-9]+:[0-9]+$') { return $identity }
+        return ''
+    } finally {
+        $ErrorActionPreference = $savedErrorPreference
     }
-    if ($identity -match '^[0-9]+:[0-9]+$') { return $identity }
-    return ''
 }
 
 function Invoke-RefreshLockTestPause([string] $Stage) {
@@ -605,7 +619,8 @@ function Get-ProxyAuthDirectory {
     $proxyConfig = if ($env:CLAUDEX_PROXY_CONFIG) { $env:CLAUDEX_PROXY_CONFIG } else { Join-Path $configDir 'cliproxyapi.yaml' }
     if (Test-Path -LiteralPath $proxyConfig -PathType Leaf) {
         foreach ($line in [IO.File]::ReadAllLines($proxyConfig)) {
-            if ($line -match '^\s*auth-dir:\s*["'']?(.+?)["'']?\s*$') { return $Matches[1] }
+            $authDirMatch = [regex]::Match($line, '^\s*auth-dir:\s*["'']?(.+?)["'']?\s*$', [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant)
+            if ($authDirMatch.Success) { return $authDirMatch.Groups[1].Value }
         }
     }
     return (Join-Path $env:USERPROFILE '.cli-proxy-api')
@@ -913,8 +928,19 @@ function Get-WebUsageResponse {
         $configLines += 'header = "Accept: application/json"'
         [IO.File]::WriteAllLines($curlConfig, $configLines, $utf8)
         Protect-PrivatePath $curlConfig $false
-        $output = @(& $curlCommand --silent --show-error --fail --connect-timeout 3 --max-time $timeoutSeconds --config $curlConfig -- $usageUrl 2>$null)
-        if ($LASTEXITCODE -ne 0) { throw 'OpenAI usage refresh failed.' }
+        $savedErrorPreference = $ErrorActionPreference
+        $global:LASTEXITCODE = $null
+        try {
+            $ErrorActionPreference = 'Continue'
+            $output = @(& $curlCommand --silent --show-error --fail --connect-timeout 3 --max-time $timeoutSeconds --config $curlConfig -- $usageUrl 2>$null)
+            $curlSucceeded = $?
+            $curlExitCode = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $savedErrorPreference
+        }
+        if (($null -ne $curlExitCode -and $curlExitCode -ne 0) -or ($null -eq $curlExitCode -and -not $curlSucceeded)) {
+            throw 'OpenAI usage refresh failed.'
+        }
         $raw = $output -join "`n"
     } finally {
         if (Test-Path -LiteralPath $curlConfig) { Remove-Item -LiteralPath $curlConfig -Force }
@@ -1220,7 +1246,7 @@ function Write-LimitRows([string] $Name, $Limit) {
 # hc_consumption are never printed; an unknown plan shows the neutral ChatGPT.
 function Get-PlanDisplayName($Plan) {
     $text = if ($Plan -is [string]) { $Plan } else { '' }
-    switch ($text.ToLowerInvariant() -replace '[^a-z0-9]', '') {
+    switch ($text.ToLowerInvariant() -creplace '[^a-z0-9]', '') {
         { $_ -in @('free', 'chatgptfree', 'freeworkspace') } { return 'Free' }
         { $_ -in @('go', 'chatgptgo') } { return 'Go' }
         { $_ -in @('plus', 'chatgptplus') } { return 'Plus' }

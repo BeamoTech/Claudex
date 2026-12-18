@@ -3,9 +3,10 @@ $utf8 = New-Object Text.UTF8Encoding($false)
 [Console]::OutputEncoding = $utf8
 
 $raw = [Console]::In.ReadToEnd()
+if ($null -ne $raw) { $raw = $raw.TrimStart([char]0xFEFF) }
 if ([string]::IsNullOrWhiteSpace($raw)) {
     $pipelineInput = @($input)
-    if ($pipelineInput.Count -gt 0) { $raw = $pipelineInput -join "`n" }
+    if ($pipelineInput.Count -gt 0) { $raw = ($pipelineInput -join "`n").TrimStart([char]0xFEFF) }
 }
 $data = $null
 try { $data = $raw | ConvertFrom-Json } catch { $data = $null }
@@ -74,12 +75,12 @@ function Remove-StaleStatuslineCache([string] $CacheDirectory, [string] $Protect
     if (-not (Test-Path -LiteralPath $CacheDirectory -PathType Container)) { return }
     $cutoff = [DateTime]::UtcNow.AddDays(-7)
     $files = @(Get-ChildItem -LiteralPath $CacheDirectory -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -match '^[A-Za-z0-9._-]+$' -and $_.Name -notlike '.context.tmp.*' })
+        Where-Object { $_.Name -cmatch '^[A-Za-z0-9._-]+$' -and $_.Name -notlike '.context.tmp.*' })
     foreach ($file in @($files | Where-Object { $_.LastWriteTimeUtc -lt $cutoff -and $_.FullName -ne $ProtectedFile })) {
         Remove-Item -LiteralPath $file.FullName -Force -ErrorAction SilentlyContinue
     }
     $survivors = @(Get-ChildItem -LiteralPath $CacheDirectory -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -match '^[A-Za-z0-9._-]+$' -and $_.Name -notlike '.context.tmp.*' } |
+        Where-Object { $_.Name -cmatch '^[A-Za-z0-9._-]+$' -and $_.Name -notlike '.context.tmp.*' } |
         Sort-Object LastWriteTimeUtc -Descending)
     foreach ($file in @($survivors | Where-Object { $_.FullName -ne $ProtectedFile } | Select-Object -Skip 127)) {
         Remove-Item -LiteralPath $file.FullName -Force -ErrorAction SilentlyContinue
@@ -124,7 +125,7 @@ if (-not $contextPercent -or $contextPercent -eq '0') {
     }
 }
 
-if ($sessionPersistenceEnabled -and $sessionId -match '^[A-Za-z0-9._-]+$') {
+if ($sessionPersistenceEnabled -and $sessionId -cmatch '^[A-Za-z0-9._-]+$') {
     $cacheDir = Join-Path $configDir 'statusline-cache'
     $cacheFile = Join-Path $cacheDir $sessionId
     if ($contextPercent) {
