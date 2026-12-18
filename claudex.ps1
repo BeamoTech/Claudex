@@ -1,5 +1,15 @@
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
+# When started from PowerShell 7 (for example through claudex.cmd), Windows
+# PowerShell 5.1 inherits PowerShell 7 module directories whose extended type
+# data collides with built in 5.1 modules such as Microsoft.PowerShell.Security.
+# Strip PowerShell 7 module directories before any module autoload occurs.
+if ($PSVersionTable.PSVersion.Major -lt 6 -and $env:PSModulePath) {
+    $env:PSModulePath = (@($env:PSModulePath -split ';' | Where-Object {
+        $entry = $_.Trim()
+        $entry -and -not [regex]::IsMatch($entry, '(?:^|[\\/])PowerShell(?:[\\/][^\\/;]+)?[\\/]Modules(?:[\\/]|$)|[\\/]Microsoft\.PowerShell_\d', [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant)
+    }) -join ';')
+}
 $ClaudexInternalProxyWatchParentProcessId = 0
 $ClaudexInternalProxyWatchParentIdentity = ''
 $ClaudexInternalProxyWatchBackground = $false
@@ -14,7 +24,7 @@ $ClaudeArguments = @($args)
 $claudexArgumentsRecovered = $false
 $hostArguments = [Environment]::GetCommandLineArgs()
 for ($hostIndex = 0; $hostIndex + 1 -lt $hostArguments.Count; $hostIndex++) {
-    if ($hostArguments[$hostIndex] -ine '-File') { continue }
+    if (-not [StringComparer]::OrdinalIgnoreCase.Equals([string] $hostArguments[$hostIndex], '-File')) { continue }
     try {
         $hostScriptPath = [IO.Path]::GetFullPath([string] $hostArguments[$hostIndex + 1])
         $currentScriptPath = [IO.Path]::GetFullPath([string] $PSCommandPath)

@@ -18,6 +18,13 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
 
+if ($PSVersionTable.PSVersion.Major -lt 6 -and $env:PSModulePath) {
+    $env:PSModulePath = (@($env:PSModulePath -split ';' | Where-Object {
+        $entry = $_.Trim()
+        $entry -and -not [regex]::IsMatch($entry, '(?:^|[\\/])PowerShell(?:[\\/][^\\/;]+)?[\\/]Modules(?:[\\/]|$)|[\\/]Microsoft\.PowerShell_\d', [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant)
+    }) -join ';')
+}
+
 # Releases always come from the canonical repository. Receipts written before
 # the move to BeamoTech name the former BeamoINT owner; accept that spelling as
 # the same installation, but never resolve releases through the old name,

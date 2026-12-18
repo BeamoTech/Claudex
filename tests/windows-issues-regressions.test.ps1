@@ -435,20 +435,25 @@ Write-Output 'STATUSLINE_TR_OK'
         $slProc.Dispose()
     }
 
-    # 4. Issue #30 (#6): claudex.cmd, bin/claudex-package.mjs, and bootstrap.ps1
-    # clear inherited PSModulePath before starting powershell.exe 5.1.
-    $cmdCase = Join-Path $temporary 'cmd-case'
-    [IO.Directory]::CreateDirectory($cmdCase) | Out-Null
-    Copy-Item -LiteralPath $claudexCmdPath -Destination (Join-Path $cmdCase 'claudex.cmd')
-    [IO.File]::WriteAllText((Join-Path $cmdCase 'claudex.ps1'), 'Write-Output ("CHILD_PSMODULEPATH=" + $env:PSModulePath); exit 0' + "`r`n", $utf8)
+    # 4. Issue #30 (#6): Windows PowerShell 5.1 entry points strip inherited
+    # PowerShell 7 PSModulePath entries before autoloading modules, while
+    # claudex.cmd keeps its exact pinned bytes for live update safety.
+    $ps7PoisonPath = "C:\Users\u\Documents\PowerShell\Modules;C:\Program Files\PowerShell\Modules;C:\Program Files\WindowsApps\Microsoft.PowerShell_7.6.6.0_x64__8wekyb3d8bbwe\Modules;C:\Program Files\PowerShell\7\Modules;$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules"
+    $ps51Case = Join-Path $temporary 'ps51-modulepath-case'
+    $ps51Config = Join-Path $ps51Case 'config'
+    [IO.Directory]::CreateDirectory($ps51Config) | Out-Null
+    $probeHelper = Join-Path $ps51Case 'probe-helper.ps1'
+    [IO.File]::WriteAllText($probeHelper, 'Write-Output ("HELPER_PSMODULEPATH=" + $env:PSModulePath); exit 0' + "`r`n", $utf8)
     $cmdStart = New-Object Diagnostics.ProcessStartInfo
     $cmdStart.FileName = 'cmd.exe'
-    $cmdStart.Arguments = '/d /c "' + (Join-Path $cmdCase 'claudex.cmd') + '"'
+    $cmdStart.Arguments = '/d /c ""' + $claudexCmdPath + '" --auth-status"'
     $cmdStart.UseShellExecute = $false
     $cmdStart.CreateNoWindow = $true
     $cmdStart.RedirectStandardOutput = $true
     $cmdStart.RedirectStandardError = $true
-    $cmdStart.EnvironmentVariables['PSModulePath'] = 'C:\fake-ps7-poison\Modules'
+    $cmdStart.EnvironmentVariables['PSModulePath'] = $ps7PoisonPath
+    $cmdStart.EnvironmentVariables['CLAUDEX_CONFIG_DIR'] = $ps51Config
+    $cmdStart.EnvironmentVariables['CLAUDEX_CODEX_SESSION_HELPER'] = $probeHelper
     $cmdProc = New-Object Diagnostics.Process
     $cmdProc.StartInfo = $cmdStart
     try {
@@ -456,10 +461,15 @@ Write-Output 'STATUSLINE_TR_OK'
         $cmdOut = $cmdProc.StandardOutput.ReadToEnd()
         $cmdErr = $cmdProc.StandardError.ReadToEnd()
         $cmdProc.WaitForExit()
-        if ($cmdProc.ExitCode -eq 0 -and $cmdOut.Contains('CHILD_PSMODULEPATH=') -and -not $cmdOut.Contains('fake-ps7-poison')) {
-            Write-Pass 'claudex.cmd clears inherited PowerShell 7 PSModulePath before starting powershell.exe'
+        if ($cmdProc.ExitCode -eq 0 -and
+            $cmdOut.Contains('HELPER_PSMODULEPATH=') -and
+            -not $cmdOut.Contains('Microsoft.PowerShell_7') -and
+            -not $cmdOut.Contains('\PowerShell\Modules') -and
+            -not $cmdOut.Contains('\PowerShell\7\Modules') -and
+            $cmdOut.Contains('WindowsPowerShell\v1.0\Modules')) {
+            Write-Pass 'claudex.ps1 strips inherited PowerShell 7 PSModulePath entries when launched via claudex.cmd'
         } else {
-            Write-Fail 'claudex.cmd clears inherited PowerShell 7 PSModulePath before starting powershell.exe' "exit=$($cmdProc.ExitCode) out=$cmdOut err=$cmdErr"
+            Write-Fail 'claudex.ps1 strips inherited PowerShell 7 PSModulePath entries when launched via claudex.cmd' "exit=$($cmdProc.ExitCode) out=$cmdOut err=$cmdErr"
         }
     } finally {
         $cmdProc.Dispose()

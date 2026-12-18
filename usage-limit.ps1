@@ -21,6 +21,13 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
 
+if ($PSVersionTable.PSVersion.Major -lt 6 -and $env:PSModulePath) {
+    $env:PSModulePath = (@($env:PSModulePath -split ';' | Where-Object {
+        $entry = $_.Trim()
+        $entry -and -not [regex]::IsMatch($entry, '(?:^|[\\/])PowerShell(?:[\\/][^\\/;]+)?[\\/]Modules(?:[\\/]|$)|[\\/]Microsoft\.PowerShell_\d', [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant)
+    }) -join ';')
+}
+
 function Write-UsageHelp {
     Write-Output 'Usage: claudex --usage-limit [--cached|--json|--refresh|--accounts|--account SELECTOR]'
 }

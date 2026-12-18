@@ -33,10 +33,12 @@ claim against current source before acting on it.
     `CLAUDEX_CODEX_AUTH_DIR`, session IDs, lock tokens, the CLIProxyAPI
     `gitstore_*` token store scrub, and the retired `BeamoINT` origin guard.
   - Stripped leading UTF-8 BOM from stdin in `statusline.ps1`.
-  - Cleared inherited `PSModulePath` in `claudex.cmd`,
+  - Stripped inherited PowerShell 7 `PSModulePath` directories at startup in
+    `claudex.ps1`, `install.ps1`, `codex-session.ps1`, `usage-limit.ps1`, and
+    `self-update.ps1` under Windows PowerShell 5.1 (preserving `claudex.cmd`'s
+    exact pinned bytes for live updates), and cleared `PSModulePath` in
     `bin/claudex-package.mjs`, `bootstrap.ps1`, `claudex.ps1`, and
-    `install.ps1` before starting Windows PowerShell 5.1 so launching from
-    PowerShell 7 avoids module type collisions.
+    `install.ps1` before starting `powershell.exe`.
   - Bumped verified CLIProxyAPI pin to 8.1.31 with independently verified
     SHA-256 checksums across all six official release archives.
 - Independent review (round 1 on `2de75db`, AI reviewer): 4 medium and 4 low

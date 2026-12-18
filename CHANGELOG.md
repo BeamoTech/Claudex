@@ -27,10 +27,12 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
   `CLAUDEX_PROXY_BIN`, `CLAUDEX_CODEX_AUTH_DIR`), session IDs, lock tokens, the
   CLIProxyAPI token store environment scrub (`gitstore_*`), and the retired
   `BeamoINT` origin guard work reliably.
-- On Windows, `claudex.cmd`, `bin/claudex-package.mjs`, `bootstrap.ps1`,
-  `claudex.ps1`, and `install.ps1` clear an inherited `PSModulePath` before
-  starting Windows PowerShell 5.1 so launching Claudex from PowerShell 7 no
-  longer collides with PowerShell 7 module type data.
+- On Windows, the PowerShell entry points strip inherited PowerShell 7
+  `PSModulePath` directories under Windows PowerShell 5.1 before module
+  autoloading (keeping `claudex.cmd` byte identical for live updates), and
+  `bin/claudex-package.mjs`, `bootstrap.ps1`, `claudex.ps1`, and `install.ps1`
+  clear `PSModulePath` before starting `powershell.exe` so launching Claudex
+  from PowerShell 7 no longer collides with PowerShell 7 module type data.
 
 ### Changed
 
