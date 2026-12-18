@@ -6,7 +6,7 @@ Set-StrictMode -Version 2.0
 if ($PSVersionTable.PSVersion.Major -lt 6 -and $env:PSModulePath) {
     $env:PSModulePath = (@($env:PSModulePath -split ';' | Where-Object {
         $entry = $_.Trim()
-        $entry -and -not [regex]::IsMatch($entry, '(?:^|[\\/])PowerShell(?:[\\/][^\\/;]+)?[\\/]Modules(?:[\\/]|$)|[\\/]Microsoft\.PowerShell_\d', [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant)
+        $entry -and -not [regex]::IsMatch($entry, '(?:^|[\\/])(?:Documents|Program Files(?: \(x86\))?)[\\/]PowerShell(?:[\\/][^\\/;]+)?[\\/]Modules(?:[\\/]|$)|(?:^|[\\/])PowerShell[\\/][6-9][^\\/;]*[\\/]Modules(?:[\\/]|$)|[\\/]Microsoft\.PowerShell(?:Preview)?_\d', [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant)
     }) -join ';')
 }
 

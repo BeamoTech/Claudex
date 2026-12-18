@@ -1,13 +1,15 @@
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
+$previousPSModulePath = [Environment]::GetEnvironmentVariable('PSModulePath', 'Process')
 # When started from PowerShell 7 (for example through claudex.cmd), Windows
 # PowerShell 5.1 inherits PowerShell 7 module directories whose extended type
 # data collides with built in 5.1 modules such as Microsoft.PowerShell.Security.
-# Strip PowerShell 7 module directories before any module autoload occurs.
+# Strip PowerShell 7 module directories before any module autoload occurs; the
+# caller's original value is restored on exit by Restore-ClaudexSessionEnvironment.
 if ($PSVersionTable.PSVersion.Major -lt 6 -and $env:PSModulePath) {
     $env:PSModulePath = (@($env:PSModulePath -split ';' | Where-Object {
         $entry = $_.Trim()
-        $entry -and -not [regex]::IsMatch($entry, '(?:^|[\\/])PowerShell(?:[\\/][^\\/;]+)?[\\/]Modules(?:[\\/]|$)|[\\/]Microsoft\.PowerShell_\d', [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant)
+        $entry -and -not [regex]::IsMatch($entry, '(?:^|[\\/])(?:Documents|Program Files(?: \(x86\))?)[\\/]PowerShell(?:[\\/][^\\/;]+)?[\\/]Modules(?:[\\/]|$)|(?:^|[\\/])PowerShell[\\/][6-9][^\\/;]*[\\/]Modules(?:[\\/]|$)|[\\/]Microsoft\.PowerShell(?:Preview)?_\d', [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant)
     }) -join ';')
 }
 $ClaudexInternalProxyWatchParentProcessId = 0
@@ -224,6 +226,8 @@ function Restore-ClaudexSessionEnvironment {
         if ($null -eq $previousValue) { Remove-Item -LiteralPath "Env:$environmentName" -ErrorAction SilentlyContinue }
         else { [Environment]::SetEnvironmentVariable($environmentName, [string] $previousValue, 'Process') }
     }
+    if ($null -eq $previousPSModulePath) { Remove-Item Env:PSModulePath -ErrorAction SilentlyContinue }
+    else { [Environment]::SetEnvironmentVariable('PSModulePath', $previousPSModulePath, 'Process') }
 }
 $utf8 = New-Object Text.UTF8Encoding($false)
 

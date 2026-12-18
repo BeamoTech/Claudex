@@ -438,7 +438,7 @@ Write-Output 'STATUSLINE_TR_OK'
     # 4. Issue #30 (#6): Windows PowerShell 5.1 entry points strip inherited
     # PowerShell 7 PSModulePath entries before autoloading modules, while
     # claudex.cmd keeps its exact pinned bytes for live update safety.
-    $ps7PoisonPath = "C:\Users\u\Documents\PowerShell\Modules;C:\Program Files\PowerShell\Modules;C:\Program Files\WindowsApps\Microsoft.PowerShell_7.6.6.0_x64__8wekyb3d8bbwe\Modules;C:\Program Files\PowerShell\7\Modules;$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules"
+    $ps7PoisonPath = "C:\Users\u\Documents\PowerShell\Modules;C:\Program Files\PowerShell\Modules;C:\Program Files\WindowsApps\Microsoft.PowerShell_7.6.6.0_x64__8wekyb3d8bbwe\Modules;C:\Program Files\WindowsApps\Microsoft.PowerShellPreview_7.7.0.0_x64__8wekyb3d8bbwe\Modules;C:\Program Files\PowerShell\7\Modules;C:\Program Files\Microsoft SQL Server\130\Tools\PowerShell\Modules\;$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules"
     $ps51Case = Join-Path $temporary 'ps51-modulepath-case'
     $ps51Config = Join-Path $ps51Case 'config'
     [IO.Directory]::CreateDirectory($ps51Config) | Out-Null
@@ -464,8 +464,11 @@ Write-Output 'STATUSLINE_TR_OK'
         if ($cmdProc.ExitCode -eq 0 -and
             $cmdOut.Contains('HELPER_PSMODULEPATH=') -and
             -not $cmdOut.Contains('Microsoft.PowerShell_7') -and
-            -not $cmdOut.Contains('\PowerShell\Modules') -and
+            -not $cmdOut.Contains('Microsoft.PowerShellPreview_7') -and
+            -not $cmdOut.Contains('Documents\PowerShell\Modules') -and
+            -not $cmdOut.Contains('Program Files\PowerShell\Modules') -and
             -not $cmdOut.Contains('\PowerShell\7\Modules') -and
+            $cmdOut.Contains('Microsoft SQL Server\130\Tools\PowerShell\Modules\') -and
             $cmdOut.Contains('WindowsPowerShell\v1.0\Modules')) {
             Write-Pass 'claudex.ps1 strips inherited PowerShell 7 PSModulePath entries when launched via claudex.cmd'
         } else {
