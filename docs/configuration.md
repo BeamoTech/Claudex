@@ -73,6 +73,7 @@ Write a comment for the token on its own line.
 | `CLAUDEX_SKILL_EXTRA_DIRS` | unset | OS path list of additional Agent Skills roots |
 | `CLAUDEX_CODEX_ADMIN_SKILLS_DIR` | platform admin root | Override Codex's admin skill directory |
 | `CLAUDEX_NODE_BIN` | managed automatically | Private verified Node.js runtime path on legacy Linux distributions |
+| `CLAUDEX_DISABLE_CAPABILITY_CACHE` | `0` | Set to `1` to bypass cached Claude Code capability and auto mode probes on launch |
 
 Numeric settings accept plain decimal digits only. Both launchers reject a
 sign, surrounding whitespace, or a leading zero (other than `0` itself), so a
