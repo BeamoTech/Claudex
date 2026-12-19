@@ -221,6 +221,8 @@ install_jq() {
 }
 
 install_node() {
+  local require_npm=0
+  [[ "${1:-}" == --require-npm ]] && require_npm=1
   printf '%s\n' 'Installing Node.js and npm for Claudex skill compatibility and the official Codex CLI package...'
   if [[ "${CLAUDEX_TEST_MODE:-}" == 1 && -n "${CLAUDEX_TEST_MANAGED_NODE_DIR:-}" ]]; then
     install_managed_node
@@ -236,7 +238,7 @@ install_node() {
   elif command -v pacman >/dev/null 2>&1 && can_run_as_root; then run_as_root pacman -S --needed --noconfirm nodejs npm >/dev/null 2>&1 || true
   elif command -v apk >/dev/null 2>&1 && can_run_as_root; then run_as_root apk add nodejs npm >/dev/null 2>&1 || true
   fi
-  if ! node_is_compatible || ! command -v npm >/dev/null 2>&1; then install_managed_node; fi
+  if ! node_is_compatible || { (( require_npm )) && ! command -v npm >/dev/null 2>&1; }; then install_managed_node; fi
 }
 
 node_is_compatible() {
@@ -304,7 +306,7 @@ install_managed_node() {
 }
 
 install_codex() {
-  if ! node_is_compatible || ! command -v npm >/dev/null 2>&1; then install_node; fi
+  if ! node_is_compatible || ! command -v npm >/dev/null 2>&1; then install_node --require-npm; fi
   node_is_compatible && command -v npm >/dev/null 2>&1 || \
     fail 'Node.js 18 or newer or npm was installed but is not available in PATH; open a new terminal and rerun the installer'
   local npm_prefix="$HOME/.local"

@@ -142,7 +142,7 @@ function Invoke-SplattedHelper([string] $Script, [string[]] $Arguments) {
     $quoted = @($Arguments | ForEach-Object { "'" + $_.Replace("'", "''") + "'" }) -join ', '
     $command = "`$forwarded = @($quoted); & '" + $Script.Replace("'", "''") + "' @forwarded; exit `$LASTEXITCODE"
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
-    $output = & $shell -NoLogo -NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded 2>&1 | Out-String
+    $output = & $shell -NoLogo -NoProfile -OutputFormat Text -ExecutionPolicy Bypass -EncodedCommand $encoded 2>&1 | Out-String
     return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = $output }
 }
 
