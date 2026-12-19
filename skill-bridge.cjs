@@ -1,6 +1,13 @@
 #!/usr/bin/env node
 'use strict';
 
+// Allow launchers to skip a separate pre-flight `node --version` spawn on the
+// happy path while still reporting a clear compatibility error on Node < 18.
+if (Number(String(process.versions.node || '0').split('.')[0]) < 18) {
+  process.stderr.write('claudex skill bridge: Node.js 18 or newer is required\n');
+  process.exit(78);
+}
+
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -38,7 +45,11 @@ const ACTIVE_STAGE_MS = 60 * 60 * 1000;
 // even beyond the per-project count limit.
 const RECENT_GENERATION_MS = 24 * 60 * 60 * 1000;
 const STALE_GC_LOCK_MS = 10 * 60 * 1000;
-const FILE_FINGERPRINT_VERSION = 3;
+const FILE_FINGERPRINT_VERSION = 4;
+const RACY_CLEAN_MS = 2000;
+const DIGEST_CACHE_MAX_ENTRIES = 50000;
+const DIGEST_CACHE_PRUNE_TARGET = 40000;
+const TOUCH_GENERATION_INTERVAL_MS = 60 * 60 * 1000;
 const DEFAULT_MAX_INSTRUCTION_BYTES = 32 * 1024;
 const MAX_WARNING_COUNT = 128;
 const MAX_WARNING_BYTES = 2048;
@@ -85,15 +96,55 @@ function readJson(candidate, fallback) {
 }
 
 let digestCache;
-const nextDigestCache = {};
+let digestCacheDirty = false;
+let runCanonicalCache = null;
+let runTextFileCache = null;
+let runTomlCache = null;
+let runClaudeSettingsLayerCache = null;
 
-function cachedFileFingerprint(file, stat) {
-  if (!digestCache) digestCache = readJson(path.join(configDir, 'skill-bridge', 'digest-cache.json'), {});
-  const key = canonical(file);
-  const stamp = [FILE_FINGERPRINT_VERSION, stat.size, stat.mtimeMs, stat.ctimeMs, stat.ino || 0, stat.mode & 0o777].join(':');
-  const cached = digestCache && digestCache[key];
+function resetRunCaches() {
+  runCanonicalCache = new Map();
+  runTextFileCache = new Map();
+  runTomlCache = new Map();
+  runClaudeSettingsLayerCache = new Map();
+}
+
+function readCachedTextFile(file) {
+  const key = path.resolve(file);
+  if (runTextFileCache && runTextFileCache.has(key)) return runTextFileCache.get(key);
+  let value = null;
+  try { value = fs.readFileSync(key, 'utf8'); } catch { value = null; }
+  if (runTextFileCache) runTextFileCache.set(key, value);
+  return value;
+}
+
+function ensureDigestCacheLoaded() {
+  if (!digestCache) {
+    const loaded = readJson(path.join(configDir, 'skill-bridge', 'digest-cache.json'), {});
+    digestCache = loaded && typeof loaded === 'object' && !Array.isArray(loaded) ? loaded : {};
+  }
+  return digestCache;
+}
+
+function fileStamp(stat) {
+  return [FILE_FINGERPRINT_VERSION, stat.size, stat.mtimeMs, stat.ctimeMs, stat.ino || 0, stat.mode & 0o777].join(':');
+}
+
+function statIsRacyClean(stat, now = Date.now()) {
+  const latest = Math.max(stat.mtimeMs || 0, stat.ctimeMs || 0);
+  return now - latest > RACY_CLEAN_MS && latest <= now + 1000;
+}
+
+function cachedFileFingerprint(file, stat, knownCanonical = null) {
+  const cache = ensureDigestCacheLoaded();
+  const key = knownCanonical || canonical(file);
+  const stamp = fileStamp(stat);
+  const now = Date.now();
+  const cached = cache[key];
   if (cached && cached.stamp === stamp && typeof cached.digest === 'string') {
-    nextDigestCache[key] = cached;
+    if (!cached.lastUsed || now - cached.lastUsed > 60 * 60 * 1000) {
+      cached.lastUsed = now;
+    }
     return cached;
   }
   const bytes = fs.readFileSync(file);
@@ -102,22 +153,89 @@ function cachedFileFingerprint(file, stat) {
     stamp,
     digest: crypto.createHash('sha256').update(bytes).digest('hex'),
     sensitive: sensitiveContent(bytes),
+    lastUsed: now,
   };
-  nextDigestCache[key] = record;
+  cache[key] = record;
+  digestCacheDirty = true;
   return record;
 }
 
+function cachedPublishedDigest(file, stat, knownCanonical = null) {
+  const cache = ensureDigestCacheLoaded();
+  const key = knownCanonical || file;
+  const stamp = fileStamp(stat);
+  const now = Date.now();
+  const cached = cache[key];
+  if (cached && cached.stamp === stamp && typeof cached.digest === 'string' && statIsRacyClean(stat, now)) {
+    return cached.digest;
+  }
+  const bytes = fs.readFileSync(file);
+  if (bytes.length !== stat.size) throw new SourceChangedError(`published file changed while reading: ${file}`);
+  const digest = crypto.createHash('sha256').update(bytes).digest('hex');
+  if (statIsRacyClean(stat, now)) {
+    cache[key] = { stamp, digest, lastUsed: now };
+    digestCacheDirty = true;
+  }
+  return digest;
+}
+
+function readBoundedUtf8(file, maxBytes, options = {}) {
+  let linkStat;
+  try { linkStat = fs.lstatSync(file); }
+  catch (error) { return { ok: false, missing: true, error }; }
+  const resolved = linkStat.isSymbolicLink() ? canonical(file) : canonical(file);
+  if (options.boundary && !isWithin(resolved, options.boundary)) {
+    return { ok: false, reason: 'boundary', resolved };
+  }
+  if (options.checkSensitive && (sensitivePath(file) || sensitivePath(resolved))) {
+    return { ok: false, reason: 'sensitive', resolved };
+  }
+  let stat = linkStat;
+  if (linkStat.isSymbolicLink()) {
+    try { stat = fs.statSync(resolved); }
+    catch (error) { return { ok: false, missing: true, error }; }
+  }
+  if (!stat.isFile()) return { ok: false, reason: 'not-file', resolved };
+  if (stat.size > maxBytes) return { ok: false, reason: 'size', size: stat.size, resolved };
+  try {
+    const bytes = fs.readFileSync(resolved);
+    if (bytes.length !== stat.size) throw new SourceChangedError(`file changed while reading: ${file}`);
+    return { ok: true, text: bytes.toString('utf8'), bytes, stat, resolved };
+  } catch (error) {
+    if (error instanceof SourceChangedError) throw error;
+    return { ok: false, error, resolved };
+  }
+}
+
+function sleepSyncMs(ms) {
+  try {
+    const shared = new Int32Array(new SharedArrayBuffer(4));
+    Atomics.wait(shared, 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) { /* bounded fallback */ }
+  }
+}
+
 function saveDigestCache() {
+  if (!digestCacheDirty || !digestCache) return;
   const directory = path.join(configDir, 'skill-bridge');
   let temporary = '';
   try {
+    const keys = Object.keys(digestCache);
+    if (keys.length > DIGEST_CACHE_MAX_ENTRIES) {
+      keys.sort((left, right) => (digestCache[right].lastUsed || 0) - (digestCache[left].lastUsed || 0));
+      const pruned = {};
+      for (let i = 0; i < DIGEST_CACHE_PRUNE_TARGET; i += 1) pruned[keys[i]] = digestCache[keys[i]];
+      digestCache = pruned;
+    }
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
     temporary = path.join(directory, `.digest-cache-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
-    fs.writeFileSync(temporary, `${JSON.stringify(nextDigestCache)}\n`, { mode: 0o600, flag: 'wx' });
+    fs.writeFileSync(temporary, `${JSON.stringify(digestCache)}\n`, { mode: 0o600, flag: 'wx' });
     const destination = path.join(directory, 'digest-cache.json');
-    if (isWindows) fs.rmSync(destination, { force: true });
     fs.renameSync(temporary, destination);
     temporary = '';
+    digestCacheDirty = false;
   } catch { }
   finally { if (temporary) fs.rmSync(temporary, { force: true }); }
 }
@@ -129,7 +247,12 @@ function compareOrdinal(left, right) {
 }
 
 function canonical(candidate) {
-  try { return fs.realpathSync.native(candidate); } catch { return path.resolve(candidate); }
+  const key = path.resolve(candidate);
+  if (runCanonicalCache && runCanonicalCache.has(key)) return runCanonicalCache.get(key);
+  let resolved;
+  try { resolved = fs.realpathSync.native(key); } catch { resolved = key; }
+  if (runCanonicalCache) runCanonicalCache.set(key, resolved);
+  return resolved;
 }
 
 function isWithin(candidate, parent) {
@@ -237,17 +360,38 @@ function instructionAt(directory, boundary, scope, warnings, fallbackFilenames =
         warnings.push(`Ignored Codex instruction file larger than ${MAX_FILE_BYTES} bytes: ${candidate}`);
         continue;
       }
-      const bytes = fs.readFileSync(resolved);
-      if (bytes.length !== stat.size) throw new SourceChangedError(`Codex instructions changed while reading: ${candidate}`);
-      if (sensitiveContent(bytes)) {
+      const cache = ensureDigestCacheLoaded();
+      const stamp = fileStamp(stat);
+      const now = Date.now();
+      const cached = cache[resolved];
+      let digest;
+      let sensitive;
+      let renderedSize;
+      if (cached && cached.stamp === stamp && typeof cached.digest === 'string'
+          && typeof cached.renderedSize === 'number' && typeof cached.sensitive === 'boolean'
+          && statIsRacyClean(stat, now)) {
+        digest = cached.digest;
+        sensitive = cached.sensitive;
+        renderedSize = cached.renderedSize;
+      } else {
+        const bytes = fs.readFileSync(resolved);
+        if (bytes.length !== stat.size) throw new SourceChangedError(`Codex instructions changed while reading: ${candidate}`);
+        sensitive = sensitiveContent(bytes);
+        digest = crypto.createHash('sha256').update(bytes).digest('hex');
+        renderedSize = Buffer.byteLength(bytes.toString('utf8').trim(), 'utf8');
+        if (statIsRacyClean(stat, now)) {
+          cache[resolved] = { ...(cached && cached.stamp === stamp ? cached : {}), stamp, digest, sensitive, renderedSize, lastUsed: now };
+          digestCacheDirty = true;
+        }
+      }
+      if (sensitive) {
         warnings.push(`Ignored Codex instruction file containing material that resembles a private key: ${candidate}`);
         continue;
       }
-      const rendered = Buffer.from(bytes.toString('utf8').trim(), 'utf8');
-      if (rendered.length === 0) continue;
+      if (renderedSize === 0) continue;
       return {
         scope, directory: path.resolve(directory), name, source: path.resolve(candidate), realSource: resolved,
-        size: bytes.length, digest: crypto.createHash('sha256').update(bytes).digest('hex'), renderedSize: rendered.length,
+        size: stat.size, digest, renderedSize,
       };
     } catch (error) {
       if (error instanceof SourceChangedError) throw error;
@@ -313,10 +457,34 @@ function discoverInstructions(projectDir, repoRoot, warnings, config = effective
 
 function decodeQuotedScalar(raw) {
   const value = String(raw || '').trim();
-  if (value.startsWith('"') && value.endsWith('"')) {
-    try { return JSON.parse(value); } catch { return value.slice(1, -1); }
+  if (value.startsWith('"')) {
+    let escaped = false;
+    for (let index = 1; index < value.length; index += 1) {
+      const character = value[index];
+      if (escaped) { escaped = false; continue; }
+      if (character === '\\') { escaped = true; continue; }
+      if (character === '"') {
+        const trailing = value.slice(index + 1).trim();
+        if (!trailing || trailing.startsWith('#')) {
+          const token = value.slice(0, index + 1);
+          try { return JSON.parse(token); } catch { return token.slice(1, -1); }
+        }
+        break;
+      }
+    }
   }
-  if (value.startsWith("'") && value.endsWith("'")) return value.slice(1, -1).replace(/''/g, "'");
+  if (value.startsWith("'")) {
+    for (let index = 1; index < value.length; index += 1) {
+      if (value[index] === "'") {
+        if (value[index + 1] === "'") { index += 1; continue; }
+        const trailing = value.slice(index + 1).trim();
+        if (!trailing || trailing.startsWith('#')) {
+          return value.slice(1, index).replace(/''/g, "'");
+        }
+        break;
+      }
+    }
+  }
   const comment = value.search(/[ \t]#/);
   return (comment >= 0 ? value.slice(0, comment) : value).trim();
 }
@@ -336,11 +504,41 @@ function yamlTopLevelScalar(markdown, key) {
   const parsed = frontmatter(markdown);
   if (!parsed) return null;
   const expected = String(key).toLowerCase();
-  for (const line of parsed.body.split(/\r?\n/)) {
-    const entry = yamlMappingEntry(line);
+  const lines = parsed.body.split(/\r?\n/);
+  for (let index = 0; index < lines.length; index += 1) {
+    const entry = yamlMappingEntry(lines[index]);
     if (!entry || entry.indent !== 0 || entry.key.toLowerCase() !== expected) continue;
     const scalar = entry.value.trimStart();
-    return scalar ? decodeQuotedScalar(scalar) : null;
+    if (/^[|>][+-]?(?:\d)?(?:\s*(?:#.*)?)?$/.test(scalar)) {
+      const folded = scalar[0] === '>';
+      const collected = [];
+      let blockIndent = null;
+      for (let cursor = index + 1; cursor < lines.length; cursor += 1) {
+        const next = lines[cursor];
+        if (next.trim() === '') { collected.push(''); continue; }
+        const indentMatch = next.match(/^( +)/);
+        if (!indentMatch) break;
+        if (blockIndent === null) blockIndent = indentMatch[1].length;
+        if (indentMatch[1].length < blockIndent) break;
+        collected.push(next.slice(blockIndent));
+      }
+      const joined = folded ? collected.join(' ').trim() : collected.join('\n').trim();
+      return joined || null;
+    }
+    if (!scalar) {
+      const collected = [];
+      for (let cursor = index + 1; cursor < lines.length; cursor += 1) {
+        const next = lines[cursor];
+        if (next.trim() === '') { if (collected.length) break; continue; }
+        if (!/^[ \t]/.test(next)) break;
+        collected.push(next.trim());
+      }
+      if (!collected.length) return null;
+      const decoded = decodeQuotedScalar(collected.join(' '));
+      return decoded || null;
+    }
+    const decoded = decodeQuotedScalar(scalar);
+    return decoded || null;
   }
   return null;
 }
@@ -585,6 +783,90 @@ function codexAdminSkillsRoot() {
   return path.join(path.dirname(codexSystemConfigFile()), 'skills');
 }
 
+// Parse a TOML table header (`[...]` or `[[...]]`) with quote awareness so
+// paths containing brackets (such as Next.js `[id]` routes) are parsed intact.
+function parseTomlHeader(line) {
+  const trimmed = line.trimStart();
+  if (!trimmed.startsWith('[')) return null;
+  const array = trimmed.startsWith('[[');
+  const start = array ? 2 : 1;
+  let quote = null;
+  let escaped = false;
+  let close = -1;
+  for (let index = start; index < trimmed.length; index += 1) {
+    const character = trimmed[index];
+    if (escaped) { escaped = false; continue; }
+    if (quote === '"' && character === '\\') { escaped = true; continue; }
+    if (quote) { if (character === quote) quote = null; continue; }
+    if (character === '"' || character === "'") { quote = character; continue; }
+    if (character === ']') {
+      if (array) {
+        if (trimmed[index + 1] === ']') { close = index; break; }
+        return null;
+      }
+      close = index;
+      break;
+    }
+  }
+  if (close < 0) return null;
+  const trailing = trimmed.slice(close + (array ? 2 : 1)).trim();
+  if (trailing && !trailing.startsWith('#')) return null;
+  const keys = splitTomlDottedKey(trimmed.slice(start, close));
+  return keys && keys.length ? { array, keys } : null;
+}
+
+// Split TOML source into top-level lines while skipping lines that fall inside
+// multiline basic (`"""`) or literal (`'''`) strings so embedded `[headers]`
+// cannot corrupt table state.
+function tomlLogicalLines(source) {
+  const result = [];
+  let lineStart = 0;
+  let multilineQuote = null;
+  let inlineQuote = null;
+  let escaped = false;
+  let comment = false;
+  let currentStartedOutside = true;
+  for (let index = 0; index <= source.length; index += 1) {
+    const character = source[index];
+    if (index === source.length || character === '\n') {
+      const end = index > lineStart && source[index - 1] === '\r' ? index - 1 : index;
+      if (currentStartedOutside) {
+        result.push({ line: source.slice(lineStart, end), offset: lineStart });
+      }
+      lineStart = index + 1;
+      comment = false;
+      inlineQuote = null;
+      escaped = false;
+      currentStartedOutside = multilineQuote === null;
+      continue;
+    }
+    if (comment) continue;
+    if (multilineQuote) {
+      if (multilineQuote === '"' && escaped) { escaped = false; continue; }
+      if (multilineQuote === '"' && character === '\\') { escaped = true; continue; }
+      if (character === multilineQuote && source[index + 1] === multilineQuote && source[index + 2] === multilineQuote) {
+        multilineQuote = null;
+        index += 2;
+      }
+      continue;
+    }
+    if (inlineQuote) {
+      if (inlineQuote === '"' && escaped) { escaped = false; continue; }
+      if (inlineQuote === '"' && character === '\\') { escaped = true; continue; }
+      if (character === inlineQuote) inlineQuote = null;
+      continue;
+    }
+    if (character === '#') { comment = true; continue; }
+    if ((character === '"' || character === "'") && source[index + 1] === character && source[index + 2] === character) {
+      multilineQuote = character;
+      index += 2;
+      continue;
+    }
+    if (character === '"' || character === "'") inlineQuote = character;
+  }
+  return result;
+}
+
 // Codex records trust as `[projects."<path>"] trust_level = "trusted"` in its
 // system or user config (codex-rs config/src/project_trust.rs). Keys are
 // compared as written, ignoring ASCII case only on Windows, against the
@@ -592,33 +874,30 @@ function codexAdminSkillsRoot() {
 function codexProjectTrustEntries() {
   const entries = new Map();
   for (const file of [codexSystemConfigFile(), path.join(codexHome, 'config.toml')]) {
-    let source;
-    try { source = fs.readFileSync(file, 'utf8'); } catch { continue; }
-    let table = null;
-    for (const line of source.split(/\r?\n/)) {
-      const header = line.match(/^\s*\[\s*([^\][]+?)\s*\]\s*(?:#.*)?$/);
+    const source = readCachedTextFile(file);
+    if (source === null) continue;
+    let table = [];
+    for (const { line } of tomlLogicalLines(source)) {
+      const header = parseTomlHeader(line);
       if (header) {
-        table = splitTomlDottedKey(header[1]);
+        table = header.array ? null : header.keys;
         if (table && table.length === 2 && table[0] === 'projects' && !entries.has(table[1])) entries.set(table[1], null);
         continue;
       }
       if (/^\s*\[/.test(line)) { table = null; continue; }
+      if (!table) continue;
       const assignment = tomlAssignment(line);
       if (!assignment) continue;
+      const fullKeys = [...table, ...assignment.keys];
       let key = null;
       let value = null;
-      if (table && table.length === 2 && table[0] === 'projects'
-          && assignment.keys.length === 1 && assignment.keys[0] === 'trust_level') {
-        key = table[1];
+      if (fullKeys.length === 3 && fullKeys[0] === 'projects' && fullKeys[2] === 'trust_level') {
+        key = fullKeys[1];
         value = assignment.value;
-      } else if (table && table.length === 1 && table[0] === 'projects'
-          && assignment.keys.length === 2 && assignment.keys[1] === 'trust_level') {
-        key = assignment.keys[0];
-        value = assignment.value;
-      } else if (table && table.length === 1 && table[0] === 'projects' && assignment.keys.length === 1) {
+      } else if (fullKeys.length === 2 && fullKeys[0] === 'projects') {
         const inline = assignment.value.match(/^\{([\s\S]*)\}$/);
         if (!inline) continue;
-        key = assignment.keys[0];
+        key = fullKeys[1];
         entries.set(key, entries.get(key) || null);
         for (const piece of splitTomlTopLevel(inline[1])) {
           const field = tomlAssignment(piece);
@@ -703,13 +982,13 @@ function codexActiveProjectTrust(projectDir, repoRoot, entries) {
   return codexTrustDecision([projectDir, mainRepositoryRoot(repoRoot)], entries);
 }
 
-function codexConfigFiles(projectDir, repoRoot, globalOnly = false) {
+function codexConfigFiles(projectDir, repoRoot, globalOnly = false, entries = null) {
   const files = [codexSystemConfigFile(), path.join(codexHome, 'config.toml')];
   if (!globalOnly && projectDir && repoRoot) {
-    const entries = codexProjectTrustEntries();
+    const resolvedEntries = entries || codexProjectTrustEntries();
     for (const directory of ancestry(projectDir, repoRoot).reverse()) {
       const file = path.join(directory, '.codex', 'config.toml');
-      if (existsFile(file) && codexLayerTrusted(directory, repoRoot, entries)) files.push(file);
+      if (existsFile(file) && codexLayerTrusted(directory, repoRoot, resolvedEntries)) files.push(file);
     }
   }
   return files;
@@ -718,7 +997,7 @@ function codexConfigFiles(projectDir, repoRoot, globalOnly = false) {
 function effectiveCodexProjectConfig(projectDir, repoRoot, globalOnly = false) {
   const entries = globalOnly ? new Map() : codexProjectTrustEntries();
   const activeTrust = globalOnly ? null : codexActiveProjectTrust(projectDir, repoRoot, entries);
-  const files = codexConfigFiles(projectDir, repoRoot, globalOnly);
+  const files = codexConfigFiles(projectDir, repoRoot, globalOnly, entries);
   // Recorded in the policy fingerprint: the active decision and every
   // project layer that was trusted and applied.
   const projectTrusted = {
@@ -728,13 +1007,13 @@ function effectiveCodexProjectConfig(projectDir, repoRoot, globalOnly = false) {
   let projectDocMaxBytes = DEFAULT_MAX_INSTRUCTION_BYTES;
   let fallbackFilenames = [];
   for (const file of files) {
-    let source;
-    try { source = fs.readFileSync(file, 'utf8'); } catch { continue; }
+    const source = readCachedTextFile(file);
+    if (source === null) continue;
     let inTopLevel = true;
-    const lines = source.split(/\r?\n/);
-    for (let index = 0; index < lines.length; index += 1) {
-      const line = lines[index];
-      if (/^\s*\[/.test(line)) { inTopLevel = false; continue; }
+    const logical = tomlLogicalLines(source);
+    for (let index = 0; index < logical.length; index += 1) {
+      const { line } = logical[index];
+      if (parseTomlHeader(line) || /^\s*\[/.test(line)) { inTopLevel = false; continue; }
       if (!inTopLevel) continue;
       const assignment = tomlAssignment(line);
       if (!assignment || assignment.keys.length !== 1) continue;
@@ -743,8 +1022,8 @@ function effectiveCodexProjectConfig(projectDir, repoRoot, globalOnly = false) {
       } else if (assignment.keys[0] === 'project_doc_fallback_filenames') {
         let rawValue = assignment.value;
         if (rawValue.trimStart().startsWith('[') && tomlBalancedEnd(rawValue, rawValue.indexOf('['), '[', ']') < 0) {
-          while (++index < lines.length) {
-            rawValue += `\n${lines[index]}`;
+          while (++index < logical.length) {
+            rawValue += `\n${logical[index].line}`;
             if (tomlBalancedEnd(rawValue, rawValue.indexOf('['), '[', ']') >= 0) break;
           }
         }
@@ -756,7 +1035,7 @@ function effectiveCodexProjectConfig(projectDir, repoRoot, globalOnly = false) {
       }
     }
   }
-  return { projectTrusted, projectDocMaxBytes, fallbackFilenames };
+  return { projectTrusted, projectDocMaxBytes, fallbackFilenames, configFiles: files };
 }
 
 // Codex reads `[[skills.config]]` rules only from the user config layer
@@ -768,8 +1047,14 @@ function effectiveCodexProjectConfig(projectDir, repoRoot, globalOnly = false) {
 // boolean `enabled`, or a selector of the wrong type, makes Codex reject the
 // whole `[skills]` table, so every rule of that file is then ignored.
 function readCodexSkillRules(file) {
-  let source = '';
-  try { source = fs.readFileSync(file, 'utf8'); } catch { return { events: [], invalid: false, present: false }; }
+  const cacheKey = `rules:${path.resolve(file)}`;
+  if (runTomlCache && runTomlCache.has(cacheKey)) return runTomlCache.get(cacheKey);
+  const source = readCachedTextFile(file);
+  if (source === null) {
+    const empty = { events: [], invalid: false, present: false };
+    if (runTomlCache) runTomlCache.set(cacheKey, empty);
+    return empty;
+  }
   const events = [];
   let invalid = false;
   const readField = (config, assignment) => {
@@ -784,55 +1069,71 @@ function readCodexSkillRules(file) {
       else invalid = true;
     }
   };
-  const readConfig = (body) => {
-    const config = {};
-    for (const line of body.split(/\r?\n/)) readField(config, tomlAssignment(line));
-    return config;
-  };
-  const arrayTablePattern = /^\s*\[\[\s*([^\]]+)\s*\]\]\s*(?:#.*)?$/gm;
-  for (const header of source.matchAll(arrayTablePattern)) {
-    const keys = splitTomlDottedKey(header[1]);
-    if (!keys || keys.length !== 2 || keys[0] !== 'skills' || keys[1] !== 'config') continue;
-    const bodyStart = header.index + header[0].length;
-    const nextHeader = source.slice(bodyStart).search(/^\s*\[/m);
-    const bodyEnd = nextHeader < 0 ? source.length : bodyStart + nextHeader;
-    events.push({ index: header.index, ...readConfig(source.slice(bodyStart, bodyEnd)) });
-  }
-
-  // `skills.config = [...]` at the top level, or `config = [...]` inside a
-  // `[skills]` table; the same keys inside any other table are not rules.
-  const headers = [...source.matchAll(/^\s*(\[\[?)\s*([^\][]+?)\s*\]\]?\s*(?:#.*)?$/gm)]
-    .map((header) => ({ index: header.index, keys: splitTomlDottedKey(header[2]) || [], array: header[1] === '[[' }));
-  const tableAt = (index) => {
-    let current = null;
-    for (const header of headers) if (header.index < index) current = header;
-    return current;
-  };
-  const inlinePattern = /(?:^|\n)\s*(?:(?:"skills"|'skills'|skills)\s*\.\s*)?(?:"config"|'config'|config)\s*=\s*\[/gm;
-  for (const inline of source.matchAll(inlinePattern)) {
-    const table = tableAt(inline.index + (inline[0].startsWith('\n') ? 1 : 0));
-    const dotted = /skills['"]?\s*\./.test(inline[0]);
-    const inSkillsTable = Boolean(table && !table.array && table.keys.length === 1 && table.keys[0] === 'skills');
-    if (dotted ? Boolean(table) : !inSkillsTable) continue;
-    const open = inline.index + inline[0].lastIndexOf('[');
-    const close = tomlBalancedEnd(source, open, '[', ']');
-    if (close < 0) continue;
-    const body = source.slice(open + 1, close);
-    for (let cursor = 0; cursor < body.length;) {
-      const relativeOpen = body.indexOf('{', cursor);
-      if (relativeOpen < 0) break;
-      const relativeClose = tomlBalancedEnd(body, relativeOpen, '{', '}');
-      if (relativeClose < 0) break;
-      const table = {};
-      for (const piece of splitTomlTopLevel(body.slice(relativeOpen + 1, relativeClose))) readField(table, tomlAssignment(piece));
-      events.push({ index: open + 1 + relativeOpen, ...table });
-      cursor = relativeClose + 1;
+  let table = [];
+  let currentArrayEvent = null;
+  const logical = tomlLogicalLines(source);
+  for (let index = 0; index < logical.length; index += 1) {
+    const { line, offset } = logical[index];
+    const header = parseTomlHeader(line);
+    if (header) {
+      currentArrayEvent = null;
+      if (header.array) {
+        table = null;
+        if (header.keys.length === 2 && header.keys[0] === 'skills' && header.keys[1] === 'config') {
+          currentArrayEvent = { index: offset };
+          events.push(currentArrayEvent);
+        }
+      } else {
+        table = header.keys;
+      }
+      continue;
+    }
+    if (currentArrayEvent) {
+      readField(currentArrayEvent, tomlAssignment(line));
+      continue;
+    }
+    if (!table) continue;
+    const assignment = tomlAssignment(line);
+    if (!assignment) continue;
+    const fullKeys = [...table, ...assignment.keys];
+    if (fullKeys.length === 2 && fullKeys[0] === 'skills' && fullKeys[1] === 'config') {
+      const rawStart = line.indexOf('=');
+      const valStart = offset + rawStart + 1;
+      const trimmedVal = assignment.value.trimStart();
+      if (!trimmedVal.startsWith('[')) {
+        invalid = true;
+        continue;
+      }
+      const open = source.indexOf('[', valStart);
+      const close = open >= 0 ? tomlBalancedEnd(source, open, '[', ']') : -1;
+      if (close < 0) {
+        invalid = true;
+        continue;
+      }
+      const body = source.slice(open + 1, close);
+      for (const piece of splitTomlTopLevel(body)) {
+        const cleaned = stripTomlComment(piece);
+        if (!cleaned) continue;
+        if (!cleaned.startsWith('{') || !cleaned.endsWith('}')) {
+          invalid = true;
+          continue;
+        }
+        const entry = { index: open + 1 };
+        for (const fieldPiece of splitTomlTopLevel(cleaned.slice(1, -1))) {
+          readField(entry, tomlAssignment(fieldPiece));
+        }
+        events.push(entry);
+      }
+      // Advance past any lines consumed by the balanced `[...]` array.
+      while (index + 1 < logical.length && logical[index + 1].offset <= close) index += 1;
     }
   }
 
   invalid = invalid || events.some((event) => typeof event.enabled !== 'boolean')
     || codexBundledSetting(source) === 'invalid';
-  return { events: events.sort((left, right) => left.index - right.index), invalid, present: true };
+  const result = { events: events.sort((left, right) => left.index - right.index), invalid, present: true };
+  if (runTomlCache) runTomlCache.set(cacheKey, result);
+  return result;
 }
 
 function parseDisabledCodexSkills(warnings = []) {
@@ -864,14 +1165,15 @@ function parseDisabledCodexSkills(warnings = []) {
 // unset, or 'invalid' for a value Codex cannot parse.
 function codexBundledSetting(source) {
   let setting = null;
-  let table = null;
-  for (const line of source.split(/\r?\n/)) {
-    const header = line.match(/^\s*\[\s*([^\][]+?)\s*\]\s*(?:#.*)?$/);
-    if (header) { table = splitTomlDottedKey(header[1]); continue; }
+  let table = [];
+  for (const { line } of tomlLogicalLines(source)) {
+    const header = parseTomlHeader(line);
+    if (header) { table = header.array ? null : header.keys; continue; }
     if (/^\s*\[/.test(line)) { table = null; continue; }
+    if (!table) continue;
     const assignment = tomlAssignment(line);
     if (!assignment) continue;
-    const keys = [...(table || []), ...assignment.keys];
+    const keys = [...table, ...assignment.keys];
     let value = null;
     if (keys.length === 3 && keys[0] === 'skills' && keys[1] === 'bundled' && keys[2] === 'enabled') value = assignment.value;
     else if (keys.length === 2 && keys[0] === 'skills' && keys[1] === 'bundled') {
@@ -895,20 +1197,40 @@ function codexBundledSetting(source) {
 function codexBundledSkillsEnabled(files) {
   let enabled = true;
   for (const file of files) {
-    if (!existsFile(file)) continue;
+    const source = readCachedTextFile(file);
+    if (source === null) continue;
     if (readCodexSkillRules(file).invalid) return true;
-    let setting = null;
-    try { setting = codexBundledSetting(fs.readFileSync(file, 'utf8')); } catch { continue; }
-    if (setting !== null) enabled = setting;
+    const setting = codexBundledSetting(source);
+    if (setting !== null && setting !== 'invalid') enabled = setting;
   }
   return enabled;
 }
 
 function codexPolicyDisablesImplicit(skillRoot) {
+  const policyFile = path.join(skillRoot, 'agents', 'openai.yaml');
+  let stat;
+  try { stat = fs.statSync(policyFile); } catch { return false; }
+  if (!stat.isFile() || stat.size > MAX_FILE_BYTES) return false;
+  const resolved = canonical(policyFile);
+  const cache = ensureDigestCacheLoaded();
+  const stamp = fileStamp(stat);
+  const now = Date.now();
+  const cached = cache[resolved];
+  if (cached && cached.stamp === stamp && typeof cached.manualOnly === 'boolean' && statIsRacyClean(stat, now)) {
+    return cached.manualOnly;
+  }
   let source = '';
-  try { source = fs.readFileSync(path.join(skillRoot, 'agents', 'openai.yaml'), 'utf8'); } catch { return false; }
+  try {
+    const bytes = fs.readFileSync(resolved);
+    if (bytes.length !== stat.size) throw new SourceChangedError(`openai.yaml changed while reading: ${policyFile}`);
+    source = bytes.toString('utf8');
+  } catch (error) {
+    if (error instanceof SourceChangedError) throw error;
+    return false;
+  }
   const lines = source.split(/\r?\n/);
   let policyIndent = -1;
+  let disables = false;
   for (const line of lines) {
     if (/^\s*(?:#.*)?$/.test(line)) continue;
     const entry = yamlMappingEntry(line);
@@ -919,15 +1241,26 @@ function codexPolicyDisablesImplicit(skillRoot) {
       if (flow.startsWith('{') && flow.endsWith('}')) {
         for (const piece of flow.slice(1, -1).split(',')) {
           const item = yamlMappingEntry(piece.trim());
-          if (item && item.key === 'allow_implicit_invocation' && /^false(?:\s+#.*)?$/i.test(item.value.trim())) return true;
+          if (item && item.key === 'allow_implicit_invocation' && /^false(?:\s+#.*)?$/i.test(item.value.trim())) {
+            disables = true;
+            break;
+          }
         }
       }
+      if (disables) break;
       continue;
     }
     if (policyIndent >= 0 && entry.indent <= policyIndent) policyIndent = -1;
-    if (policyIndent >= 0 && entry.key === 'allow_implicit_invocation' && /^false(?:\s+#.*)?$/i.test(entry.value.trim())) return true;
+    if (policyIndent >= 0 && entry.key === 'allow_implicit_invocation' && /^false(?:\s+#.*)?$/i.test(entry.value.trim())) {
+      disables = true;
+      break;
+    }
   }
-  return false;
+  if (statIsRacyClean(stat, now)) {
+    cache[resolved] = { ...(cached && cached.stamp === stamp ? cached : {}), stamp, manualOnly: disables, lastUsed: now };
+    digestCacheDirty = true;
+  }
+  return disables;
 }
 
 function remapClaudeModel(markdown) {
@@ -941,8 +1274,9 @@ function remapClaudeModel(markdown) {
     if (!scalar) return line;
     const [, whitespace, quote, model, suffix] = scalar;
     const normalized = model.toLowerCase().replace(/\[1m\]$/, '');
-    if (!/(?:opus|sonnet|haiku|fable|best)/.test(normalized)) return line;
-    const family = /(?:opus|fable|best)/.test(normalized) ? 'gpt-6.3-astra' : /haiku/.test(normalized) ? 'gpt-6-luna' : 'gpt-6.2-sol';
+    const isBest = normalized === 'best';
+    if (!isBest && !/(?:opus|sonnet|haiku|fable)/.test(normalized)) return line;
+    const family = (isBest || /(?:opus|fable)/.test(normalized)) ? 'gpt-6.3-astra' : /haiku/.test(normalized) ? 'gpt-6-luna' : 'gpt-6.2-sol';
     mappings.push({ from: model, to: family });
     const valueStart = line.length - entry.value.length;
     return `${line.slice(0, valueStart)}${whitespace}${quote}${family}${quote}${suffix}`;
@@ -1061,67 +1395,153 @@ function discoverSkillRoot(root, metadata, candidates, disabled, warnings) {
       warnings.push(`Ignored plugin skill symlink outside its plugin: ${entry.root}`);
       continue;
     }
-    let markdown;
-    try { markdown = fs.readFileSync(skillFile, 'utf8'); }
-    catch (error) { warnings.push(`Could not read skill ${skillFile}: ${error.message}`); continue; }
-    let identity;
-    let skillOverride = 'on';
-    if (metadata.provider === 'codex') {
-      const parsed = codexSkillIdentity(markdown, path.basename(entry.root));
-      if (!parsed.valid) { warnings.push(`Ignored ${skillFile}: ${parsed.reason}`); continue; }
-      // Codex matches `[[skills.config]] name` against the plugin qualified
-      // name, such as `github:yeet` (codex-rs ext/skills/src/host.rs).
-      const qualified = metadata.codexNamespace ? `${metadata.codexNamespace}:${parsed.name}` : parsed.name;
-      if (isDisabled(disabled, skillFile, qualified)) continue;
-      identity = skillAlias(parsed.name);
-    } else {
-      if (isDisabled(disabled, skillFile, null)) continue;
-      // Claude Code names a skill directory by its frontmatter `name`, which
-      // defaults to the folder name.
-      const declared = yamlTopLevelScalar(markdown, 'name');
-      identity = skillAlias(declared || entry.name);
-      const overrides = metadata.skillOverrides || {};
-      const configured = Object.prototype.hasOwnProperty.call(overrides, entry.name) ? overrides[entry.name]
-        : declared && Object.prototype.hasOwnProperty.call(overrides, declared) ? overrides[declared] : undefined;
-      skillOverride = overrideState(configured);
-      if (skillOverride === 'off') continue;
+    const skillBoundary = metadata.pluginRootBoundary || metadata.projectBoundary || null;
+    let skillStat;
+    try {
+      const linkStat = fs.lstatSync(skillFile);
+      const resolvedSkill = linkStat.isSymbolicLink() ? canonical(skillFile) : path.join(realRoot, 'SKILL.md');
+      if (skillBoundary && !isWithin(resolvedSkill, skillBoundary)) {
+        warnings.push(`Ignored skill symlink outside its boundary: ${skillFile}`);
+        continue;
+      }
+      if (sensitivePath(skillFile) || sensitivePath(resolvedSkill)) {
+        warnings.push(`Ignored skill file that may contain credentials: ${skillFile}`);
+        continue;
+      }
+      skillStat = linkStat.isSymbolicLink() ? fs.statSync(resolvedSkill) : linkStat;
+      if (!skillStat.isFile()) continue;
+      if (skillStat.size > MAX_FILE_BYTES) {
+        warnings.push(`Ignored ${skillFile}: file exceeds ${MAX_FILE_BYTES} bytes`);
+        continue;
+      }
+      const cache = ensureDigestCacheLoaded();
+      const stamp = fileStamp(skillStat);
+      const now = Date.now();
+      const cached = cache[resolvedSkill];
+      let parsedCodex = null;
+      let declaredClaude = undefined;
+      if (cached && cached.stamp === stamp && statIsRacyClean(skillStat, now)) {
+        if (metadata.provider === 'codex' && cached.codexMeta && cached.codexMeta.folder === path.basename(entry.root)) {
+          parsedCodex = cached.codexMeta.parsed;
+        } else if (metadata.provider !== 'codex' && Object.prototype.hasOwnProperty.call(cached, 'claudeName')) {
+          declaredClaude = cached.claudeName;
+        }
+      }
+      if ((metadata.provider === 'codex' && !parsedCodex) || (metadata.provider !== 'codex' && declaredClaude === undefined)) {
+        const bytes = fs.readFileSync(resolvedSkill);
+        if (bytes.length !== skillStat.size) throw new SourceChangedError(`skill changed while reading: ${skillFile}`);
+        const markdown = bytes.toString('utf8');
+        if (metadata.provider === 'codex') {
+          parsedCodex = codexSkillIdentity(markdown, path.basename(entry.root));
+          if (statIsRacyClean(skillStat, now)) {
+            cache[resolvedSkill] = {
+              ...(cached && cached.stamp === stamp ? cached : {
+                stamp,
+                digest: crypto.createHash('sha256').update(bytes).digest('hex'),
+                sensitive: sensitiveContent(bytes),
+              }),
+              codexMeta: { folder: path.basename(entry.root), parsed: parsedCodex },
+              lastUsed: now,
+            };
+            digestCacheDirty = true;
+          }
+        } else {
+          declaredClaude = yamlTopLevelScalar(markdown, 'name');
+          if (statIsRacyClean(skillStat, now)) {
+            cache[resolvedSkill] = {
+              ...(cached && cached.stamp === stamp ? cached : {
+                stamp,
+                digest: crypto.createHash('sha256').update(bytes).digest('hex'),
+                sensitive: sensitiveContent(bytes),
+              }),
+              claudeName: declaredClaude,
+              lastUsed: now,
+            };
+            digestCacheDirty = true;
+          }
+        }
+      }
+      let identity;
+      let skillOverride = 'on';
+      if (metadata.provider === 'codex') {
+        if (!parsedCodex.valid) { warnings.push(`Ignored ${skillFile}: ${parsedCodex.reason}`); continue; }
+        // Codex matches `[[skills.config]] name` against the plugin qualified
+        // name, such as `github:yeet` (codex-rs ext/skills/src/host.rs).
+        const qualified = metadata.codexNamespace ? `${metadata.codexNamespace}:${parsedCodex.name}` : parsedCodex.name;
+        if (isDisabled(disabled, skillFile, qualified)) continue;
+        identity = skillAlias(parsedCodex.name);
+      } else {
+        if (isDisabled(disabled, skillFile, null)) continue;
+        // Claude Code names a skill directory by its frontmatter `name`, which
+        // defaults to the folder name.
+        identity = skillAlias(declaredClaude || entry.name);
+        const overrides = metadata.skillOverrides || {};
+        const configured = Object.prototype.hasOwnProperty.call(overrides, entry.name) ? overrides[entry.name]
+          : declaredClaude && Object.prototype.hasOwnProperty.call(overrides, declaredClaude) ? overrides[declaredClaude] : undefined;
+        skillOverride = overrideState(configured);
+        if (skillOverride === 'off') continue;
+      }
+      candidates.push({
+        ...metadata,
+        baseName: identity,
+        source: path.resolve(entry.root),
+        realSource: realRoot,
+        skillFile: path.resolve(skillFile),
+        commandFile: null,
+        manualOnly: metadata.provider === 'codex' && codexPolicyDisablesImplicit(entry.root),
+        overrideState: skillOverride,
+        excludePluginRuntime: Boolean(metadata.pluginRootBoundary && realRoot === canonical(metadata.pluginRootBoundary)),
+        scanBoundary: metadata.pluginRootBoundary || metadata.projectBoundary || null,
+      });
+    } catch (error) {
+      if (error instanceof SourceChangedError) throw error;
+      warnings.push(`Could not read skill ${skillFile}: ${error.message}`);
     }
-    candidates.push({
-      ...metadata,
-      baseName: identity,
-      source: path.resolve(entry.root),
-      realSource: realRoot,
-      skillFile: path.resolve(skillFile),
-      commandFile: null,
-      manualOnly: metadata.provider === 'codex' && codexPolicyDisablesImplicit(entry.root),
-      overrideState: skillOverride,
-      excludePluginRuntime: Boolean(metadata.pluginRootBoundary && canonical(entry.root) === canonical(metadata.pluginRootBoundary)),
-      scanBoundary: metadata.pluginRootBoundary || metadata.projectBoundary || null,
-    });
   }
 }
 
-function discoverClaudeCommands(root, candidates, warnings, metadata = {}) {
+function discoverClaudeCommands(root, candidates, warnings, metadata = {}, disabled = []) {
   const boundary = metadata.pluginRootBoundary || metadata.commandBoundary || (existsDirectory(root) ? root : path.dirname(root));
+  const depth = metadata.commandDepth || 0;
+  if (depth > MAX_DEPTH) {
+    warnings.push(`Stopped scanning Claude commands past ${MAX_DEPTH} levels: ${root}`);
+    return;
+  }
+  const scanCounter = metadata.commandScanCounter || { count: 0 };
   if (!isWithin(root, boundary)) {
     warnings.push(`Ignored Claude command path outside its command boundary: ${root}`);
     return;
   }
   if (existsFile(root)) {
     if (!/\.md$/i.test(root)) return;
+    const realCommand = canonical(root);
+    if (!isWithin(realCommand, boundary)) {
+      warnings.push(`Ignored Claude command symlink outside its command boundary: ${root}`);
+      return;
+    }
+    if (sensitivePath(root) || sensitivePath(realCommand)) {
+      warnings.push(`Ignored Claude command that may contain credentials: ${root}`);
+      return;
+    }
     const commandName = metadata.commandName || path.basename(root).replace(/\.md$/i, '');
     const skillOverride = overrideState(metadata.skillOverrides && metadata.skillOverrides[commandName]);
     if (skillOverride === 'off') return;
     candidates.push({
       provider: 'claude', kind: metadata.kind || 'claude-command', sourceTag: metadata.sourceTag || 'claude-command',
-      priority: metadata.priority || 20, namespace: metadata.namespace || null,
+      priority: metadata.priority || 2000, namespace: metadata.namespace || null,
       baseName: skillAlias(commandName), source: root,
-      realSource: canonical(root), skillFile: root, commandFile: root, manualOnly: false,
+      realSource: realCommand, skillFile: root, commandFile: root, commandBoundary: boundary, manualOnly: false,
       overrideState: skillOverride,
     });
     return;
   }
   if (!existsDirectory(root)) return;
+  if (++scanCounter.count > CODEX_SKILL_SCAN_DIRECTORIES) {
+    if (scanCounter.count === CODEX_SKILL_SCAN_DIRECTORIES + 1) {
+      warnings.push(`Stopped scanning Claude commands after ${CODEX_SKILL_SCAN_DIRECTORIES} folders.`);
+    }
+    return;
+  }
   const realRoot = canonical(root);
   const visited = metadata.commandVisited || new Set();
   if (visited.has(realRoot)) {
@@ -1129,13 +1549,16 @@ function discoverClaudeCommands(root, candidates, warnings, metadata = {}) {
     return;
   }
   visited.add(realRoot);
-  const recursiveMetadata = { ...metadata, commandBoundary: boundary, commandVisited: visited };
+  const recursiveMetadata = {
+    ...metadata, commandBoundary: boundary, commandVisited: visited,
+    commandDepth: depth + 1, commandScanCounter: scanCounter,
+  };
   if (existsFile(path.join(root, 'SKILL.md'))) {
     discoverSkillRoot(root, {
       ...recursiveMetadata, provider: 'claude', kind: metadata.kind || 'claude-command',
-      sourceTag: metadata.sourceTag || 'claude-command', priority: metadata.priority || 20,
+      sourceTag: metadata.sourceTag || 'claude-command', priority: metadata.priority || 2000,
       allowDirectSkillRoot: true,
-    }, candidates, new Set(), warnings);
+    }, candidates, disabled, warnings);
     return;
   }
   let entries;
@@ -1148,12 +1571,17 @@ function discoverClaudeCommands(root, candidates, warnings, metadata = {}) {
         warnings.push(`Ignored Claude command symlink outside its command boundary: ${entryPath}`);
         continue;
       }
-      discoverClaudeCommands(entryPath, candidates, warnings, recursiveMetadata);
+      discoverClaudeCommands(entryPath, candidates, warnings, recursiveMetadata, disabled);
       continue;
     }
     if ((!entry.isFile() && !(entry.isSymbolicLink() && existsFile(entryPath))) || !/\.md$/i.test(entry.name)) continue;
-    if (!isWithin(entryPath, boundary)) {
+    const realEntry = canonical(entryPath);
+    if (!isWithin(realEntry, boundary)) {
       warnings.push(`Ignored Claude command symlink outside its command boundary: ${entryPath}`);
+      continue;
+    }
+    if (sensitivePath(entryPath) || sensitivePath(realEntry)) {
+      warnings.push(`Ignored Claude command that may contain credentials: ${entryPath}`);
       continue;
     }
     const commandName = entry.name.replace(/\.md$/i, '');
@@ -1162,9 +1590,9 @@ function discoverClaudeCommands(root, candidates, warnings, metadata = {}) {
     const commandFile = entryPath;
     candidates.push({
       provider: 'claude', kind: metadata.kind || 'claude-command', sourceTag: metadata.sourceTag || 'claude-command',
-      priority: metadata.priority || 20, namespace: metadata.namespace || null,
+      priority: metadata.priority || 2000, namespace: metadata.namespace || null,
       baseName: skillAlias(commandName), source: commandFile,
-      realSource: canonical(commandFile), skillFile: commandFile, commandFile, manualOnly: false,
+      realSource: realEntry, skillFile: commandFile, commandFile, commandBoundary: boundary, manualOnly: false,
       overrideState: skillOverride,
     });
   }
@@ -1182,9 +1610,11 @@ function discoverNativeNamesAt(root, names) {
         const skillFile = path.join(skills, entry.name, 'SKILL.md');
         if ((entry.isDirectory() || entry.isSymbolicLink()) && existsFile(skillFile)) {
           names.add(skillAlias(entry.name).toLowerCase());
-          let declared = null;
-          try { declared = yamlTopLevelScalar(fs.readFileSync(skillFile, 'utf8'), 'name'); } catch { }
-          if (declared) names.add(skillAlias(declared).toLowerCase());
+          const bounded = readBoundedUtf8(skillFile, MAX_FILE_BYTES);
+          if (bounded.ok) {
+            const declared = yamlTopLevelScalar(bounded.text, 'name');
+            if (declared) names.add(skillAlias(declared).toLowerCase());
+          }
         }
       }
     } catch { }
@@ -1271,10 +1701,20 @@ function discoverNativePluginNames(projectDir, globalOnly = false, settings = nu
   return names;
 }
 
+function readCachedJson(file, fallback) {
+  const key = path.resolve(file);
+  if (runClaudeSettingsLayerCache && runClaudeSettingsLayerCache.has(key)) {
+    return runClaudeSettingsLayerCache.get(key);
+  }
+  const value = readJson(key, fallback);
+  if (runClaudeSettingsLayerCache) runClaudeSettingsLayerCache.set(key, value);
+  return value;
+}
+
 function mergedClaudeSettings(projectDir, repoRoot, globalOnly = false, userSettingsRoot = claudeHome) {
   const settings = { enabledPlugins: {}, skillOverrides: {}, disableSideloadFlags: false, strictPluginOnlyCustomization: false };
   const apply = (file) => {
-    const value = readJson(file, {});
+    const value = readCachedJson(file, {});
     if (value && typeof value.enabledPlugins === 'object' && value.enabledPlugins) Object.assign(settings.enabledPlugins, value.enabledPlugins);
     if (value && typeof value.skillOverrides === 'object' && value.skillOverrides) Object.assign(settings.skillOverrides, value.skillOverrides);
     if (typeof value.disableSideloadFlags === 'boolean') settings.disableSideloadFlags = value.disableSideloadFlags;
@@ -1326,12 +1766,12 @@ function discoverClaudePersonalSkills(root, settings, candidates, disabled, warn
       if (configured === false || (configured === undefined && manifest && manifest.defaultEnabled === false)) continue;
       discoverPluginContents(pluginRoot, {
         provider: 'claude', kind: 'claude-skills-plugin', sourceTag: skillAlias(pluginName),
-        priority: 15, pluginName,
+        priority: 1500, pluginName,
       }, candidates, disabled, warnings);
     }
   }
   discoverSkillRoot(root, {
-    provider: 'claude', kind: 'claude-personal', sourceTag: 'claude', priority: 10,
+    provider: 'claude', kind: 'claude-personal', sourceTag: 'claude', priority: 1000,
     skillOverrides: settings.skillOverrides, skipSources: pluginRoots,
   }, candidates, disabled, warnings);
 }
@@ -1518,7 +1958,7 @@ function discoverPluginContents(pluginRoot, metadata, candidates, disabled, warn
       }
       if (isWithin(commandRoot, pluginRoot)) discoverClaudeCommands(commandRoot, candidates, warnings, {
         ...metadata, namespace, pluginRootBoundary: pluginRoot, runtimeComponents, commandName,
-      });
+      }, disabled);
     }
   }
 }
@@ -1539,7 +1979,7 @@ function discoverClaudePlugins(projectDir, repoRoot, candidates, disabled, warni
       if (enabled[pluginId] === false || (enabled[pluginId] === undefined && manifest && manifest.defaultEnabled === false)) continue;
       discoverPluginContents(installPath, {
         provider: 'claude', kind: 'claude-plugin', sourceTag: skillAlias(pluginId.split('@')[0]),
-        priority: 70, pluginName: pluginId.split('@')[0],
+        priority: 7000, pluginName: pluginId.split('@')[0],
       }, candidates, disabled, warnings);
     }
   }
@@ -1614,7 +2054,7 @@ function validCodexPluginName(value) {
 // system, user, and trusted project config layers, gated by
 // `[features] plugins`. Content is the active version directory below
 // `$CODEX_HOME/plugins/cache/<marketplace>/<name>/`.
-function codexConfiguredPlugins(projectDir, repoRoot, globalOnly) {
+function codexConfiguredPlugins(projectDir, repoRoot, globalOnly, configFiles = null) {
   const plugins = new Map();
   let defaultEnabled;
   let featureEnabled = true;
@@ -1624,15 +2064,14 @@ function codexConfiguredPlugins(projectDir, repoRoot, globalOnly) {
     const current = plugins.has(id) ? plugins.get(id) : undefined;
     plugins.set(id, enabled === undefined ? current : enabled);
   };
-  for (const file of codexConfigFiles(projectDir, repoRoot, globalOnly)) {
-    let source;
-    try { source = fs.readFileSync(file, 'utf8'); } catch { continue; }
+  for (const file of (configFiles || codexConfigFiles(projectDir, repoRoot, globalOnly))) {
+    const source = readCachedTextFile(file);
+    if (source === null) continue;
     let table = [];
-    for (const line of source.split(/\r?\n/)) {
-      if (/^\s*\[\[/.test(line)) { table = null; continue; }
-      const header = line.match(/^\s*\[\s*([^\][]+?)\s*\]\s*(?:#.*)?$/);
+    for (const { line } of tomlLogicalLines(source)) {
+      const header = parseTomlHeader(line);
       if (header) {
-        table = splitTomlDottedKey(header[1]);
+        table = header.array ? null : header.keys;
         if (table && table.length === 2 && table[0] === 'plugins') setPlugin(table[1], undefined);
         continue;
       }
@@ -1675,18 +2114,18 @@ function codexConfiguredPlugins(projectDir, repoRoot, globalOnly) {
   return { featureEnabled, plugins: result };
 }
 
-function codexPluginInventory(warnings, projectDir, repoRoot, globalOnly = false) {
+function codexPluginInventory(warnings, projectDir, repoRoot, globalOnly = false, configFiles = null) {
   if (!pluginEnabled) return [];
   if (process.env.CLAUDEX_TEST_CODEX_PLUGIN_LIST_FILE) {
     const fixture = readJson(process.env.CLAUDEX_TEST_CODEX_PLUGIN_LIST_FILE, {});
     const list = Array.isArray(fixture) ? fixture : fixture && fixture.installed;
     return Array.isArray(list) ? list : [];
   }
-  return codexConfiguredPlugins(projectDir, repoRoot, globalOnly).plugins;
+  return codexConfiguredPlugins(projectDir, repoRoot, globalOnly, configFiles).plugins;
 }
 
-function discoverCodexPlugins(candidates, disabled, warnings, projectDir, repoRoot, globalOnly = false) {
-  const inventory = codexPluginInventory(warnings, projectDir, repoRoot, globalOnly);
+function discoverCodexPlugins(candidates, disabled, warnings, projectDir, repoRoot, globalOnly = false, configFiles = null) {
+  const inventory = codexPluginInventory(warnings, projectDir, repoRoot, globalOnly, configFiles);
   const cacheRoot = path.join(codexHome, 'plugins', 'cache');
   for (const plugin of inventory) {
     if (!plugin || typeof plugin !== 'object') { warnings.push('Ignored malformed Codex plugin record.'); continue; }
@@ -1702,7 +2141,7 @@ function discoverCodexPlugins(candidates, disabled, warnings, projectDir, repoRo
     if (!pluginRoot) continue;
     discoverPluginContents(pluginRoot, {
       provider: 'codex', kind: 'codex-plugin', sourceTag: skillAlias(rawPluginName),
-      priority: 80, pluginName: rawPluginName,
+      priority: 8000, pluginName: rawPluginName,
     }, candidates, disabled, warnings);
   }
 }
@@ -1761,11 +2200,12 @@ function assignPluginAliases(candidates, nativePluginNames = new Set()) {
     if (!namespaces.has(namespace)) namespaces.set(namespace, []);
     namespaces.get(namespace).push(candidate);
   }
+  const usedNamespaces = new Set(nativePluginNames);
   const mappings = [];
   for (const [namespace, entries] of namespaces) {
-    const publishedNamespace = nativePluginNames.has(namespace)
-      ? allocateAlias(nativePluginNames, `imported-${namespace}`)
-      : allocateAlias(nativePluginNames, namespace);
+    const publishedNamespace = usedNamespaces.has(namespace)
+      ? allocateAlias(usedNamespaces, `imported-${namespace}`)
+      : allocateAlias(usedNamespaces, namespace);
     const used = new Set();
     const groups = new Map();
     for (const candidate of entries) {
@@ -1852,11 +2292,12 @@ function scanTree(sourceRoot, excludePluginRuntime = false, allowedBoundary = so
     for (const entry of entries) {
       const logical = logicalPrefix ? path.join(logicalPrefix, entry.name) : entry.name;
       if (excludePluginRuntime && !logicalPrefix && [
-        '.claude-plugin', '.codex-plugin', '.mcp.json', 'agents', 'commands', 'hooks', 'settings.json', 'skills',
+        '.claude-plugin', '.codex-plugin', '.cursor-plugin', '.mcp.json', '.app.json', '.lsp.json',
+        'agents', 'commands', 'hooks', 'settings.json', 'skills',
       ].includes(entry.name.toLowerCase())) continue;
       const physical = path.join(physicalDirectory, entry.name);
       const stat = fs.lstatSync(physical);
-      let resolved = physical;
+      let resolved = path.join(realDirectory, entry.name);
       let targetStat = stat;
       if (stat.isSymbolicLink()) {
         resolved = canonical(physical);
@@ -1878,7 +2319,7 @@ function scanTree(sourceRoot, excludePluginRuntime = false, allowedBoundary = so
       if (files.length + 1 > MAX_FILES) throw new Error(`skill tree exceeds ${MAX_FILES} files`);
       totalBytes += targetStat.size;
       if (totalBytes > MAX_TREE_BYTES) throw new Error(`skill tree exceeds ${MAX_TREE_BYTES} bytes`);
-      const fingerprint = cachedFileFingerprint(resolved, targetStat);
+      const fingerprint = cachedFileFingerprint(resolved, targetStat, resolved);
       if (fingerprint.sensitive) throw new Error(`skill tree contains material that resembles a private key: ${logical}`);
       files.push({
         relative: logical.split(path.sep).join('/'), source: resolved, size: targetStat.size,
@@ -1899,16 +2340,28 @@ function prepareCandidates(candidates, warnings) {
   for (const candidate of candidates) {
     try {
       if (candidate.commandFile) {
-        const bytes = fs.readFileSync(candidate.commandFile);
-        if (bytes.length > MAX_FILE_BYTES || sensitiveContent(bytes)) throw new Error('legacy command exceeds safety limits');
+        const linkStat = fs.lstatSync(candidate.commandFile);
+        const resolved = canonical(candidate.commandFile);
+        if (candidate.commandBoundary && !isWithin(resolved, candidate.commandBoundary)) {
+          throw new Error('legacy command symlink escapes its command boundary');
+        }
+        if (sensitivePath(candidate.commandFile) || sensitivePath(resolved)) {
+          throw new Error('legacy command points to a sensitive file');
+        }
+        const stat = linkStat.isSymbolicLink() ? fs.statSync(resolved) : linkStat;
+        if (!stat.isFile()) throw new Error('legacy command is not a file');
+        if (stat.size > MAX_FILE_BYTES) throw new Error(`legacy command exceeds ${MAX_FILE_BYTES} bytes`);
+        const fingerprint = cachedFileFingerprint(resolved, stat, resolved);
+        if (fingerprint.sensitive) throw new Error('legacy command contains material that resembles a private key');
         candidate.tree = {
-          root: path.dirname(candidate.commandFile),
-          files: [{ relative: 'SKILL.md', source: candidate.commandFile, size: bytes.length, mode: 0o600, digest: crypto.createHash('sha256').update(bytes).digest('hex') }],
-          signature: crypto.createHash('sha256').update(bytes).digest('hex'),
+          root: path.dirname(resolved),
+          files: [{ relative: 'SKILL.md', source: resolved, size: stat.size, mode: 0o600, digest: fingerprint.digest }],
+          signature: fingerprint.digest,
         };
       } else candidate.tree = scanTree(candidate.source, candidate.excludePluginRuntime, candidate.scanBoundary || candidate.source);
       prepared.push(candidate);
     } catch (error) {
+      if (error instanceof SourceChangedError) throw error;
       warnings.push(`Ignored unsafe or unreadable skill ${candidate.source}: ${error.message}`);
     }
   }
@@ -2087,22 +2540,43 @@ function candidateCost(candidate) {
 // Admit skills in precedence order (lower priority value first, then source
 // path) while the generation stays within its bounds. A skill that does not
 // fit is left out with a warning; a launch never fails for the total size.
-function applyGenerationBudget(candidates, instructionBytes, warnings) {
+function applyGenerationBudget(candidates, instructionBytes, warnings, nativeNames = new Set()) {
   const limits = generationLimits();
   let files = GENERATION_RESERVED_FILES + 1;
   let bytes = GENERATION_RESERVED_BYTES + instructionBytes;
   const kept = new Set();
   const omitted = [];
+  const standaloneNameCounts = new Map();
+  for (const candidate of candidates) {
+    if (candidate.namespace) continue;
+    const key = candidate.baseName.toLowerCase();
+    standaloneNameCounts.set(key, (standaloneNameCounts.get(key) || 0) + 1);
+  }
+  const seenStandalonePrimary = new Set();
   const ordered = [...candidates].sort((left, right) => left.priority - right.priority
     || compareOrdinal(left.source, right.source));
   for (const candidate of ordered) {
-    const cost = candidateCost(candidate);
-    if (files + cost.files > limits.files || bytes + cost.bytes > limits.bytes) {
+    const baseCost = candidateCost(candidate);
+    let multiplier = 1;
+    if (!candidate.namespace) {
+      const key = candidate.baseName.toLowerCase();
+      const groupSize = standaloneNameCounts.get(key) || 1;
+      const nativeCollision = nativeNames.has(key);
+      if (!nativeCollision && groupSize > 1 && !seenStandalonePrimary.has(key)) {
+        // First skill in a colliding group receives both the short alias and a
+        // disambiguated collision alias.
+        multiplier = 2;
+      }
+    }
+    const costFiles = baseCost.files * multiplier;
+    const costBytes = baseCost.bytes * multiplier;
+    if (files + costFiles > limits.files || bytes + costBytes > limits.bytes) {
       omitted.push(candidate);
       continue;
     }
-    files += cost.files;
-    bytes += cost.bytes;
+    if (!candidate.namespace) seenStandalonePrimary.add(candidate.baseName.toLowerCase());
+    files += costFiles;
+    bytes += costBytes;
     kept.add(candidate);
   }
   if (omitted.length) {
@@ -2132,7 +2606,8 @@ function applyGenerationBudget(candidates, instructionBytes, warnings) {
   };
 }
 
-function discover(projectDir, scopeMode = SCOPE_PROJECT) {
+function discover(projectDir, scopeMode = SCOPE_PROJECT, insideSync = false) {
+  if (!insideSync) resetRunCaches();
   const globalOnly = scopeMode === SCOPE_GLOBAL_ONLY;
   const warnings = [];
   const candidates = [];
@@ -2150,48 +2625,49 @@ function discover(projectDir, scopeMode = SCOPE_PROJECT) {
   discoverClaudePersonalSkills(path.join(claudeHome, 'skills'), claudeSettings, candidates, disabled, warnings);
   discoverClaudeCommands(path.join(claudeHome, 'commands'), candidates, warnings, {
     skillOverrides: claudeSettings.skillOverrides,
-  });
+  }, disabled);
 
   directories.forEach((directory, index) => {
+    const offset = Math.min(index, 999);
     discoverSkillRoot(path.join(directory, '.agents', 'skills'), {
       provider: 'codex', kind: 'codex-project', sourceTag: index === 0 ? 'codex-project' : `codex-parent-${index}`,
-      priority: 30 + index, projectBoundary: repoRoot, recursive: true,
+      priority: 3000 + offset, projectBoundary: repoRoot, recursive: true,
     }, candidates, disabled, warnings);
     discoverSkillRoot(path.join(directory, '.codex', 'skills'), {
       provider: 'codex', kind: 'codex-project-legacy', sourceTag: index === 0 ? 'codex-project-legacy' : `codex-parent-legacy-${index}`,
-      priority: 40 + index, projectBoundary: repoRoot, recursive: true,
+      priority: 4000 + offset, projectBoundary: repoRoot, recursive: true,
     }, candidates, disabled, warnings);
   });
 
   discoverSkillRoot(path.join(home, '.agents', 'skills'), {
-    provider: 'codex', kind: 'codex-user', sourceTag: 'codex', priority: 50, recursive: true,
+    provider: 'codex', kind: 'codex-user', sourceTag: 'codex', priority: 5000, recursive: true,
   }, candidates, disabled, warnings);
   // The hidden .system folder is pruned here and scanned separately below.
   discoverSkillRoot(path.join(codexHome, 'skills'), {
-    provider: 'codex', kind: 'codex-legacy', sourceTag: 'codex-legacy', priority: 60, recursive: true,
+    provider: 'codex', kind: 'codex-legacy', sourceTag: 'codex-legacy', priority: 6000, recursive: true,
   }, candidates, disabled, warnings);
   // Codex ships its built-in skills below CODEX_HOME/skills/.system rather
   // than directly below the ordinary user skill root. They are visible in
   // Codex's skill picker and must therefore be visible in Claudex too. Keep
   // them lower precedence than user/admin sources so a user-installed skill
   // with the same identity retains the short alias.
-  if (codexBundledSkillsEnabled(codexConfigFiles(projectDir, repoRoot, globalOnly))) {
+  if (codexBundledSkillsEnabled(codexConfig.configFiles)) {
     discoverSkillRoot(path.join(codexHome, 'skills', '.system'), {
-      provider: 'codex', kind: 'codex-system', sourceTag: 'codex-system', priority: 90,
+      provider: 'codex', kind: 'codex-system', sourceTag: 'codex-system', priority: 9000,
     }, candidates, disabled, warnings);
   }
   discoverSkillRoot(codexAdminSkillsRoot(), {
-    provider: 'codex', kind: 'codex-admin', sourceTag: 'codex-admin', priority: 65, recursive: true,
+    provider: 'codex', kind: 'codex-admin', sourceTag: 'codex-admin', priority: 6500, recursive: true,
   }, candidates, disabled, warnings);
 
   for (const extra of String(process.env.CLAUDEX_SKILL_EXTRA_DIRS || '').split(path.delimiter).filter(Boolean)) {
     discoverSkillRoot(path.resolve(expandHome(extra)), {
-      provider: 'shared', kind: 'extra', sourceTag: 'extra', priority: 66, allowDirectSkillRoot: true,
+      provider: 'shared', kind: 'extra', sourceTag: 'extra', priority: 6600, allowDirectSkillRoot: true,
     }, candidates, disabled, warnings);
   }
 
   discoverClaudePlugins(projectDir, repoRoot, candidates, disabled, warnings, globalOnly, claudeSettings);
-  discoverCodexPlugins(candidates, disabled, warnings, projectDir, repoRoot, globalOnly);
+  discoverCodexPlugins(candidates, disabled, warnings, projectDir, repoRoot, globalOnly, codexConfig.configFiles);
   const prepared = uniqueCandidates(prepareCandidates(candidates, warnings));
   const allowPluginDirs = !claudeSettings.disableSideloadFlags;
   const strictSkills = claudeSettings.strictPluginOnlyCustomization === true
@@ -2212,7 +2688,7 @@ function discover(projectDir, scopeMode = SCOPE_PROJECT) {
   const publishable = prepared.filter((candidate) => (candidate.namespace
     ? allowPluginDirs
     : candidate.kind === 'claude-command' ? !strictCommands : !strictSkills));
-  const budget = applyGenerationBudget(publishable, instructions.renderedBytes, warnings);
+  const budget = applyGenerationBudget(publishable, instructions.renderedBytes, warnings, nativeNames);
   const unique = budget.kept;
   const standalone = unique.filter((candidate) => !candidate.namespace);
   const mappings = assignAliases(standalone, nativeNames);
@@ -2251,16 +2727,25 @@ const truncateBytes = (value, limit) => {
   if (result.endsWith('\\uFFFD')) result = result.slice(0, -1);
   return result;
 };
-let input = '';
-process.stdin.setEncoding('utf8');
-process.stdin.on('data', (chunk) => { if (bytes(input) < MAX_INPUT) input = truncateBytes(input + chunk, MAX_INPUT); });
+const inputChunks = [];
+let inputBytes = 0;
+process.stdin.on('data', (chunk) => {
+  if (inputBytes >= MAX_INPUT) return;
+  const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+  const remaining = MAX_INPUT - inputBytes;
+  const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+  inputChunks.push(slice);
+  inputBytes += slice.length;
+});
 process.stdin.on('end', () => {
   try {
+    let input = Buffer.concat(inputChunks, inputBytes).toString('utf8');
+    if (input.endsWith('\\uFFFD')) input = input.slice(0, -1);
     const event = JSON.parse(input || '{}');
     const prompt = String(event.prompt || '');
     const map = JSON.parse(fs.readFileSync(path.join(__dirname, 'skill-map.json'), 'utf8'));
     const names = [];
-    const reference = /(^|[^A-Za-z0-9_$\\\\])\\$([a-z0-9]+(?:-[a-z0-9]+)*(?::[a-z0-9]+(?:-[a-z0-9]+)*)?)(?=$|[\\s.,;!?()[\\]{}"'])/gi;
+    const reference = /(^|[^A-Za-z0-9_$\\\\])\\$([a-z0-9]+(?:-[a-z0-9]+)*(?::[a-z0-9]+(?:-[a-z0-9]+)*)?)(?=$|[\\s.,;!?()[\\]{}"'\`:])/gi;
     let match;
     while ((match = reference.exec(prompt)) !== null) {
       const key = match[2].toLowerCase();
@@ -2272,7 +2757,7 @@ process.stdin.on('end', () => {
     for (const name of names) {
       const item = map[name];
       let markdown = fs.readFileSync(item.file, 'utf8');
-      const frontmatter = markdown.match(/^(?:\\uFEFF?---)(?:\\r?\\n)[\\s\\S]*?(?:\\r?\\n)---[ \\t]*(?:\\r?\\n|$)/);
+      const frontmatter = markdown.match(/^(?:\\uFEFF?---)[ \\t]*(?:\\r?\\n)(?:[\\s\\S]*?(?:\\r?\\n))?---[ \\t]*(?:\\r?\\n|$)/);
       if (frontmatter) markdown = markdown.slice(frontmatter[0].length);
       if (bytes(markdown) > MAX_SKILL) {
         const recovery = '\\n[Skill truncated; read the complete file at ' + item.file + ']';
@@ -2320,8 +2805,9 @@ function generationResult(generation, manifest, extraWarnings = [], currentWarni
 
 // A published generation is bounded by the generation limits, not by the
 // per-skill limits: it holds every bridged skill together.
-function publishedContentInventory(root) {
+function publishedContentInventory(root, useDigestCache = false) {
   const limits = generationLimits();
+  const realRoot = canonical(root);
   const files = [];
   let total = 0;
   const walk = (directory, prefix = '') => {
@@ -2339,11 +2825,18 @@ function publishedContentInventory(root) {
       }
       total += stat.size;
       if (total > limits.bytes) throw new Error('published cache exceeds safety limits');
-      const bytes = fs.readFileSync(candidate);
-      files.push({ relative, size: bytes.length, digest: crypto.createHash('sha256').update(bytes).digest('hex') });
+      let digest;
+      if (useDigestCache) {
+        digest = cachedPublishedDigest(candidate, stat, candidate);
+      } else {
+        const bytes = fs.readFileSync(candidate);
+        if (bytes.length !== stat.size) throw new SourceChangedError(`published file changed while reading: ${relative}`);
+        digest = crypto.createHash('sha256').update(bytes).digest('hex');
+      }
+      files.push({ relative, size: stat.size, digest });
     }
   };
-  walk(root);
+  walk(realRoot);
   return files;
 }
 
@@ -2368,39 +2861,40 @@ function validManifest(file, expectedPolicyFingerprint = null) {
   if (!manifest) return null;
   if (expectedPolicyFingerprint && manifest.policyFingerprint !== expectedPolicyFingerprint) return null;
   const generation = path.dirname(file);
+  let inventory;
+  try {
+    inventory = publishedContentInventory(generation, true);
+    if (contentIntegrity(inventory) !== manifest.contentIntegrity
+        || JSON.stringify(inventory) !== JSON.stringify(manifest.contentFiles)) return null;
+  } catch { return null; }
+  const publishedFiles = new Set(inventory.map((entry) => entry.relative));
   for (const relative of manifest.pluginRelativeDirs) {
-    if (typeof relative !== 'string' || !relative) return null;
-    const pluginDirectory = path.resolve(generation, ...relative.split('/'));
-    if (!isWithin(pluginDirectory, generation) || !existsDirectory(pluginDirectory)
-        || !existsFile(path.join(pluginDirectory, '.claude-plugin', 'plugin.json'))) return null;
+    if (typeof relative !== 'string' || !relative || relative.includes('..') || path.isAbsolute(relative)) return null;
+    const normalized = relative.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    if (!publishedFiles.has(`${normalized}/.claude-plugin/plugin.json`)) return null;
   }
   for (const skill of manifest.skills) {
     if (!skill || typeof skill.alias !== 'string' || !skill.alias) return null;
-    let skillFile;
+    let expectedRelative;
     if (skill.mode === 'snapshot') {
       if (skill.alias !== skillAlias(skill.alias)) return null;
-      skillFile = path.join(generation, '.claude', 'skills', skill.alias, 'SKILL.md');
+      expectedRelative = `.claude/skills/${skill.alias}/SKILL.md`;
     } else if (skill.mode === 'snapshot-plugin') {
       const separator = skill.alias.indexOf(':');
       if (separator < 1) return null;
       const namespace = skill.alias.slice(0, separator);
       const alias = skill.alias.slice(separator + 1);
       if (namespace !== skillAlias(namespace, 'plugin') || alias !== skillAlias(alias)) return null;
-      skillFile = path.join(generation, 'plugins', namespace, 'skills', alias, 'SKILL.md');
+      expectedRelative = `plugins/${namespace}/skills/${alias}/SKILL.md`;
     } else return null;
-    if (!isWithin(skillFile, generation) || !existsFile(skillFile)) return null;
+    if (!publishedFiles.has(expectedRelative)) return null;
   }
-  if (manifest.instructions.length > 0 && !existsFile(path.join(generation, 'CLAUDE.md'))) return null;
+  if (manifest.instructions.length > 0 && !publishedFiles.has('CLAUDE.md')) return null;
   for (const instruction of manifest.instructions) {
     if (!instruction || !['global', 'project'].includes(instruction.scope)
         || typeof instruction.source !== 'string' || !instruction.source
         || typeof instruction.includedBytes !== 'number' || instruction.includedBytes < 0) return null;
   }
-  try {
-    const inventory = publishedContentInventory(generation);
-    if (contentIntegrity(inventory) !== manifest.contentIntegrity
-        || JSON.stringify(inventory) !== JSON.stringify(manifest.contentFiles)) return null;
-  } catch { return null; }
   return manifest;
 }
 
@@ -2408,11 +2902,21 @@ function latestPointerPath(generations, projectHash, policyFingerprint) {
   return path.join(generations, `.latest-${projectHash}-${policyFingerprint}.json`);
 }
 
-function rememberLatestGeneration(generations, projectHash, policyFingerprint, generation) {
+function rememberLatestGeneration(generations, projectHash, policyFingerprint, generation, skipIfUnchanged = false) {
   const pointer = latestPointerPath(generations, projectHash, policyFingerprint);
+  const targetName = path.basename(generation);
+  if (skipIfUnchanged) {
+    const existing = readJson(pointer, null);
+    if (existing && existing.generation === targetName) return;
+  }
+  let temporary = '';
   try {
-    fs.writeFileSync(pointer, `${JSON.stringify({ generation: path.basename(generation) })}\n`, { mode: 0o600 });
+    temporary = path.join(generations, `.latest-tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
+    fs.writeFileSync(temporary, `${JSON.stringify({ generation: targetName })}\n`, { mode: 0o600, flag: 'wx' });
+    fs.renameSync(temporary, pointer);
+    temporary = '';
   } catch { }
+  finally { if (temporary) fs.rmSync(temporary, { force: true }); }
 }
 
 function latestGeneration(generations, projectHash, policyFingerprint) {
@@ -2431,18 +2935,54 @@ function latestGeneration(generations, projectHash, policyFingerprint) {
     .map((entry) => {
       const directory = path.join(generations, entry.name);
       const manifest = validManifest(path.join(directory, 'manifest.json'), policyFingerprint);
-      return { directory, manifest, publishedAt: Number(manifest && manifest.publishedAt) || fs.statSync(directory).mtimeMs };
+      let mtimeMs = 0;
+      try { mtimeMs = fs.statSync(directory).mtimeMs; } catch { }
+      return { directory, manifest, publishedAt: Number(manifest && manifest.publishedAt) || mtimeMs };
     })
     .filter((entry) => entry.manifest)
     .sort((a, b) => b.publishedAt - a.publishedAt || compareOrdinal(b.directory, a.directory));
   return candidates[0] ? candidates[0].directory : null;
 }
 
-function garbageCollect(generations, projectHash, active) {
+function safeStatMtime(target) {
+  try { return fs.statSync(target).mtimeMs; } catch { return null; }
+}
+
+function needsWarmGarbageCollect(generations, projectHash) {
+  let entries;
+  try { entries = fs.readdirSync(generations, { withFileTypes: true }); } catch { return false; }
+  let projectCount = 0;
+  let totalCount = 0;
+  const existingDirs = new Set();
+  for (const entry of entries) {
+    if (entry.isDirectory()) {
+      if (entry.name.startsWith('.stage-') || entry.name.startsWith('.corrupt-') || /^\.gc-.+\.lock$/.test(entry.name)) {
+        return true;
+      }
+      if (!entry.name.startsWith('.')) {
+        existingDirs.add(entry.name);
+        totalCount += 1;
+        if (entry.name.startsWith(`${projectHash}-`)) projectCount += 1;
+      }
+    }
+  }
+  if (projectCount > MAX_GENERATIONS_PER_PROJECT || totalCount > MAX_TOTAL_GENERATIONS) return true;
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.startsWith('.latest-')) continue;
+    const pointer = readJson(path.join(generations, entry.name), null);
+    if (!pointer || typeof pointer.generation !== 'string' || !existingDirs.has(pointer.generation)) return true;
+  }
+  return false;
+}
+
+function garbageCollect(generations, projectHash, active, warmHit = false) {
+  if (warmHit && !needsWarmGarbageCollect(generations, projectHash)) return;
   const lock = path.join(generations, '.gc.lock');
   try {
-    if (existsDirectory(lock) && Date.now() - fs.statSync(lock).mtimeMs >= STALE_GC_LOCK_MS) {
-      fs.rmSync(lock, { recursive: true, force: true });
+    const lockMtime = safeStatMtime(lock);
+    if (lockMtime !== null && Date.now() - lockMtime >= STALE_GC_LOCK_MS) {
+      const stale = path.join(generations, `.gc-stale-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
+      try { fs.renameSync(lock, stale); fs.rmSync(stale, { recursive: true, force: true }); } catch { }
     }
   } catch { }
   try { fs.mkdirSync(lock); } catch { return; }
@@ -2450,55 +2990,53 @@ function garbageCollect(generations, projectHash, active) {
     const now = Date.now();
     const directoryEntries = fs.readdirSync(generations, { withFileTypes: true });
     for (const entry of directoryEntries) {
-      if (!entry.isDirectory() || !/^\.gc-.+\.lock$/.test(entry.name)) continue;
-      const legacyLock = path.join(generations, entry.name);
-      if (now - fs.statSync(legacyLock).mtimeMs >= STALE_GC_LOCK_MS) {
-        fs.rmSync(legacyLock, { recursive: true, force: true });
+      if (!entry.isDirectory()) continue;
+      if (/^\.gc-.+\.lock$/.test(entry.name) || entry.name.startsWith('.corrupt-')) {
+        const legacy = path.join(generations, entry.name);
+        const mtime = safeStatMtime(legacy);
+        if (mtime !== null && (entry.name.startsWith('.corrupt-') || now - mtime >= STALE_GC_LOCK_MS)) {
+          fs.rmSync(legacy, { recursive: true, force: true });
+        }
       }
     }
-    const stages = directoryEntries
-      .filter((entry) => entry.isDirectory() && entry.name.startsWith('.stage-'))
-      .map((entry) => path.join(generations, entry.name))
-      .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
-    for (const [index, stage] of stages.entries()) {
-      const age = now - fs.statSync(stage).mtimeMs;
+    const stages = [];
+    for (const entry of directoryEntries) {
+      if (!entry.isDirectory() || !entry.name.startsWith('.stage-')) continue;
+      const stage = path.join(generations, entry.name);
+      const mtimeMs = safeStatMtime(stage);
+      if (mtimeMs !== null) stages.push({ stage, mtimeMs });
+    }
+    stages.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    for (const [index, { stage, mtimeMs }] of stages.entries()) {
+      const age = now - mtimeMs;
       if (age >= STALE_STAGE_MS || (index >= MAX_STAGE_DIRECTORIES && age >= ACTIVE_STAGE_MS)) {
         fs.rmSync(stage, { recursive: true, force: true });
       }
     }
 
-    // Only this launch's generation (already validated by the caller) and the
-    // generations this project's fallback pointers name are fully hashed.
-    // Every other generation needs only a structural manifest check here,
-    // because no generation is ever used without full validation.
-    const pointed = new Set();
-    for (const entry of directoryEntries) {
-      if (!entry.isFile() || !entry.name.startsWith(`.latest-${projectHash}-`)) continue;
-      const pointer = readJson(path.join(generations, entry.name), null);
-      if (pointer && typeof pointer.generation === 'string' && pointer.generation === path.basename(pointer.generation)) {
-        pointed.add(path.join(generations, pointer.generation));
-      }
-    }
-    const fullyValidated = new Map([[active, true]]);
+    // Structural manifest check for retention: no generation is ever used as a
+    // fallback without full validManifest() verification by latestGeneration().
+    const shapeCache = new Map([[active, true]]);
     const generationValid = (directory) => {
-      if (fullyValidated.has(directory)) return fullyValidated.get(directory);
-      const manifestFile = path.join(directory, 'manifest.json');
-      const result = pointed.has(directory) ? Boolean(validManifest(manifestFile)) : Boolean(manifestShape(manifestFile));
-      fullyValidated.set(directory, result);
+      if (shapeCache.has(directory)) return shapeCache.get(directory);
+      const result = Boolean(manifestShape(path.join(directory, 'manifest.json')));
+      shapeCache.set(directory, result);
       return result;
     };
     const valid = [];
     for (const entry of directoryEntries) {
       if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
       const directory = path.join(generations, entry.name);
+      const mtimeMs = safeStatMtime(directory);
+      if (mtimeMs === null) continue;
       const manifest = generationValid(directory);
       if (!manifest) {
-        if (entry.name.startsWith(`${projectHash}-`) && directory !== active) {
+        if (directory !== active && (entry.name.startsWith(`${projectHash}-`) || now - mtimeMs >= RECENT_GENERATION_MS)) {
           fs.rmSync(directory, { recursive: true, force: true });
         }
         continue;
       }
-      valid.push({ directory, mtimeMs: fs.statSync(directory).mtimeMs });
+      valid.push({ directory, mtimeMs });
     }
     valid.sort((a, b) => b.mtimeMs - a.mtimeMs || compareOrdinal(b.directory, a.directory));
 
@@ -2539,8 +3077,12 @@ function garbageCollect(generations, projectHash, active) {
 }
 
 // Mark a generation as used by this launch so retention treats it as newest.
-function touchGeneration(generation) {
+function touchGeneration(generation, force = false) {
   try {
+    if (!force) {
+      const mtimeMs = safeStatMtime(generation);
+      if (mtimeMs !== null && Date.now() - mtimeMs < TOUCH_GENERATION_INTERVAL_MS) return;
+    }
     const now = new Date();
     fs.utimesSync(generation, now, now);
   } catch { }
@@ -2550,8 +3092,56 @@ function bridgeCacheKey(projectDir, scopeMode) {
   return scopeMode === SCOPE_GLOBAL_ONLY ? SCOPE_GLOBAL_ONLY : `${SCOPE_PROJECT}:${canonical(projectDir)}`;
 }
 
+function publishStageAtomically(stage, generation, generations, manifestPath, policyFingerprint) {
+  const renameWithRetry = () => {
+    let lastError = null;
+    for (let attempt = 0; attempt < (isWindows ? 4 : 1); attempt += 1) {
+      try {
+        fs.renameSync(stage, generation);
+        return null;
+      } catch (error) {
+        lastError = error;
+        if (existsDirectory(generation)) return error;
+        if (!isWindows || !['EPERM', 'EACCES', 'EBUSY'].includes(error.code)) return error;
+        sleepSyncMs(35 * (attempt + 1));
+      }
+    }
+    return lastError;
+  };
+  let error = renameWithRetry();
+  if (!error) return { adopted: null };
+  // Never delete a valid generation published concurrently by another launch.
+  const concurrent = validManifest(manifestPath, policyFingerprint);
+  if (concurrent) {
+    fs.rmSync(stage, { recursive: true, force: true });
+    return { adopted: concurrent };
+  }
+  if (existsDirectory(generation)) {
+    const corruptAside = path.join(generations, `.corrupt-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
+    try {
+      fs.renameSync(generation, corruptAside);
+      fs.rmSync(corruptAside, { recursive: true, force: true });
+    } catch {
+      const raceWinner = validManifest(manifestPath, policyFingerprint);
+      if (raceWinner) {
+        fs.rmSync(stage, { recursive: true, force: true });
+        return { adopted: raceWinner };
+      }
+    }
+    error = renameWithRetry();
+    if (!error) return { adopted: null };
+    const raceWinner = validManifest(manifestPath, policyFingerprint);
+    if (raceWinner) {
+      fs.rmSync(stage, { recursive: true, force: true });
+      return { adopted: raceWinner };
+    }
+  }
+  throw error;
+}
+
 function syncOnce(projectDir, scopeMode = SCOPE_PROJECT) {
-  const discovered = discover(projectDir, scopeMode);
+  resetRunCaches();
+  const discovered = discover(projectDir, scopeMode, true);
   const allMappings = [...discovered.mappings, ...discovered.pluginMappings, ...discovered.shortcutMappings];
   const sortObjects = (values) => values.sort((left, right) => {
     const leftKey = JSON.stringify(left);
@@ -2593,14 +3183,13 @@ function syncOnce(projectDir, scopeMode = SCOPE_PROJECT) {
   const manifestPath = path.join(generation, 'manifest.json');
   let manifest = validManifest(manifestPath, policyFingerprint);
   if (manifest) {
-    touchGeneration(generation);
-    rememberLatestGeneration(generations, projectHash, policyFingerprint, generation);
-    garbageCollect(generations, projectHash, generation);
+    touchGeneration(generation, false);
+    rememberLatestGeneration(generations, projectHash, policyFingerprint, generation, true);
+    garbageCollect(generations, projectHash, generation, true);
     return generationResult(generation, manifest, [], discovered.warnings);
   }
 
   fs.mkdirSync(generations, { recursive: true, mode: 0o700 });
-  if (existsDirectory(generation) && !manifest) fs.rmSync(generation, { recursive: true, force: true });
   const stage = path.join(generations, `.stage-${process.pid}-${crypto.randomBytes(6).toString('hex')}`);
   const skillsDir = path.join(stage, '.claude', 'skills');
   fs.mkdirSync(skillsDir, { recursive: true, mode: 0o700 });
@@ -2610,9 +3199,16 @@ function syncOnce(projectDir, scopeMode = SCOPE_PROJECT) {
   const dollarReferences = [];
   try {
     const instructionRecords = materializeInstructions(discovered.instructions, stage);
+    const materializedStandaloneByCandidate = new Map();
     for (const mapping of discovered.mappings) {
       const destination = path.join(skillsDir, mapping.alias);
-      materializeCandidate(mapping, destination, modelMappings);
+      const existingDest = materializedStandaloneByCandidate.get(mapping.candidate);
+      if (existingDest) {
+        materializeShortcutCandidate(mapping, destination, existingDest, modelMappings);
+      } else {
+        materializeCandidate(mapping, destination, modelMappings);
+        materializedStandaloneByCandidate.set(mapping.candidate, destination);
+      }
       const record = {
         alias: mapping.alias, provider: mapping.candidate.provider, kind: mapping.candidate.kind,
         source: mapping.candidate.source, mode: 'snapshot', collisionAlias: mapping.collisionAlias,
@@ -2683,9 +3279,12 @@ function syncOnce(projectDir, scopeMode = SCOPE_PROJECT) {
     const hookPlugin = materializeDollarReferencePlugin(stage, dollarReferences, discovered.allowPluginDirs);
     if (hookPlugin) pluginRelativeDirs.push(hookPlugin.split(path.sep).join('/'));
 
+    const verifiedCandidates = new Set();
     for (const mapping of allMappings) {
+      if (verifiedCandidates.has(mapping.candidate)) continue;
+      verifiedCandidates.add(mapping.candidate);
       const fresh = mapping.candidate.commandFile
-        ? crypto.createHash('sha256').update(fs.readFileSync(mapping.candidate.commandFile)).digest('hex')
+        ? crypto.createHash('sha256').update(fs.readFileSync(mapping.candidate.realSource)).digest('hex')
         : scanTree(mapping.candidate.source, mapping.candidate.excludePluginRuntime,
           mapping.candidate.scanBoundary || mapping.candidate.source).signature;
       if (fresh !== mapping.candidate.tree.signature) throw new SourceChangedError(`skill changed while publishing: ${mapping.candidate.source}`);
@@ -2694,7 +3293,7 @@ function syncOnce(projectDir, scopeMode = SCOPE_PROJECT) {
       throw new SourceChangedError('Codex instructions changed while publishing');
     }
 
-    const contentFiles = publishedContentInventory(stage);
+    const contentFiles = publishedContentInventory(stage, false);
     manifest = {
       schema: BRIDGE_SCHEMA, format: BRIDGE_FORMAT, scopeMode,
       project: scopeMode === SCOPE_GLOBAL_ONLY ? null : path.resolve(projectDir), repoRoot: discovered.repoRoot,
@@ -2706,22 +3305,17 @@ function syncOnce(projectDir, scopeMode = SCOPE_PROJECT) {
     if (process.env.NODE_ENV === 'test' && process.env.CLAUDEX_TEST_FAIL_SKILL_PUBLICATION === '1') {
       throw new Error('simulated skill snapshot publication failure');
     }
-    try { fs.renameSync(stage, generation); }
-    catch (error) {
-      const concurrent = validManifest(manifestPath, policyFingerprint);
-      if (!concurrent) throw error;
-      fs.rmSync(stage, { recursive: true, force: true });
-      manifest = concurrent;
-    }
+    const published = publishStageAtomically(stage, generation, generations, manifestPath, policyFingerprint);
+    if (published.adopted) manifest = published.adopted;
   } catch (error) {
     fs.rmSync(stage, { recursive: true, force: true });
     error.policyFingerprint = policyFingerprint;
     error.discoveryWarnings = discovered.warnings;
     throw error;
   }
-  touchGeneration(generation);
-  rememberLatestGeneration(generations, projectHash, policyFingerprint, generation);
-  garbageCollect(generations, projectHash, generation);
+  touchGeneration(generation, true);
+  rememberLatestGeneration(generations, projectHash, policyFingerprint, generation, false);
+  garbageCollect(generations, projectHash, generation, false);
   return generationResult(generation, manifest, [], discovered.warnings);
 }
 

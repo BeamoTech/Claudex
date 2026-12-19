@@ -611,6 +611,67 @@ try {
     process.stdout.write('skill bridge locale independence skipped (Intl locale data unavailable)\n');
   }
 
+  // Hardening regressions: YAML quoted comments + block scalars, exact `best`
+  // model check, TOML bracketed paths + multiline strings, and prompt-hook
+  // backtick/colon triggers.
+  assert.deepStrictEqual(
+    api.codexSkillIdentity('---\nname: "commented-skill" # trailing note\ndescription: |\n  Multi line\n  description.\n---\nBody\n', 'fallback'),
+    { valid: true, name: 'commented-skill', description: 'Multi line\ndescription.' },
+    'YAML quoted scalars with trailing comments and block scalar descriptions must parse cleanly',
+  );
+  assert.strictEqual(
+    api.codexSkillIdentity('---\nname: empty-desc\ndescription: "" # empty\n---\nBody\n', 'fallback').valid,
+    false,
+    'empty quoted description followed by comment must remain invalid',
+  );
+  assert.strictEqual(
+    api.remapClaudeModel('---\nmodel: custom-best-v1\n---\nBody\n').changed,
+    false,
+    'custom model names containing the substring best must not be remapped',
+  );
+  assert.strictEqual(
+    api.remapClaudeModel('---\nmodel: best[1m]\n---\nBody\n').markdown.includes('model: gpt-6.3-astra'),
+    true,
+    'exact best alias must still remap to gpt-6.3-astra',
+  );
+  {
+    const bracketFixture = isolated('bracket-and-multiline-toml');
+    const bracketRepo = path.join(path.dirname(bracketFixture.repo), 'app', '[locale]');
+    fs.mkdirSync(path.join(bracketRepo, '.git'), { recursive: true });
+    write(path.join(bracketRepo, '.codex', 'config.toml'), 'project_doc_fallback_filenames = ["TEAM.md"]\n');
+    write(path.join(bracketRepo, 'TEAM.md'), 'Bracketed route instructions.\n');
+    const escapedBracketRepo = bracketRepo.replace(/\\/g, '\\\\');
+    write(path.join(bracketFixture.environment.CODEX_HOME, 'config.toml'), [
+      'developer_instructions = """',
+      '[[skills.config]]',
+      'name = "should-not-trigger"',
+      'enabled = false',
+      '"""',
+      `[projects."${escapedBracketRepo}"]`,
+      'trust_level = "trusted"',
+      '',
+    ].join('\n'));
+    skill(path.join(bracketFixture.home, '.agents', 'skills', 'should-not-trigger'), 'should-not-trigger', 'Still active.');
+    const bracketResult = invoke('sync', bracketFixture.environment, bracketRepo);
+    assert(bracketResult.skills.some((entry) => entry.alias === 'should-not-trigger'),
+      '[[skills.config]] inside a multiline TOML string must not disable skills');
+    assert(bracketResult.instructions.some((entry) => entry.name === 'TEAM.md'),
+      'TOML trust header with bracketed path [locale] must trust the project config');
+    const hookPluginDir = bracketResult.pluginDirs.find((dir) => dir.endsWith('claudex-codex-skill-references'));
+    assert(hookPluginDir, 'dollar reference hook plugin must be present');
+    const hookScript = path.join(hookPluginDir, 'scripts', 'prompt-hook.cjs');
+    for (const promptText of ['Run `$should-not-trigger` now', '$should-not-trigger: check this']) {
+      const hookRun = childProcess.spawnSync(process.execPath, [hookScript], {
+        input: JSON.stringify({ prompt: promptText }),
+        encoding: 'utf8',
+      });
+      assert.strictEqual(hookRun.status, 0, hookRun.stderr);
+      const hookOut = JSON.parse(hookRun.stdout);
+      assert(hookOut.hookSpecificOutput.additionalContext.includes('Still active.'),
+        `prompt hook must match ${promptText}`);
+    }
+  }
+
   process.stdout.write('skill bridge tests passed\n');
 } finally {
   fs.rmSync(temporary, { recursive: true, force: true });
