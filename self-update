@@ -404,54 +404,63 @@ acquire_lock() {
   fi
   lock_nonce=""
   mkdir -p "$update_dir"
+  if (( ${BASH_SUBSHELL:-0} == 0 )); then
+    owner_pid="$$"
+  else
+    pid_file=$(mktemp "$update_dir/.lock-owner-pid.XXXXXX")
+    current_shell_pid "$pid_file"; read -r owner_pid < "$pid_file"; rm -f "$pid_file"
+  fi
+  owner_identity=$(process_identity "$owner_pid" || true)
   for (( attempt=0; attempt<attempt_limit; attempt++ )); do
     recover_lock_barriers
     if lock_barrier_exists "$lock_dir"; then sleep 0.02; continue; fi
-    pid_file=$(mktemp "$update_dir/.lock-owner-pid.XXXXXX")
-    current_shell_pid "$pid_file"; read -r owner_pid < "$pid_file"; rm -f "$pid_file"
-    owner_identity=$(process_identity "$owner_pid" || true)
-    generation_nonce="${owner_pid}.$(date +%s).${RANDOM}.${RANDOM}"
-    generation_tmp=$(mktemp "$update_dir/.lock-generation.XXXXXX")
-    owner_tmp=$(mktemp "$update_dir/.lock-owner.XXXXXX")
-    printf '%s\n' "$generation_nonce" > "$generation_tmp"
-    # The numeric first line keeps this live owner visible to pre-generation
-    # Claudex releases while keyed fields protect current generation ownership.
-    printf '%s\npid=%s\nidentity=%s\nnonce=%s\n' "$owner_pid" "$owner_pid" "$owner_identity" "$generation_nonce" > "$owner_tmp"
-    chmod 600 "$generation_tmp" "$owner_tmp" 2>/dev/null || true
-    if mkdir "$lock_dir" 2>/dev/null; then
-      created_identity=$(lock_directory_identity "$lock_dir" || true)
-      lock_test_pause AFTER_MKDIR
-      current_identity=$(lock_directory_identity "$lock_dir" || true)
-      if [[ -n "$created_identity" && "$current_identity" == "$created_identity" ]] \
-          && publish_lock_file "$generation_tmp" "$lock_dir/generation" \
-          && [[ "$(lock_directory_identity "$lock_dir" || true)" == "$created_identity" ]] \
-          && [[ "$(read_generation_nonce "$lock_dir")" == "$generation_nonce" ]] \
-          && publish_lock_file "$owner_tmp" "$owner_file" \
-          && [[ "$(lock_directory_identity "$lock_dir" || true)" == "$created_identity" ]] \
-          && [[ "$(read_lock_field "$owner_file" nonce)" == "$generation_nonce" ]] \
-          && ! lock_barrier_exists "$lock_dir"; then
-        rm -f "$generation_tmp" "$owner_tmp"
-        lock_nonce="$generation_nonce"
-        lock_test_pause AFTER_PUBLISH
-        if [[ "$(lock_directory_identity "$lock_dir" || true)" != "$created_identity" ]] \
-            || [[ "$(read_generation_nonce "$lock_dir")" != "$generation_nonce" ]] || lock_barrier_exists "$lock_dir"; then
-          if recover_owned_lock_generation "$generation_nonce"; then trap release_lock EXIT; return 0; fi
-          lock_nonce=""; sleep 0.02; continue
+    if [[ ! -d "$lock_dir" ]]; then
+      generation_nonce="${owner_pid}.$(date +%s).${RANDOM}.${RANDOM}"
+      generation_tmp=$(mktemp "$update_dir/.lock-generation.XXXXXX")
+      owner_tmp=$(mktemp "$update_dir/.lock-owner.XXXXXX")
+      printf '%s\n' "$generation_nonce" > "$generation_tmp"
+      # The numeric first line keeps this live owner visible to pre-generation
+      # Claudex releases while keyed fields protect current generation ownership.
+      printf '%s\npid=%s\nidentity=%s\nnonce=%s\n' "$owner_pid" "$owner_pid" "$owner_identity" "$generation_nonce" > "$owner_tmp"
+      chmod 600 "$generation_tmp" "$owner_tmp" 2>/dev/null || true
+      if mkdir "$lock_dir" 2>/dev/null; then
+        created_identity=$(lock_directory_identity "$lock_dir" || true)
+        lock_test_pause AFTER_MKDIR
+        current_identity=$(lock_directory_identity "$lock_dir" || true)
+        if [[ -n "$created_identity" && "$current_identity" == "$created_identity" ]] \
+            && publish_lock_file "$generation_tmp" "$lock_dir/generation" \
+            && [[ "$(lock_directory_identity "$lock_dir" || true)" == "$created_identity" ]] \
+            && [[ "$(read_generation_nonce "$lock_dir")" == "$generation_nonce" ]] \
+            && publish_lock_file "$owner_tmp" "$owner_file" \
+            && [[ "$(lock_directory_identity "$lock_dir" || true)" == "$created_identity" ]] \
+            && [[ "$(read_lock_field "$owner_file" nonce)" == "$generation_nonce" ]] \
+            && ! lock_barrier_exists "$lock_dir"; then
+          rm -f "$generation_tmp" "$owner_tmp"
+          lock_nonce="$generation_nonce"
+          lock_test_pause AFTER_PUBLISH
+          if [[ "$(lock_directory_identity "$lock_dir" || true)" != "$created_identity" ]] \
+              || [[ "$(read_generation_nonce "$lock_dir")" != "$generation_nonce" ]] || lock_barrier_exists "$lock_dir"; then
+            if recover_owned_lock_generation "$generation_nonce"; then
+              trap release_lock EXIT; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+              return 0
+            fi
+            lock_nonce=""; sleep 0.02; continue
+          fi
+          trap release_lock EXIT; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+          return 0
         fi
-        trap release_lock EXIT
-        return 0
+        rm -f "$generation_tmp" "$owner_tmp"
+        if [[ -n "$created_identity" && "$(lock_directory_identity "$lock_dir" || true)" == "$created_identity" ]]; then
+          remove_owned_lock_generation "$generation_nonce" || remove_incomplete_lock_directory || true
+        fi
+        sleep 0.02; continue
       fi
       rm -f "$generation_tmp" "$owner_tmp"
-      if [[ -n "$created_identity" && "$(lock_directory_identity "$lock_dir" || true)" == "$created_identity" ]]; then
-        remove_owned_lock_generation "$generation_nonce" || remove_incomplete_lock_directory || true
-      fi
-      sleep 0.02; continue
     fi
-    rm -f "$generation_tmp" "$owner_tmp"
     age=$(lock_age_seconds "$lock_dir")
     observed_nonce=$(read_lock_field "$owner_file" nonce)
     if [[ -n "$observed_nonce" ]]; then
-      if ! lock_owner_is_current "$owner_file" && (( age >= 2 )); then remove_owned_lock_generation "$observed_nonce" || true; fi
+      if (( age >= 2 )) && ! lock_owner_is_current "$owner_file"; then remove_owned_lock_generation "$observed_nonce" || true; fi
     elif [[ -n "$(read_generation_nonce "$lock_dir")" ]] && (( age >= 2 )); then
       remove_owned_lock_generation "$(read_generation_nonce "$lock_dir")" || true
     elif (( age >= 300 )) && ! legacy_lock_owner_is_current "$lock_dir"; then
@@ -468,8 +477,8 @@ acquire_lock() {
 
 curl_https() {
   local effective
-  local -a options=(--fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2
-    --connect-timeout 8 --max-time "$1" --output "$2" --write-out '%{url_effective}')
+  local -a options=(--fail --silent --show-error --location --max-redirs 5 --proto '=https' --proto-redir '=https' --tlsv1.2
+    --connect-timeout 8 --max-time "$1" --retry 2 --retry-delay 1 --output "$2" --write-out '%{url_effective}')
   if [[ -n "$github_token" && "$3" == https://api.github.com/* ]]; then
     # printf is a shell builtin, so the token reaches curl only through the
     # pipe. No redirect is followed with the credential: older curl releases
@@ -490,8 +499,9 @@ curl_https() {
 # redirects /releases/latest to a published release that is not a prerelease.
 web_latest_tag() {
   local effective
-  effective=$("$curl_bin" --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
+  effective=$("$curl_bin" --fail --silent --show-error --head --location --max-redirs 5 --proto '=https' --proto-redir '=https' --tlsv1.2 \
     --connect-timeout 8 --max-time 15 --output /dev/null --write-out '%{url_effective}' "$web_latest_url") || return 1
+  effective="${effective%/}"
   [[ "$effective" == "$web_tag_prefix"* ]] || return 1
   printf '%s\n' "${effective#"$web_tag_prefix"}"
 }
@@ -550,6 +560,10 @@ check_release() {
     background_run_is_due "$now" || return 3
   fi
   acquire_lock || return 4
+  if (( background )); then
+    now=$(date +%s)
+    background_run_is_due "$now" || return 3
+  fi
   latest_stable=""
   metadata="$update_dir/release.$$.json"
   if curl_https 15 "$metadata" "$api_url" 2>/dev/null; then
@@ -817,7 +831,7 @@ backup_managed_files() {
   for path in "$bin_dir/claudex" "$config_dir/settings.json" "$config_dir/statusline" \
     "$config_dir/usage-limit" "$config_dir/codex-session" "$config_dir/preload.cjs" "$config_dir/skill-bridge.cjs" \
     "$config_dir/self-update" "$config_dir/skills/usage-limit/SKILL.md" "$config_dir/env" "$config_dir/cliproxyapi.yaml" \
-    "$config_dir/install.json"; do
+    "$config_dir/bin/cliproxyapi" "$config_dir/install.json"; do
     relative=${path#"$config_dir"/}
     [[ "$relative" != "$path" ]] || relative="launcher/claudex"
     existed=0
@@ -870,7 +884,8 @@ apply_archive_update() {
   expected=$(awk -v asset="$asset" '$2 == asset || $2 == "*" asset {print tolower($1)}' "$sums")
   [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || { rm -f "$archive" "$sums"; fail 'release checksum manifest is invalid'; }
   if command -v sha256sum >/dev/null 2>&1; then actual=$(sha256sum "$archive" | awk '{print tolower($1)}')
-  else actual=$(shasum -a 256 "$archive" | awk '{print tolower($1)}'); fi
+  elif command -v shasum >/dev/null 2>&1; then actual=$(shasum -a 256 "$archive" | awk '{print tolower($1)}')
+  else rm -f "$archive" "$sums"; fail 'sha256sum or shasum is required to verify the release archive'; fi
   [[ "$actual" == "$expected" ]] || { rm -f "$archive" "$sums"; fail 'release archive checksum mismatch; current installation was not changed'; }
   validate_archive "$archive" || { rm -f "$archive" "$sums"; fail 'release archive contains unsafe paths or file types'; }
   mkdir -p "$stage"

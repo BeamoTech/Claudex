@@ -17,6 +17,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
+$ProgressPreference = 'SilentlyContinue'
 
 if ($PSVersionTable.PSVersion.Major -lt 6 -and $env:PSModulePath) {
     $env:PSModulePath = (@($env:PSModulePath -split ';' | Where-Object {
@@ -482,62 +483,64 @@ function Acquire-UpdateLock {
     $testAttempts = 0
     if ($env:CLAUDEX_TEST_MODE -eq '1' -and [int]::TryParse($env:CLAUDEX_TEST_UPDATE_LOCK_ATTEMPTS, [ref] $testAttempts) -and
             $testAttempts -ge 1 -and $testAttempts -le 100) { $attemptLimit = $testAttempts }
+    $identity = [string] (Get-Process -Id $PID -ErrorAction Stop).StartTime.ToUniversalTime().Ticks
     for ($attempt = 0; $attempt -lt $attemptLimit; $attempt++) {
         Recover-UpdateLockBarriers
         if (@(Get-UpdateLockBarriers).Count -gt 0) { Start-Sleep -Milliseconds 20; continue }
-        $created = $false
-        $createdIdentity = ''
-        $ownerTemporary = Join-Path $script:UpdateDir ('.lock-owner.' + [guid]::NewGuid().ToString('N') + '.tmp')
-        $generationTemporary = Join-Path $script:UpdateDir ('.lock-generation.' + [guid]::NewGuid().ToString('N') + '.tmp')
-        $compatibilityTemporary = Join-Path $script:UpdateDir ('.lock-compatibility-owner.' + [guid]::NewGuid().ToString('N') + '.tmp')
-        $nonce = [guid]::NewGuid().ToString('N')
-        $identity = [string] (Get-Process -Id $PID -ErrorAction Stop).StartTime.ToUniversalTime().Ticks
-        [IO.File]::WriteAllText($ownerTemporary, "pid=$PID`nidentity=$identity`nnonce=$nonce`n", $script:Utf8)
-        [IO.File]::WriteAllText($generationTemporary, "$nonce`n", $script:Utf8)
-        $compatibilityOwner = [ordered]@{ pid = $PID; token = $nonce; startedAt = [DateTimeOffset]::UtcNow.ToString('o') }
-        [IO.File]::WriteAllText($compatibilityTemporary, (($compatibilityOwner | ConvertTo-Json -Compress) + "`n"), $script:Utf8)
-        try {
-            New-Item -ItemType Directory -Path $script:LockPath -ErrorAction Stop | Out-Null
-            $created = $true
-            $createdIdentity = Get-UpdateLockDirectoryIdentity $script:LockPath
-            Invoke-UpdateLockTestPause 'AFTER_MKDIR'
-            if (-not $createdIdentity -or (Get-UpdateLockDirectoryIdentity $script:LockPath) -ne $createdIdentity) {
-                throw 'update lock directory changed during publication'
+        if (-not [IO.Directory]::Exists($script:LockPath)) {
+            $created = $false
+            $createdIdentity = ''
+            $ownerTemporary = Join-Path $script:UpdateDir ('.lock-owner.' + [guid]::NewGuid().ToString('N') + '.tmp')
+            $generationTemporary = Join-Path $script:UpdateDir ('.lock-generation.' + [guid]::NewGuid().ToString('N') + '.tmp')
+            $compatibilityTemporary = Join-Path $script:UpdateDir ('.lock-compatibility-owner.' + [guid]::NewGuid().ToString('N') + '.tmp')
+            $nonce = [guid]::NewGuid().ToString('N')
+            [IO.File]::WriteAllText($ownerTemporary, "pid=$PID`nidentity=$identity`nnonce=$nonce`n", $script:Utf8)
+            [IO.File]::WriteAllText($generationTemporary, "$nonce`n", $script:Utf8)
+            $compatibilityOwner = [ordered]@{ pid = $PID; token = $nonce; startedAt = [DateTimeOffset]::UtcNow.ToString('o') }
+            [IO.File]::WriteAllText($compatibilityTemporary, (($compatibilityOwner | ConvertTo-Json -Compress) + "`n"), $script:Utf8)
+            try {
+                New-Item -ItemType Directory -Path $script:LockPath -ErrorAction Stop | Out-Null
+                $created = $true
+                $createdIdentity = Get-UpdateLockDirectoryIdentity $script:LockPath
+                Invoke-UpdateLockTestPause 'AFTER_MKDIR'
+                if (-not $createdIdentity -or (Get-UpdateLockDirectoryIdentity $script:LockPath) -ne $createdIdentity) {
+                    throw 'update lock directory changed during publication'
+                }
+                if (Test-Path -LiteralPath (Join-Path $script:LockPath 'owner.json') -PathType Leaf) {
+                    throw 'legacy update lock owner appeared during publication'
+                }
+                Publish-UpdateLockFile $generationTemporary (Join-Path $script:LockPath 'generation')
+                if ((Get-UpdateLockDirectoryIdentity $script:LockPath) -ne $createdIdentity -or
+                        (Get-UpdateLockGeneration $script:LockPath) -ne $nonce) { throw 'update lock generation publication changed' }
+                Publish-UpdateLockFile $ownerTemporary $ownerFile
+                Publish-UpdateLockFile $compatibilityTemporary (Join-Path $script:LockPath 'owner.json')
+                if ((Get-UpdateLockDirectoryIdentity $script:LockPath) -ne $createdIdentity -or
+                        (Get-UpdateLockField $ownerFile 'nonce') -ne $nonce -or
+                        (Get-UpdateCompatibilityOwnerToken $script:LockPath) -ne $nonce -or
+                        @(Get-UpdateLockBarriers).Count -gt 0) {
+                    throw 'update lock ownership publication changed'
+                }
+                Remove-Item -LiteralPath $ownerTemporary, $generationTemporary, $compatibilityTemporary -Force -ErrorAction SilentlyContinue
+                $script:LockToken = $nonce
+                Invoke-UpdateLockTestPause 'AFTER_PUBLISH'
+                if ((Get-UpdateLockDirectoryIdentity $script:LockPath) -ne $createdIdentity -or
+                        (Get-UpdateLockGeneration $script:LockPath) -ne $nonce -or
+                        (Get-UpdateCompatibilityOwnerToken $script:LockPath) -ne $nonce -or
+                        @(Get-UpdateLockBarriers).Count -gt 0) {
+                    if (Recover-OwnedUpdateLock $nonce) { return }
+                    $script:LockToken = $null
+                    Start-Sleep -Milliseconds 20
+                    continue
+                }
+                return
+            } catch {
+                if ($created -and $createdIdentity -and
+                        (Get-UpdateLockDirectoryIdentity $script:LockPath) -eq $createdIdentity) {
+                    if (-not (Remove-UpdateLockGeneration $nonce)) { [void] (Remove-IncompleteUpdateLock) }
+                }
+            } finally {
+                Remove-Item -LiteralPath $ownerTemporary, $generationTemporary, $compatibilityTemporary -Force -ErrorAction SilentlyContinue
             }
-            if (Test-Path -LiteralPath (Join-Path $script:LockPath 'owner.json') -PathType Leaf) {
-                throw 'legacy update lock owner appeared during publication'
-            }
-            Publish-UpdateLockFile $generationTemporary (Join-Path $script:LockPath 'generation')
-            if ((Get-UpdateLockDirectoryIdentity $script:LockPath) -ne $createdIdentity -or
-                    (Get-UpdateLockGeneration $script:LockPath) -ne $nonce) { throw 'update lock generation publication changed' }
-            Publish-UpdateLockFile $ownerTemporary $ownerFile
-            Publish-UpdateLockFile $compatibilityTemporary (Join-Path $script:LockPath 'owner.json')
-            if ((Get-UpdateLockDirectoryIdentity $script:LockPath) -ne $createdIdentity -or
-                    (Get-UpdateLockField $ownerFile 'nonce') -ne $nonce -or
-                    (Get-UpdateCompatibilityOwnerToken $script:LockPath) -ne $nonce -or
-                    @(Get-UpdateLockBarriers).Count -gt 0) {
-                throw 'update lock ownership publication changed'
-            }
-            Remove-Item -LiteralPath $ownerTemporary, $generationTemporary, $compatibilityTemporary -Force -ErrorAction SilentlyContinue
-            $script:LockToken = $nonce
-            Invoke-UpdateLockTestPause 'AFTER_PUBLISH'
-            if ((Get-UpdateLockDirectoryIdentity $script:LockPath) -ne $createdIdentity -or
-                    (Get-UpdateLockGeneration $script:LockPath) -ne $nonce -or
-                    (Get-UpdateCompatibilityOwnerToken $script:LockPath) -ne $nonce -or
-                    @(Get-UpdateLockBarriers).Count -gt 0) {
-                if (Recover-OwnedUpdateLock $nonce) { return }
-                $script:LockToken = $null
-                Start-Sleep -Milliseconds 20
-                continue
-            }
-            return
-        } catch {
-            if ($created -and $createdIdentity -and
-                    (Get-UpdateLockDirectoryIdentity $script:LockPath) -eq $createdIdentity) {
-                if (-not (Remove-UpdateLockGeneration $nonce)) { [void] (Remove-IncompleteUpdateLock) }
-            }
-        } finally {
-            Remove-Item -LiteralPath $ownerTemporary, $generationTemporary, $compatibilityTemporary -Force -ErrorAction SilentlyContinue
         }
         $age = Get-UpdateLockAge $script:LockPath
         $observedNonce = Get-UpdateLockField $ownerFile 'nonce'
@@ -839,7 +842,7 @@ function Get-UpdateInterval {
 # pendingVersion names a release the package manager did not offer yet. It
 # is kept while that release is still the newest one and retried at the
 # normal interval instead of at every launch.
-function Record-CheckSuccess($State, $CurrentVersion, $Release, [string] $PendingVersion = '') {
+function Record-CheckSuccess($State, $CurrentVersion, $Release, [string] $PendingVersion = '', [hashtable] $ExtraChanges = $null) {
     $now = Get-UnixTime
     $interval = Get-UpdateInterval
     $pending = $PendingVersion
@@ -866,6 +869,9 @@ function Record-CheckSuccess($State, $CurrentVersion, $Release, [string] $Pendin
     if (-not $keepFailed) {
         $changes.lastFailedVersion = $null
         $changes.lastFailedError = $null
+    }
+    if ($null -ne $ExtraChanges) {
+        foreach ($key in $ExtraChanges.Keys) { $changes[$key] = $ExtraChanges[$key] }
     }
     Write-JsonAtomic $script:StatePath (New-State $State $changes)
 }
@@ -1027,12 +1033,14 @@ function Invoke-BoundedProcess([string] $Executable, [string[]] $Arguments, [int
     $startInfo.Arguments = $argumentLine
     $startInfo.UseShellExecute = $false
     $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardInput = $true
     $startInfo.RedirectStandardOutput = $true
     $startInfo.RedirectStandardError = $true
     $process = New-Object Diagnostics.Process
     $process.StartInfo = $startInfo
     try {
         if (-not $process.Start()) { throw 'update command could not be started' }
+        try { $process.StandardInput.Close() } catch { }
         $stdoutTask = $process.StandardOutput.ReadToEndAsync()
         $stderrTask = $process.StandardError.ReadToEndAsync()
         if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
@@ -1047,7 +1055,15 @@ function Invoke-BoundedProcess([string] $Executable, [string[]] $Arguments, [int
         $errorOutput = $stderrTask.GetAwaiter().GetResult()
         if (-not $CaptureOutput -and -not $script:IsBackground -and $output) { [Console]::Out.Write($output) }
         if (-not $CaptureOutput -and -not $script:IsBackground -and $errorOutput) { [Console]::Error.Write($errorOutput) }
-        if ($process.ExitCode -ne 0) { throw "update command exited with code $($process.ExitCode)" }
+        if ($process.ExitCode -ne 0) {
+            $firstErr = ''
+            if ($errorOutput) {
+                $firstErr = ($errorOutput -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
+                if ($firstErr -and $firstErr.Length -gt 240) { $firstErr = $firstErr.Substring(0, 240) }
+            }
+            if ($firstErr) { throw "update command exited with code $($process.ExitCode): $firstErr" }
+            throw "update command exited with code $($process.ExitCode)"
+        }
         if ($CaptureOutput) { return $output.Trim() }
     } finally {
         $process.Dispose()
@@ -1220,12 +1236,24 @@ function Invoke-ArchiveUpdate($Receipt, $Release) {
         Assert-SafeZip $archive $rootName
         $stage = Join-Path $temporary 'stage'
         [IO.Directory]::CreateDirectory($stage) | Out-Null
-        Expand-Archive -LiteralPath $archive -DestinationPath $stage
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [IO.Compression.ZipFile]::ExtractToDirectory($archive, $stage)
         $stagedRoot = Join-Path $stage $rootName
         $installer = Join-Path $stagedRoot 'install.ps1'
         if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) { throw 'verified release archive does not contain install.ps1' }
         if (-not (Test-Path -LiteralPath (Join-Path $stagedRoot 'skill-bridge.cjs') -PathType Leaf)) {
             throw 'verified release archive does not contain skill-bridge.cjs'
+        }
+        foreach ($psScript in @('install.ps1', 'claudex.ps1', 'codex-session.ps1', 'self-update.ps1', 'statusline.ps1', 'usage-limit.ps1')) {
+            $scriptPath = Join-Path $stagedRoot $psScript
+            if (Test-Path -LiteralPath $scriptPath -PathType Leaf) {
+                $parseTokens = $null
+                $parseErrors = $null
+                [void] [Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref] $parseTokens, [ref] $parseErrors)
+                if ($parseErrors -and $parseErrors.Count -gt 0) {
+                    throw "verified release archive script failed syntax validation: $psScript"
+                }
+            }
         }
         $children = @(Get-ChildItem -LiteralPath $stage -Force)
         if ($children.Count -ne 1 -or -not $children[0].PSIsContainer -or $children[0].Name -ne $rootName) {
@@ -1299,8 +1327,19 @@ function Invoke-ArchiveUpdate($Receipt, $Release) {
                 foreach ($entry in $rollbackEntries) {
                     try {
                         if ($entry.Existed) {
-                            [IO.Directory]::CreateDirectory((Split-Path $entry.Path -Parent)) | Out-Null
-                            Copy-Item -LiteralPath $entry.Backup -Destination $entry.Path -Force
+                            $entryParent = Split-Path $entry.Path -Parent
+                            [IO.Directory]::CreateDirectory($entryParent) | Out-Null
+                            $stagedRestore = Join-Path $entryParent ('.' + (Split-Path $entry.Path -Leaf) + '.' + [guid]::NewGuid().ToString('N') + '.restore')
+                            try {
+                                [IO.File]::Copy($entry.Backup, $stagedRestore, $true)
+                                if ([IO.File]::Exists($entry.Path)) {
+                                    [IO.File]::Replace($stagedRestore, $entry.Path, $null, $true)
+                                } else {
+                                    [IO.File]::Move($stagedRestore, $entry.Path)
+                                }
+                            } finally {
+                                if ([IO.File]::Exists($stagedRestore)) { Remove-Item -LiteralPath $stagedRestore -Force -ErrorAction SilentlyContinue }
+                            }
                         } else {
                             Remove-Item -LiteralPath $entry.Path -Force -ErrorAction SilentlyContinue
                         }
@@ -1327,6 +1366,11 @@ function Get-CheckSummary($Current, $Release) {
 }
 
 function Invoke-Check {
+    if ($script:IsBackground) {
+        $preState = $null
+        try { $preState = Read-JsonFile $script:StatePath } catch { $preState = $null }
+        if (Test-BackgroundCheckDeferred $preState) { return }
+    }
     Acquire-UpdateLock
     try {
         $state = $null
@@ -1351,6 +1395,11 @@ function Invoke-Check {
 }
 
 function Invoke-Apply {
+    if ($script:IsBackground) {
+        $preState = $null
+        try { $preState = Read-JsonFile $script:StatePath } catch { $preState = $null }
+        if (Test-BackgroundCheckDeferred $preState -ApplyMode) { return }
+    }
     Acquire-UpdateLock
     try {
         $state = $null
@@ -1379,12 +1428,11 @@ function Invoke-Apply {
             } else {
                 Invoke-ArchiveUpdate $receipt $release
             }
-            Record-CheckSuccess $state $release.Version $release
-            $newState = Read-JsonFile $script:StatePath
-            Write-JsonAtomic $script:StatePath (New-State $newState @{
-                lastAppliedAt = Get-UnixTime
+            $appliedAt = Get-UnixTime
+            Record-CheckSuccess $state $release.Version $release '' @{
+                lastAppliedAt = $appliedAt
                 lastAppliedVersion = $release.Version.Text
-            })
+            }
             Write-Notice "Updated Claudex to $($release.Version.Text). New sessions will use the updated release."
         } catch {
             try { Record-CheckFailure $state $_.Exception.Message $applyingVersion } catch { }

@@ -14,6 +14,9 @@ cleanup() {
   [[ -z "$temporary" ]] || rm -rf "$temporary"
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 command -v curl >/dev/null 2>&1 || fail 'curl is required to download Claudex'
 command -v tar >/dev/null 2>&1 || fail 'tar is required to extract Claudex'
@@ -30,10 +33,11 @@ is_allowed_url() {
   esac
 }
 
-effective_url=$(curl --fail --silent --show-error --location --max-redirs 5 \
+effective_url=$(curl --head --fail --silent --show-error --location --max-redirs 5 \
   --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 10 --max-time 60 \
   --retry 3 --retry-delay 1 --retry-connrefused --output /dev/null \
   --write-out '%{url_effective}' "$latest_url") || fail "could not resolve the latest release: $latest_url"
+effective_url="${effective_url%/}"
 tag=${effective_url##*/}
 [[ "$effective_url" == "$repository_url/releases/tag/$tag" ]] || fail 'the latest-release redirect did not stay on the expected GitHub repository'
 [[ "$tag" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || fail "the latest release tag is invalid: $tag"
@@ -57,9 +61,9 @@ for item in "$archive_name" SHA256SUMS; do
   is_allowed_url "$final_url" || fail "refusing redirect to non-allowlisted URL: $final_url"
 done
 
-expected=$(awk -v name="$archive_name" '$2 == name && $1 ~ /^[0-9A-Fa-f]+$/ { print tolower($1) }' "$checksums")
+expected=$(awk -v name="$archive_name" '($2 == name || $2 == "*" name) && $1 ~ /^[0-9A-Fa-f]+$/ { print tolower($1) }' "$checksums")
 [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || fail "SHA256SUMS has no unique valid digest for $archive_name"
-[[ "$(awk -v name="$archive_name" '$2 == name { count++ } END { print count + 0 }' "$checksums")" == 1 ]] || \
+[[ "$(awk -v name="$archive_name" '$2 == name || $2 == "*" name { count++ } END { print count + 0 }' "$checksums")" == 1 ]] || \
   fail "SHA256SUMS contains duplicate entries for $archive_name"
 if command -v sha256sum >/dev/null 2>&1; then actual=$(sha256sum "$archive" | awk '{print tolower($1)}')
 elif command -v shasum >/dev/null 2>&1; then actual=$(shasum -a 256 "$archive" | awk '{print tolower($1)}')
