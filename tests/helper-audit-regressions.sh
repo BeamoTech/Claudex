@@ -903,6 +903,78 @@ case_custom_bin_symlink_uses_target() {
   pass "$name"
 }
 
+case_launcher_capability_and_auto_mode_cache() {
+  local name=launcher_capability_and_auto_mode_cache dir="$tmp/cap_cache" cfg bin log status=0
+  cfg="$dir/config"; bin="$dir/bin"; log="$dir/claude.log"
+  mkdir -p "$cfg" "$bin"
+  printf 'CLAUDEX_PROXY_TOKEN=cache-token\n' > "$cfg/env"
+  cp "$root/settings.json" "$cfg/settings.json"
+  cp "$root/preload.cjs" "$cfg/preload.cjs"
+  cat > "$bin/claude" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$CAP_CACHE_LOG"
+case "${1:-}" in
+  --version) printf '%s\n' '2.1.350 (test)' ;;
+  --help)
+    if [[ -n "${CLAUDEX_PRELOAD_PROBE_FILE:-}" && "${BUN_OPTIONS:-}" == *--preload* ]]; then
+      printf 'ok\n' > "$CLAUDEX_PRELOAD_PROBE_FILE"
+    fi
+    printf '%s\n' '--model --agents --append-system-prompt --permission-mode --settings --effort --add-dir --plugin-dir'
+    ;;
+  auto-mode)
+    printf '%s\n' '{"allow":["a"],"environment":["e"],"soft_deny":["s"],"hard_deny":["h"]}'
+    ;;
+  *) exit 0 ;;
+esac
+EOF
+  cat > "$bin/curl" <<'EOF'
+#!/usr/bin/env bash
+out=""
+while (( $# )); do
+  case "$1" in --output) out="$2"; shift 2 ;; *) shift ;; esac
+done
+body='{"data":[{"id":"gpt-6.3-astra"},{"id":"gpt-6.2-sol"},{"id":"gpt-6.1-terra"},{"id":"gpt-6-luna"}]}'
+if [[ -n "$out" ]]; then printf '%s\n' "$body" > "$out"; printf '200'
+else printf '%s\n' "$body"; fi
+EOF
+  cat > "$dir/codex-session" <<'EOF'
+#!/usr/bin/env bash
+[[ "${1:-}" == status ]] && printf 'Codex: authenticated\n'
+exit 0
+EOF
+  chmod +x "$bin/claude" "$bin/curl" "$dir/codex-session"
+  local common_env=(
+    HOME="$dir" PATH="$bin:/usr/bin:/bin"
+    CLAUDEX_CONFIG_DIR="$cfg" CLAUDEX_TEST_MODE=0
+    CLAUDEX_CODEX_SESSION_HELPER="$dir/codex-session"
+    CLAUDEX_CURL_BIN="$bin/curl"
+    CLAUDEX_SKIP_AUTH_WATCHER=1 CLAUDEX_SKIP_PROXY_WATCHER=1 CLAUDEX_SKIP_AUTO_UPDATE=1
+    CLAUDEX_SKILL_BRIDGE=off CLAUDEX_USAGE_DISPLAY=off CLAUDEX_MOUSE_POINTER_SHAPE=off
+    CAP_CACHE_LOG="$log"
+  )
+  env "${common_env[@]}" bash "$root/claudex" --sol cold-run >/dev/null 2>"$dir/err1" || status=$?
+  if (( status != 0 )) || [[ "$(grep -cx -- '--help' "$log")" != 1 ]] || [[ "$(grep -cx -- 'auto-mode defaults' "$log")" != 1 ]]; then
+    failed "$name" "cold run failed (status=$status, log=$(tr '\n' '|' <"$log"), err=$(cat "$dir/err1"))"; return
+  fi
+  : > "$log"
+  env "${common_env[@]}" bash "$root/claudex" --sol warm-run >/dev/null 2>"$dir/err2" || status=$?
+  if (( status != 0 )) || [[ "$(grep -cx -- '--help' "$log")" != 0 ]] || [[ "$(grep -cx -- 'auto-mode defaults' "$log")" != 0 ]]; then
+    failed "$name" "warm run missed cache (status=$status, log=$(tr '\n' '|' <"$log"))"; return
+  fi
+  printf '\n' >> "$cfg/settings.json"
+  : > "$log"
+  env "${common_env[@]}" bash "$root/claudex" --sol edited-run >/dev/null 2>"$dir/err3" || status=$?
+  if (( status != 0 )) || [[ "$(grep -cx -- '--help' "$log")" != 0 ]] || [[ "$(grep -cx -- 'auto-mode defaults' "$log")" != 1 ]]; then
+    failed "$name" "settings edit cache invalidation failed (status=$status, log=$(tr '\n' '|' <"$log"))"; return
+  fi
+  : > "$log"
+  env "${common_env[@]}" bash "$root/claudex" --doctor >/dev/null 2>"$dir/err4" || status=$?
+  if (( status != 0 )) || [[ "$(grep -cx -- '--help' "$log")" != 1 ]] || [[ "$(grep -cx -- 'auto-mode defaults' "$log")" != 1 ]]; then
+    failed "$name" "doctor did not bypass cache (status=$status, log=$(tr '\n' '|' <"$log"))"; return
+  fi
+  pass "$name"
+}
+
 for case_name in \
   case_lock_release_race \
   case_release_failure_keeps_sync_status \
@@ -932,7 +1004,8 @@ for case_name in \
   case_appserver_error_fails_promptly \
   case_allowed_false_preserved \
   case_expired_time_string_is_usable \
-  case_plan_detail_names; do
+  case_plan_detail_names \
+  case_launcher_capability_and_auto_mode_cache; do
   if [[ -z "${CLAUDEX_HELPER_AUDIT_CASES:-}" || " $CLAUDEX_HELPER_AUDIT_CASES " == *" ${case_name#case_} "* ]]; then
     "$case_name"
   fi

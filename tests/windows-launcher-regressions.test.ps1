@@ -637,6 +637,71 @@ if ($before -ceq $after) { Write-Output 'RESTORED' } else {
     }
     $null = & $noticeModule { param($List) Get-ClaudexScriptPolicyNotice $List 'Desktop' $false } @(Get-ExecutionPolicy -List)
 
+    # Capability & auto-mode caching (active outside CLAUDEX_TEST_MODE=1):
+    # warm launches reuse cached capabilities/auto-mode rules without spawning
+    # `claude --help` or `claude auto-mode defaults`, editing settings.json
+    # invalidates the auto-mode stamp, and --doctor always probes fresh.
+    $cacheLog = Join-Path $temporary 'cache-probe.log'
+    $cacheBin = Join-Path $temporary 'cache-bin'
+    $cacheConfig = Join-Path $temporary 'cache-config'
+    [IO.Directory]::CreateDirectory($cacheBin) | Out-Null
+    [IO.Directory]::CreateDirectory($cacheConfig) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $cacheConfig 'env'), "CLAUDEX_PROXY_TOKEN=cache-token`n", $utf8)
+    Copy-Item -LiteralPath (Join-Path $root 'settings.json') -Destination (Join-Path $cacheConfig 'settings.json')
+    Copy-Item -LiteralPath (Join-Path $root 'preload.cjs') -Destination (Join-Path $cacheConfig 'preload.cjs')
+    $cacheClaudeJs = Join-Path $cacheBin 'claude-cache.js'
+    [IO.File]::WriteAllText($cacheClaudeJs, @'
+const fs = require('fs');
+const args = process.argv.slice(2);
+if (process.env.CACHE_PROBE_LOG) fs.appendFileSync(process.env.CACHE_PROBE_LOG, args.join(' ') + '\n');
+if (args[0] === '--version') { process.stdout.write('2.1.350 (test)\n'); return; }
+if (args[0] === '--help') {
+  const probe = process.env.CLAUDEX_PRELOAD_PROBE_FILE;
+  if (probe && String(process.env.BUN_OPTIONS || '').includes('--preload')) fs.writeFileSync(probe, 'ok\n');
+  process.stdout.write('--model --agents --append-system-prompt --permission-mode --settings --effort --add-dir --plugin-dir\n');
+  return;
+}
+if (args[0] === 'auto-mode' && args[1] === 'defaults') {
+  process.stdout.write(JSON.stringify({ allow: ['a'], environment: ['e'], soft_deny: ['s'], hard_deny: ['h'] }) + '\n');
+  return;
+}
+'@, $utf8)
+    [IO.File]::WriteAllText((Join-Path $cacheBin 'claude.cmd'), "@`"$([string] $nodeCommand.Source)`" `"$cacheClaudeJs`" %*`r`n", $utf8)
+    $cacheCodexHelper = Join-Path $temporary 'cache-codex-session.ps1'
+    [IO.File]::WriteAllText($cacheCodexHelper, "Write-Output 'Codex: authenticated'; exit 0`n", $utf8)
+    $cacheEnv = Get-TestEnvironment
+    $cacheEnv['CLAUDEX_CONFIG_DIR'] = $cacheConfig
+    $cacheEnv['CLAUDEX_TEST_MODE'] = '0'
+    $cacheEnv['CLAUDEX_CODEX_SESSION_HELPER'] = $cacheCodexHelper
+    $cacheEnv['CACHE_PROBE_LOG'] = $cacheLog
+    $cacheEnv['PATH'] = "$cacheBin;$($cacheEnv['PATH'])"
+    $c1 = Invoke-Launcher $shell @('--sol', 'cold-run') $cacheEnv
+    Assert-LauncherTest ($c1.ExitCode -eq 0) "cold cached launch succeeded; $(Format-Result $c1)"
+    $log1 = @([IO.File]::ReadAllLines($cacheLog))
+    Assert-LauncherTest (@($log1 | Where-Object { $_ -eq '--help' }).Count -eq 1) "cold launch invoked --help once; got $($log1 -join ' | ')"
+    Assert-LauncherTest (@($log1 | Where-Object { $_ -eq 'auto-mode defaults' }).Count -eq 1) "cold launch invoked auto-mode defaults once; got $($log1 -join ' | ')"
+    [IO.File]::WriteAllText($cacheLog, '', $utf8)
+    $c2 = Invoke-Launcher $shell @('--sol', 'warm-run') $cacheEnv
+    Assert-LauncherTest ($c2.ExitCode -eq 0) "warm cached launch succeeded; $(Format-Result $c2)"
+    $log2 = @([IO.File]::ReadAllLines($cacheLog) | Where-Object { $_ })
+    Assert-LauncherTest (@($log2 | Where-Object { $_ -eq '--help' }).Count -eq 0) "warm launch skipped --help; got $($log2 -join ' | ')"
+    Assert-LauncherTest (@($log2 | Where-Object { $_ -eq 'auto-mode defaults' }).Count -eq 0) "warm launch skipped auto-mode defaults; got $($log2 -join ' | ')"
+    # Mutating settings.json invalidates the auto-mode cache without invalidating capabilities.
+    [IO.File]::AppendAllText((Join-Path $cacheConfig 'settings.json'), "`n", $utf8)
+    [IO.File]::WriteAllText($cacheLog, '', $utf8)
+    $c3 = Invoke-Launcher $shell @('--sol', 'settings-edited') $cacheEnv
+    Assert-LauncherTest ($c3.ExitCode -eq 0) "post-edit launch succeeded; $(Format-Result $c3)"
+    $log3 = @([IO.File]::ReadAllLines($cacheLog) | Where-Object { $_ })
+    Assert-LauncherTest (@($log3 | Where-Object { $_ -eq '--help' }).Count -eq 0) "settings edit kept capability cache; got $($log3 -join ' | ')"
+    Assert-LauncherTest (@($log3 | Where-Object { $_ -eq 'auto-mode defaults' }).Count -eq 1) "settings edit invalidated auto-mode cache; got $($log3 -join ' | ')"
+    # --doctor always bypasses both caches.
+    [IO.File]::WriteAllText($cacheLog, '', $utf8)
+    $c4 = Invoke-Launcher $shell @('--doctor') $cacheEnv
+    Assert-LauncherTest ($c4.ExitCode -eq 0) "doctor bypass launch succeeded; $(Format-Result $c4)"
+    $log4 = @([IO.File]::ReadAllLines($cacheLog) | Where-Object { $_ })
+    Assert-LauncherTest (@($log4 | Where-Object { $_ -eq '--help' }).Count -eq 1) "doctor bypassed capability cache; got $($log4 -join ' | ')"
+    Assert-LauncherTest (@($log4 | Where-Object { $_ -eq 'auto-mode defaults' }).Count -eq 1) "doctor bypassed auto-mode cache; got $($log4 -join ' | ')"
+
     Write-Output 'Windows launcher regression tests passed'
 } finally {
     if ($env:CLAUDEX_KEEP_TEST_TEMP -eq '1') { [Console]::Error.WriteLine("kept test folder: $temporary") }
