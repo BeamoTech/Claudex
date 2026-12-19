@@ -1,96 +1,211 @@
 #!/usr/bin/env bash
 set -u
 
-readonly input="$(cat)"
-parsed=$(printf '%s' "$input" | jq -ejr '[
-  (.model.id // ""),
-  (.model.display_name // ""),
-  (.effort.level // ""),
-  (if .context_window.used_percentage == null then "" else (.context_window.used_percentage | floor | tostring) end),
-  (.session_id // ""),
-  # The current request occupancy, matching how Claude Code computes
-  # used_percentage. total_input_tokens is a cumulative session total.
-  (.context_window.current_usage
-    | if type == "object" then
-        [.input_tokens, .cache_creation_input_tokens, .cache_read_input_tokens]
-        | map(select(type == "number" and . >= 0)) | (add // 0) | floor
-      else 0 end
-    | tostring),
-  (.context_window.context_window_size // 0 | tostring),
-  (.columns // 0 | tostring)
-] | join("\u001f")' 2>/dev/null) || parsed=$'\x1f\x1f\x1f\x1f\x1f\x1f\x1f'
+readonly config_dir="${CLAUDE_CONFIG_DIR:-$HOME/.config/claudex}"
+if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 2) )); then
+  printf -v statusline_now '%(%s)T' -1
+else
+  statusline_now=$(date +%s)
+fi
+statusline_stat_flavor=""
 
-IFS=$'\x1f' read -r model_id display_name effort context_percent session_id current_context_tokens context_window_size input_columns <<< "$parsed"
+statusline_detect_stat_flavor() {
+  if [[ -n "$statusline_stat_flavor" ]]; then
+    return 0
+  fi
+  if stat -c '%Y' -- "$1" >/dev/null 2>&1; then
+    statusline_stat_flavor="gnu"
+  else
+    statusline_stat_flavor="bsd"
+  fi
+}
 
-sanitize_terminal_text() {
-  # Strip terminal protocols before ordinary controls so OSC/DCS payloads do
-  # not become visible spoofing text. The final pass also removes C0/C1 and
-  # Unicode bidi formatting while preserving normal Unicode display text.
-  printf '%s' "$1" | jq -Rjr '
+prune_statusline_cache() {
+  local cache_dir="$1" protected_file="${2:-}" cutoff file name mtime
+  local -a candidates survivors
+  [[ -d "$cache_dir" ]] || return 0
+  cutoff=$(( statusline_now - 604800 ))
+  candidates=()
+  for file in "$cache_dir"/*; do
+    [[ -f "$file" && ! -L "$file" ]] || continue
+    name=${file##*/}
+    [[ "$name" =~ ^[A-Za-z0-9._-]+$ && "$name" != .context.tmp.* ]] || continue
+    candidates+=("$file")
+  done
+  (( ${#candidates[@]} > 0 )) || return 0
+
+  statusline_detect_stat_flavor "${candidates[0]}"
+  survivors=()
+  if [[ "$statusline_stat_flavor" == gnu ]]; then
+    while IFS= read -r line; do
+      mtime=${line%% *}
+      file=${line#* }
+      if [[ "$mtime" =~ ^[0-9]+$ ]] && (( mtime < cutoff )) && [[ "$file" != "$protected_file" ]]; then
+        rm -f "$file"
+      else
+        survivors+=("$mtime $file")
+      fi
+    done < <(stat -c '%Y %n' -- "${candidates[@]}" 2>/dev/null || true)
+  else
+    while IFS= read -r line; do
+      mtime=${line%% *}
+      file=${line#* }
+      if [[ "$mtime" =~ ^[0-9]+$ ]] && (( mtime < cutoff )) && [[ "$file" != "$protected_file" ]]; then
+        rm -f "$file"
+      else
+        survivors+=("$mtime $file")
+      fi
+    done < <(stat -f '%m %N' "${candidates[@]}" 2>/dev/null || true)
+  fi
+
+  local count=${#survivors[@]}
+  if (( count > 128 )); then
+    local excess=$(( count - 128 ))
+    local removed=0
+    while IFS= read -r line; do
+      (( removed < excess )) || break
+      file=${line#* }
+      [[ "$file" != "$protected_file" ]] || continue
+      rm -f "$file"
+      removed=$(( removed + 1 ))
+    done < <(printf '%s\n' "${survivors[@]}" | sort -n -k1,1)
+  fi
+}
+
+usage_summary_raw=""
+load_usage_summary() {
+  local display="${CLAUDEX_USAGE_DISPLAY:-on}"
+  local helper="${CLAUDEX_USAGE_LIMIT_BIN:-$config_dir/usage-limit}"
+  local cache_dir="$config_dir/usage-cache"
+  local summary_file="$cache_dir/summary"
+  local last_attempt_file="$cache_dir/last-attempt"
+  local last_success_file="$cache_dir/last-success"
+  local refresh_seconds="${CLAUDEX_USAGE_REFRESH_SECONDS:-300}"
+  local max_stale_seconds="${CLAUDEX_USAGE_MAX_STALE_SECONDS:-86400}"
+  local last_attempt=0 last_success=0
+
+  [[ "$display" != off && -x "$helper" ]] || return 0
+  if [[ ! "$refresh_seconds" =~ ^[0-9]+$ ]] || (( refresh_seconds < 60 || refresh_seconds > 3600 )); then
+    refresh_seconds=300
+  fi
+  if [[ ! "$max_stale_seconds" =~ ^[0-9]+$ ]] || (( max_stale_seconds < refresh_seconds || max_stale_seconds > 604800 )); then
+    max_stale_seconds=86400
+  fi
+  if [[ -r "$last_attempt_file" ]]; then
+    last_attempt=""
+    { IFS= read -r last_attempt < "$last_attempt_file"; } 2>/dev/null || [[ -n "$last_attempt" ]] || last_attempt=0
+  fi
+  if [[ ! "$last_attempt" =~ ^[0-9]+$ ]]; then last_attempt=0; fi
+
+  if (( statusline_now - last_attempt >= refresh_seconds )); then
+    if [[ -d "$cache_dir" ]] || mkdir -p "$cache_dir" 2>/dev/null; then
+      chmod 700 "$cache_dir" 2>/dev/null || true
+      if (
+        umask 077
+        tmp_attempt=$(mktemp "$cache_dir/.last-attempt.XXXXXX" 2>/dev/null || true)
+        [[ -n "$tmp_attempt" ]] && printf '%s\n' "$statusline_now" > "$tmp_attempt" && mv -f "$tmp_attempt" "$last_attempt_file"
+      ) 2>/dev/null; then
+        chmod 600 "$last_attempt_file" 2>/dev/null || true
+        # The helper owns the complete generation-safe refresh lock protocol.
+        # Starting an occasional losing helper is cheaper and safer than duplicating
+        # lock mutation in the frequently invoked status-line process.
+        nohup env \
+            -u CLAUDEX_PROXY_TOKEN -u CLAUDEX_PROXY_URL -u CLAUDEX_PROXY_CONFIG -u CLAUDEX_PROXY_BIN \
+            -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_BASE_URL -u CLAUDE_CODE_USE_BEDROCK \
+            -u CLAUDE_CODE_USE_VERTEX -u CLAUDE_CODE_USE_FOUNDRY \
+            -u ANTHROPIC_BEDROCK_BASE_URL -u ANTHROPIC_BEDROCK_MANTLE_BASE_URL \
+            -u ANTHROPIC_VERTEX_BASE_URL -u ANTHROPIC_VERTEX_PROJECT_ID \
+            -u ANTHROPIC_FOUNDRY_BASE_URL -u ANTHROPIC_FOUNDRY_RESOURCE -u ANTHROPIC_FOUNDRY_API_KEY \
+            -u ANTHROPIC_API_KEY -u CLAUDE_CODE_OAUTH_TOKEN -u ANTHROPIC_CUSTOM_HEADERS \
+            -u ANTHROPIC_MODEL -u ANTHROPIC_SMALL_FAST_MODEL -u ANTHROPIC_SMALL_FAST_MODEL_AWS_REGION \
+            -u ANTHROPIC_CUSTOM_MODEL_OPTION -u ANTHROPIC_CUSTOM_MODEL_OPTION_NAME \
+            -u ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION \
+            "$helper" --refresh-cache >/dev/null 2>&1 </dev/null &
+      fi
+    fi
+  fi
+
+  if [[ -r "$last_success_file" ]]; then
+    last_success=""
+    { IFS= read -r last_success < "$last_success_file"; } 2>/dev/null || [[ -n "$last_success" ]] || last_success=0
+  fi
+  [[ "$last_success" =~ ^[0-9]+$ ]] || last_success=0
+  if (( last_success > 0 && last_success <= statusline_now && statusline_now - last_success <= max_stale_seconds )) && [[ -r "$summary_file" ]]; then
+    usage_summary_raw=""
+    { IFS= read -r usage_summary_raw < "$summary_file"; } 2>/dev/null || [[ -n "$usage_summary_raw" ]] || usage_summary_raw=""
+  fi
+}
+
+load_usage_summary
+
+env_effort="${CLAUDE_CODE_EFFORT_LEVEL:-${CLAUDE_EFFORT:-}}"
+settings_path="$config_dir/settings.json"
+settings_raw=""
+if [[ -r "$settings_path" ]] && { [[ -z "${CLAUDEX_SESSION_MODE:-}" && -z "$env_effort" ]] || [[ -z "${CLAUDEX_MODEL_MODE:-}" ]]; }; then
+  settings_raw=$(<"$settings_path") 2>/dev/null || settings_raw=""
+fi
+
+# Parse stdin JSON, optional settings.json, and sanitize all terminal-facing
+# fields in a single jq invocation. Model and effort fields keep only the safe
+# prefix before the first control/bidi character; usage_summary strips terminal
+# protocols before ordinary controls while preserving normal Unicode text.
+parsed=$(jq -sRjr \
+  --arg settings_raw "$settings_raw" \
+  --arg usage_raw "$usage_summary_raw" \
+  --arg env_effort "$env_effort" \
+  --arg session_mode "${CLAUDEX_SESSION_MODE:-}" \
+  --arg model_mode "${CLAUDEX_MODEL_MODE:-}" \
+  --arg launch_saved "${CLAUDEX_LAUNCH_SAVED_MODEL-}" \
+  --arg launch_known "${CLAUDEX_LAUNCH_SAVED_MODEL+1}" '
+  def safe_label:
+    sub("[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069].*$"; "");
+  def safe_text:
     gsub("(?:\u001b\\]|\u009d)[^\u0007\u001b\u009c]*(?:\u0007|\u001b\\\\|\u009c)?"; "") |
     gsub("(?:\u001b\\[|\u009b)[0-?]*[ -/]*[@-~]"; "") |
     gsub("(?:\u001b[P_^X]|[\u0090\u0098\u009e\u009f])[^\u001b\u009c]*(?:\u001b\\\\|\u009c)?"; "") |
     gsub("\u001b."; "") |
-    gsub("[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]"; "")
-  ' 2>/dev/null || printf ''
-}
+    gsub("[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]"; "");
+  def as_str: if type == "string" then . else "" end;
 
-sanitize_terminal_label() {
-  # Model and effort fields are semantic labels, not free-form terminal text.
-  # Retain only the safe prefix before the first control or bidi formatter so
-  # visible text placed after a stripped protocol cannot join, replace, or
-  # otherwise spoof the label. Styling is added by this script after this
-  # boundary; no input-owned terminal sequence is preserved.
-  printf '%s' "$1" | jq -Rjr '
-    sub("[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069].*$"; "")
-  ' 2>/dev/null || printf ''
-}
+  ((try fromjson catch {}) | if type == "object" then . else {} end) as $in |
+  ((try ($settings_raw | fromjson) catch {}) | if type == "object" then . else {} end) as $settings |
+  (($in.model | if type == "object" then . else {} end)) as $m |
+  (($in.effort | if type == "object" then . else {} end)) as $e |
+  (($in.context_window | if type == "object" then . else {} end)) as $cw |
 
-statusline_file_mtime() {
-  # GNU stat first; see lock_age_seconds in claudex.
-  stat -c '%Y' -- "$1" 2>/dev/null || stat -f '%m' "$1" 2>/dev/null
-}
+  ($m.id | as_str | safe_label) as $model_id |
+  ($m.display_name | as_str | safe_label) as $display_name |
+  (if ($session_mode | length) > 0 then $session_mode
+   elif ($e.level | as_str | length) > 0 then $e.level
+   elif ($env_effort | length) > 0 then $env_effort
+   elif ($settings.effortLevel | as_str | length) > 0 then $settings.effortLevel
+   else "" end | safe_label | if length > 0 then . else "adaptive" end) as $effort |
+  (if ($cw.used_percentage | type) == "number" then ($cw.used_percentage | floor | tostring) else "" end) as $ctx_pct |
+  (if ($in.session_id | type) == "string" and ($in.session_id | test("^[A-Za-z0-9._-]+$")) then $in.session_id else "" end) as $sid |
+  ($cw.current_usage
+    | if type == "object" then
+        [.input_tokens, .cache_creation_input_tokens, .cache_read_input_tokens]
+        | map(select(type == "number" and . >= 0)) | (add // 0) | floor
+      else 0 end
+    | tostring) as $cur_tokens |
+  (if ($cw.context_window_size | type) == "number" then ($cw.context_window_size | floor | tostring) else "0" end) as $win_size |
+  (if ($in.columns | type) == "number" then ($in.columns | floor | tostring)
+   elif ($in.columns | type) == "string" and ($in.columns | test("^[0-9]+$")) then $in.columns
+   else "0" end) as $cols |
+  ($usage_raw | safe_text) as $usage |
+  (if ($model_mode | length) > 0 then $model_mode
+   elif $settings.model == "opusplan" and ($launch_known != "1" or $launch_saved != "opusplan") then "solplan"
+   else "" end) as $sel_mode |
+  [$model_id, $display_name, $effort, $ctx_pct, $sid, $cur_tokens, $win_size, $cols, $usage, $sel_mode]
+  | join("\u001f")
+' 2>/dev/null) || parsed=$'\x1f\x1fadaptive\x1f\x1f\x1f0\x1f0\x1f0\x1f\x1f'
 
-prune_statusline_cache() {
-  local cache_dir="$1" protected_file="${2:-}" now cutoff file name mtime oldest oldest_mtime count
-  local -a files
-  [[ -d "$cache_dir" ]] || return 0
-  now=$(date +%s)
-  cutoff=$(( now - 604800 ))
-  files=()
-  while IFS= read -r -d '' file; do
-    name=${file##*/}
-    [[ "$name" =~ ^[A-Za-z0-9._-]+$ && "$name" != .context.tmp.* ]] || continue
-    mtime=$(statusline_file_mtime "$file" 2>/dev/null || printf 0)
-    if [[ "$mtime" =~ ^[0-9]+$ ]] && (( mtime < cutoff )); then
-      rm -f "$file"
-    else
-      files+=("$file")
-    fi
-  done < <(find "$cache_dir" -maxdepth 1 -type f -print0 2>/dev/null)
-
-  count=${#files[@]}
-  while (( count > 128 )); do
-    oldest=""
-    oldest_mtime=$now
-    for file in "${files[@]}"; do
-      [[ -f "$file" && "$file" != "$protected_file" ]] || continue
-      mtime=$(statusline_file_mtime "$file" 2>/dev/null || printf 0)
-      if [[ "$mtime" =~ ^[0-9]+$ ]] && (( mtime <= oldest_mtime )); then
-        oldest="$file"
-        oldest_mtime=$mtime
-      fi
-    done
-    [[ -n "$oldest" ]] || break
-    rm -f "$oldest"
-    count=$(( count - 1 ))
-  done
-}
+IFS=$'\x1f' read -r model_id display_name effort context_percent session_id current_context_tokens context_window_size input_columns usage_summary selected_model_mode <<< "$parsed"
+readonly effort="${effort:-adaptive}"
 
 stabilize_context_percent() {
   local candidate="$context_percent"
-  local config_dir="${CLAUDE_CONFIG_DIR:-$HOME/.config/claudex}"
-  local cache_dir cache_file cached tmp_file computed
+  local cache_dir cache_file cached="" cache_existed=0 computed
 
   # A zero/null payload is transient before the first response and briefly
   # after compaction. When the current request usage is known, calculate the
@@ -111,28 +226,40 @@ stabilize_context_percent() {
     fi
   fi
 
-  if [[ "${CLAUDEX_NO_SESSION_PERSISTENCE:-0}" != 1 && "$session_id" =~ ^[A-Za-z0-9._-]+$ ]]; then
+  if [[ "${CLAUDEX_NO_SESSION_PERSISTENCE:-0}" != 1 && -n "$session_id" ]]; then
     cache_dir="$config_dir/statusline-cache"
     cache_file="$cache_dir/$session_id"
+    if [[ -r "$cache_file" ]]; then
+      cache_existed=1
+      cached=""
+      { IFS= read -r cached < "$cache_file"; } 2>/dev/null || [[ -n "$cached" ]] || cached=""
+    fi
     if [[ -n "$candidate" ]]; then
-      if mkdir -p "$cache_dir" 2>/dev/null; then
-        chmod 700 "$cache_dir" 2>/dev/null || true
-        tmp_file=$(mktemp "$cache_dir/.context.tmp.XXXXXX" 2>/dev/null || true)
-        if [[ -n "$tmp_file" ]]; then
-          umask 077
-          if printf '%s\n' "$candidate" > "$tmp_file" && mv -f "$tmp_file" "$cache_file"; then
-            chmod 600 "$cache_file" 2>/dev/null || true
-            prune_statusline_cache "$cache_dir" "$cache_file"
-          else
-            rm -f "$tmp_file"
+      if [[ "$cached" != "$candidate" ]]; then
+        if [[ -d "$cache_dir" ]] || mkdir -p "$cache_dir" 2>/dev/null; then
+          if (( cache_existed == 0 )); then
+            chmod 700 "$cache_dir" 2>/dev/null || true
+          fi
+          if (
+            umask 077
+            tmp_file=$(mktemp "$cache_dir/.context.tmp.XXXXXX" 2>/dev/null || true)
+            if [[ -n "$tmp_file" ]]; then
+              if printf '%s\n' "$candidate" > "$tmp_file" && mv -f "$tmp_file" "$cache_file"; then
+                chmod 600 "$cache_file" 2>/dev/null || true
+                exit 0
+              fi
+              rm -f "$tmp_file"
+            fi
+            exit 1
+          ) 2>/dev/null; then
+            if (( cache_existed == 0 )); then
+              prune_statusline_cache "$cache_dir" "$cache_file"
+            fi
           fi
         fi
       fi
-    elif [[ -r "$cache_file" ]]; then
-      { IFS= read -r cached < "$cache_file"; } 2>/dev/null || cached=""
-      if [[ "$cached" =~ ^([1-9][0-9]{0,2}|<1)$ ]]; then
-        candidate="$cached"
-      fi
+    elif [[ "$cached" =~ ^([1-9][0-9]{0,2}|<1)$ ]]; then
+      candidate="$cached"
     fi
   fi
 
@@ -140,78 +267,6 @@ stabilize_context_percent() {
 }
 
 stabilize_context_percent
-
-usage_summary=""
-load_usage_summary() {
-  local display="${CLAUDEX_USAGE_DISPLAY:-on}"
-  local config_dir="${CLAUDE_CONFIG_DIR:-$HOME/.config/claudex}"
-  local helper="${CLAUDEX_USAGE_LIMIT_BIN:-$config_dir/usage-limit}"
-  local cache_dir="$config_dir/usage-cache"
-  local summary_file="$cache_dir/summary"
-  local last_attempt_file="$cache_dir/last-attempt"
-  local last_success_file="$cache_dir/last-success"
-  local refresh_seconds="${CLAUDEX_USAGE_REFRESH_SECONDS:-300}"
-  local max_stale_seconds="${CLAUDEX_USAGE_MAX_STALE_SECONDS:-86400}"
-  local now last_attempt=0 last_success=0
-
-  [[ "$display" != off && -x "$helper" ]] || return 0
-  if [[ ! "$refresh_seconds" =~ ^[0-9]+$ ]] || (( refresh_seconds < 60 || refresh_seconds > 3600 )); then
-    refresh_seconds=300
-  fi
-  if [[ ! "$max_stale_seconds" =~ ^[0-9]+$ ]] || (( max_stale_seconds < refresh_seconds || max_stale_seconds > 604800 )); then
-    max_stale_seconds=86400
-  fi
-  now=$(date +%s)
-  if [[ -r "$last_attempt_file" ]]; then { IFS= read -r last_attempt < "$last_attempt_file"; } 2>/dev/null || last_attempt=0; fi
-  if [[ ! "$last_attempt" =~ ^[0-9]+$ ]]; then last_attempt=0; fi
-
-  if (( now - last_attempt >= refresh_seconds )); then
-    mkdir -p "$cache_dir" 2>/dev/null || true
-    chmod 700 "$cache_dir" 2>/dev/null || true
-    (umask 077; printf '%s\n' "$now" > "$last_attempt_file") 2>/dev/null || return 0
-    chmod 600 "$last_attempt_file" 2>/dev/null || true
-    # The helper owns the complete generation-safe refresh lock protocol.
-    # Starting an occasional losing helper is cheaper and safer than duplicating
-    # lock mutation in the frequently invoked status-line process.
-    nohup env \
-        -u CLAUDEX_PROXY_TOKEN -u CLAUDEX_PROXY_URL -u CLAUDEX_PROXY_CONFIG -u CLAUDEX_PROXY_BIN \
-        -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_BASE_URL -u CLAUDE_CODE_USE_BEDROCK \
-        -u CLAUDE_CODE_USE_VERTEX -u CLAUDE_CODE_USE_FOUNDRY \
-        -u ANTHROPIC_BEDROCK_BASE_URL -u ANTHROPIC_BEDROCK_MANTLE_BASE_URL \
-        -u ANTHROPIC_VERTEX_BASE_URL -u ANTHROPIC_VERTEX_PROJECT_ID \
-        -u ANTHROPIC_FOUNDRY_BASE_URL -u ANTHROPIC_FOUNDRY_RESOURCE -u ANTHROPIC_FOUNDRY_API_KEY \
-        -u ANTHROPIC_API_KEY -u CLAUDE_CODE_OAUTH_TOKEN -u ANTHROPIC_CUSTOM_HEADERS \
-        -u ANTHROPIC_MODEL -u ANTHROPIC_SMALL_FAST_MODEL -u ANTHROPIC_SMALL_FAST_MODEL_AWS_REGION \
-        -u ANTHROPIC_CUSTOM_MODEL_OPTION -u ANTHROPIC_CUSTOM_MODEL_OPTION_NAME \
-        -u ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION \
-        "$helper" --refresh-cache >/dev/null 2>&1 </dev/null &
-  fi
-
-  if [[ -r "$last_success_file" ]]; then { IFS= read -r last_success < "$last_success_file"; } 2>/dev/null || last_success=0; fi
-  [[ "$last_success" =~ ^[0-9]+$ ]] || last_success=0
-  if (( now - last_success <= max_stale_seconds )) && [[ -r "$summary_file" ]]; then
-    { IFS= read -r usage_summary < "$summary_file"; } 2>/dev/null || usage_summary=""
-  fi
-}
-
-load_usage_summary
-
-model_id=$(sanitize_terminal_label "$model_id")
-display_name=$(sanitize_terminal_label "$display_name")
-usage_summary=$(sanitize_terminal_text "$usage_summary")
-
-if [[ -z "$effort" ]]; then
-  effort="${CLAUDE_CODE_EFFORT_LEVEL:-${CLAUDE_EFFORT:-}}"
-fi
-if [[ -z "$effort" && -r "${CLAUDE_CONFIG_DIR:-$HOME/.config/claudex}/settings.json" ]]; then
-  effort=$(jq -r '.effortLevel // empty' \
-    "${CLAUDE_CONFIG_DIR:-$HOME/.config/claudex}/settings.json" 2>/dev/null) || effort=""
-fi
-if [[ -n "${CLAUDEX_SESSION_MODE:-}" ]]; then
-  effort="$CLAUDEX_SESSION_MODE"
-fi
-effort=$(sanitize_terminal_label "$effort")
-readonly effort="${effort:-adaptive}"
 
 case "$model_id" in
   gpt-6.3-astra) model_name="GPT-6.3 Astra" ;;
@@ -233,20 +288,11 @@ case "$model_id" in
     esac
     ;;
 esac
-selected_model_mode="${CLAUDEX_MODEL_MODE:-}"
-if [[ -z "$selected_model_mode" && -r "${CLAUDE_CONFIG_DIR:-$HOME/.config/claudex}/settings.json" ]]; then
-  # A /model choice saved by an earlier session does not describe this one:
-  # the launcher passes --model. Only a change made during this session counts.
-  selected_model_mode=$(jq -r --arg launch "${CLAUDEX_LAUNCH_SAVED_MODEL-}" --arg known "${CLAUDEX_LAUNCH_SAVED_MODEL+1}" \
-    'if .model == "opusplan" and ($known != "1" or $launch != "opusplan") then "solplan" else "" end' \
-    "${CLAUDE_CONFIG_DIR:-$HOME/.config/claudex}/settings.json" 2>/dev/null) || selected_model_mode=""
-fi
 # The plan route alternates between Astra and Sol. After a mid-session /model
 # switch to another model, show that model instead of a stale plan label.
 if [[ "$selected_model_mode" == solplan && ( "$model_name" == "GPT-6.3 Astra" || "$model_name" == "GPT-6.2 Sol" ) ]]; then
   model_name="GPT-6.3 Astraplan"
 fi
-model_name=$(sanitize_terminal_label "$model_name")
 
 statusline_columns="${CLAUDEX_STATUSLINE_COLUMNS:-}"
 if [[ ! "$statusline_columns" =~ ^[1-9][0-9]*$ ]] && [[ "$input_columns" =~ ^[1-9][0-9]*$ ]]; then
@@ -283,53 +329,44 @@ if [[ -n "$usage_summary" ]]; then
   full_ansi+=" · $usage_summary"
 fi
 
-rendered_plain="$full_plain"
 rendered_ansi="$full_ansi"
-context_plain=""
-context_ansi=""
-if [[ -n "$context_percent" ]]; then
-  context_plain="$mandatory_plain · ${context_percent}% context"
-  context_ansi="$mandatory_ansi · ${context_percent}% context"
-fi
-# Bash counts UTF-8 bytes in a plain C locale but characters in UTF-8 locales.
-# Choose the layout with jq's locale-independent Unicode length so Linux and
-# macOS render the same status for the same declared terminal width.
-layout=$(jq -nr --arg full "$full_plain" --arg core "$core_plain" \
-  --arg context "$context_plain" --arg mandatory "$mandatory_plain" \
-  --argjson columns "$statusline_columns" '
-    if $columns == 0 or ($full | length) <= $columns then "full"
-    elif ($core | length) <= $columns then "core"
-    elif ($context | length) > 0 and ($context | length) <= $columns then "context"
-    elif ($mandatory | length) <= $columns then "mandatory"
-    else "short"
-    end
-  ')
-case "$layout" in
-  full) ;;
-  core) rendered_plain="$core_plain"; rendered_ansi="$core_ansi" ;;
-  context) rendered_plain="$context_plain"; rendered_ansi="$context_ansi" ;;
-  mandatory) rendered_plain="$mandatory_plain"; rendered_ansi="$mandatory_ansi" ;;
-  short)
-  prefix_plain="$brand_plain · "
-  short_layout=$(jq -nrj --arg brand "$brand_plain" --arg prefix "$prefix_plain" \
-    --arg model "$model_name" --argjson columns "$statusline_columns" '
-      ($columns - ($prefix | length)) as $available
-      | if $available >= 2 then
-          "model\u001f" + $model[0:($available - 1)] + "…"
-        else
-          "brand\u001f" + $brand[0:$columns]
-        end
-    ')
-  IFS=$'\x1f' read -r short_kind shortened_text <<< "$short_layout"
-  if [[ "$short_kind" == model ]]; then
-    shortened_model="$shortened_text"
-    rendered_plain="$prefix_plain$shortened_model"
-    rendered_ansi="$brand_ansi · "$'\033[1m'"$shortened_model"$'\033[0m'
-  else
-    rendered_plain="$shortened_text"
-    rendered_ansi=$'\033[38;5;81m'"$rendered_plain"$'\033[0m'
+if (( statusline_columns > 0 )); then
+  context_plain=""
+  context_ansi=""
+  if [[ -n "$context_percent" ]]; then
+    context_plain="$mandatory_plain · ${context_percent}% context"
+    context_ansi="$mandatory_ansi · ${context_percent}% context"
   fi
-  ;;
-esac
+  prefix_plain="$brand_plain · "
+  # Bash counts UTF-8 bytes in a plain C locale but characters in UTF-8 locales.
+  # Choose the layout and any narrow truncation in one jq pass so Linux and
+  # macOS render the same status for the same declared terminal width.
+  layout_result=$(jq -nrj --arg full "$full_plain" --arg core "$core_plain" \
+    --arg context "$context_plain" --arg mandatory "$mandatory_plain" \
+    --arg brand "$brand_plain" --arg prefix "$prefix_plain" --arg model "$model_name" \
+    --argjson columns "$statusline_columns" '
+      if ($full | length) <= $columns then "full\u001f"
+      elif ($core | length) <= $columns then "core\u001f"
+      elif ($context | length) > 0 and ($context | length) <= $columns then "context\u001f"
+      elif ($mandatory | length) <= $columns then "mandatory\u001f"
+      else
+        ($columns - ($prefix | length)) as $available
+        | if $available >= 2 then
+            "short_model\u001f" + $model[0:($available - 1)] + "…"
+          else
+            "short_brand\u001f" + $brand[0:$columns]
+          end
+      end
+    ')
+  IFS=$'\x1f' read -r layout shortened_text <<< "$layout_result"
+  case "$layout" in
+    full) ;;
+    core) rendered_ansi="$core_ansi" ;;
+    context) rendered_ansi="$context_ansi" ;;
+    mandatory) rendered_ansi="$mandatory_ansi" ;;
+    short_model) rendered_ansi="$brand_ansi · "$'\033[1m'"$shortened_text"$'\033[0m' ;;
+    short_brand) rendered_ansi=$'\033[38;5;81m'"$shortened_text"$'\033[0m' ;;
+  esac
+fi
 
 printf '%s\n' "$rendered_ansi"
