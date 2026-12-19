@@ -19,10 +19,12 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
 $ProgressPreference = 'SilentlyContinue'
 
-if ($PSVersionTable.PSVersion.Major -lt 6 -and $env:PSModulePath) {
+$ps7ModulePattern = '(?:^|[\\/])(?:Documents|Program Files(?: \(x86\))?)[\\/]PowerShell(?:[\\/][^\\/;]+)?[\\/]Modules(?:[\\/]|$)|(?:^|[\\/])PowerShell[\\/][6-9][^\\/;]*[\\/]Modules(?:[\\/]|$)|[\\/]Microsoft\.PowerShell(?:Preview)?_\d'
+if ($PSVersionTable.PSVersion.Major -lt 6 -and $env:PSModulePath -and
+    [regex]::IsMatch($env:PSModulePath, $ps7ModulePattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant)) {
     $env:PSModulePath = (@($env:PSModulePath -split ';' | Where-Object {
         $entry = $_.Trim()
-        $entry -and -not [regex]::IsMatch($entry, '(?:^|[\\/])(?:Documents|Program Files(?: \(x86\))?)[\\/]PowerShell(?:[\\/][^\\/;]+)?[\\/]Modules(?:[\\/]|$)|(?:^|[\\/])PowerShell[\\/][6-9][^\\/;]*[\\/]Modules(?:[\\/]|$)|[\\/]Microsoft\.PowerShell(?:Preview)?_\d', [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant)
+        $entry -and -not [regex]::IsMatch($entry, $ps7ModulePattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant)
     }) -join ';')
 }
 

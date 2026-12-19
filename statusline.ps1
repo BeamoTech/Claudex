@@ -1,10 +1,14 @@
 $ErrorActionPreference = 'SilentlyContinue'
 # Strip inherited PowerShell 7/Preview module paths under Windows PowerShell 5.1
-# so built in modules do not collide with PowerShell 7 extended type data.
-if ($PSVersionTable.PSVersion.Major -lt 6 -and $env:PSModulePath) {
+# so built in modules do not collide with PowerShell 7 extended type data. Only
+# rewrite PSModulePath when a PowerShell 7 entry is actually present so we do
+# not trigger unnecessary ModuleAnalysisCache invalidation.
+$ps7ModulePattern = '(?:^|[\\/])(?:Documents|Program Files(?: \(x86\))?)[\\/]PowerShell(?:[\\/][^\\/;]+)?[\\/]Modules(?:[\\/]|$)|(?:^|[\\/])PowerShell[\\/][6-9][^\\/;]*[\\/]Modules(?:[\\/]|$)|[\\/]Microsoft\.PowerShell(?:Preview)?_\d'
+if ($PSVersionTable.PSVersion.Major -lt 6 -and $env:PSModulePath -and
+    [regex]::IsMatch($env:PSModulePath, $ps7ModulePattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant)) {
     $env:PSModulePath = (@($env:PSModulePath -split ';' | Where-Object {
         $entry = $_.Trim()
-        $entry -and -not [regex]::IsMatch($entry, '(?:^|[\\/])(?:Documents|Program Files(?: \(x86\))?)[\\/]PowerShell(?:[\\/][^\\/;]+)?[\\/]Modules(?:[\\/]|$)|(?:^|[\\/])PowerShell[\\/][6-9][^\\/;]*[\\/]Modules(?:[\\/]|$)|[\\/]Microsoft\.PowerShell(?:Preview)?_\d', [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant)
+        $entry -and -not [regex]::IsMatch($entry, $ps7ModulePattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant)
     }) -join ';')
 }
 $utf8 = New-Object Text.UTF8Encoding($false)
@@ -17,7 +21,15 @@ if ([string]::IsNullOrWhiteSpace($raw)) {
     if ($pipelineInput.Count -gt 0) { $raw = ($pipelineInput -join "`n").TrimStart([char]0xFEFF) }
 }
 $data = $null
-try { $data = $raw | ConvertFrom-Json } catch { $data = $null }
+if (-not [string]::IsNullOrWhiteSpace($raw)) {
+    try { $data = $raw | ConvertFrom-Json } catch { $data = $null }
+    if ($null -eq $data) {
+        try {
+            Import-Module Microsoft.PowerShell.Utility -ErrorAction SilentlyContinue
+            $data = $raw | ConvertFrom-Json
+        } catch { $data = $null }
+    }
+}
 
 $configDir = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $env:USERPROFILE '.config\claudex' }
 $modelId = ''
