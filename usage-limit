@@ -72,11 +72,42 @@ read_usage_generation() {
   printf '%s\n' "$generation"
 }
 
+usage_stat_flavor=""
+usage_date_flavor=""
+
+write_atomic_text() {
+  local target="$1" content="$2" parent temporary
+  parent="${target%/*}"
+  [[ "$parent" != "$target" ]] || parent="."
+  mkdir -p "$parent" 2>/dev/null || return 1
+  temporary=$(mktemp "$parent/.tmp.XXXXXX") || return 1
+  if ! (umask 077; printf '%s\n' "$content" > "$temporary"); then
+    rm -f "$temporary"
+    return 1
+  fi
+  chmod 600 "$temporary" 2>/dev/null || true
+  if ! mv -f "$temporary" "$target"; then
+    rm -f "$temporary"
+    return 1
+  fi
+}
+
 process_start_identity() {
-  local pid="$1" started checksum
+  local pid="$1" started checksum stat_line=""
   if [[ "${CLAUDEX_TEST_MODE:-0}" == 1 && -n "${CLAUDEX_TEST_REFRESH_PROCESS_IDENTITY:-}" ]]; then
     printf '%s\n' "$CLAUDEX_TEST_REFRESH_PROCESS_IDENTITY"
     return 0
+  fi
+  if [[ -r "/proc/$pid/stat" ]]; then
+    IFS= read -r stat_line < "/proc/$pid/stat" || stat_line=""
+    stat_line="${stat_line##*) }"
+    if [[ -n "$stat_line" ]]; then
+      set -- $stat_line
+      if (( $# >= 20 )) && [[ "${20}" =~ ^[0-9]+$ ]]; then
+        printf 'proc:%s\n' "${20}"
+        return 0
+      fi
+    fi
   fi
   # A fixed C locale and UTC keep one process's identity stable across
   # sessions with different locales or time zones.
@@ -89,8 +120,19 @@ process_start_identity() {
 refresh_lock_age_seconds() {
   local path="${1:-$refresh_lock}" now mtime=0
   now=$(date +%s)
-  # GNU stat first: its -f mode reads a BSD format operand as another path.
-  mtime=$(stat -c '%Y' -- "$path" 2>/dev/null) || mtime=$(stat -f '%m' "$path" 2>/dev/null) || mtime=0
+  if [[ "${usage_stat_flavor:-}" == gnu ]]; then
+    mtime=$(stat -c '%Y' -- "$path" 2>/dev/null) || mtime=0
+  elif [[ "${usage_stat_flavor:-}" == bsd ]]; then
+    mtime=$(stat -f '%m' "$path" 2>/dev/null) || mtime=0
+  else
+    if mtime=$(stat -c '%Y' -- "$path" 2>/dev/null); then
+      usage_stat_flavor="gnu"
+    elif mtime=$(stat -f '%m' "$path" 2>/dev/null); then
+      usage_stat_flavor="bsd"
+    else
+      mtime=0
+    fi
+  fi
   if [[ "$now" =~ ^[0-9]+$ && "$mtime" =~ ^[0-9]+$ ]] && (( now >= mtime )); then
     printf '%s\n' "$(( now - mtime ))"
   else
@@ -134,10 +176,18 @@ refresh_lock_barrier_exists() {
 
 refresh_lock_directory_identity() {
   local directory="${1:-$refresh_lock}" identity=""
-  if stat -c '%d:%i' -- "$directory" >/dev/null 2>&1; then
-    identity=$(stat -c '%d:%i' -- "$directory" 2>/dev/null || true)
+  if [[ "${usage_stat_flavor:-}" == gnu ]]; then
+    identity=$(stat -c '%d:%i' -- "$directory" 2>/dev/null) || return 1
+  elif [[ "${usage_stat_flavor:-}" == bsd ]]; then
+    identity=$(stat -f '%d:%i' "$directory" 2>/dev/null) || return 1
   else
-    identity=$(stat -f '%d:%i' "$directory" 2>/dev/null || true)
+    if identity=$(stat -c '%d:%i' -- "$directory" 2>/dev/null); then
+      usage_stat_flavor="gnu"
+    elif identity=$(stat -f '%d:%i' "$directory" 2>/dev/null); then
+      usage_stat_flavor="bsd"
+    else
+      return 1
+    fi
   fi
   [[ "$identity" =~ ^[0-9]+:[0-9]+$ ]] || return 1
   printf '%s\n' "$identity"
@@ -209,6 +259,7 @@ restore_refresh_lock_barrier() {
 
 recover_refresh_lock_barriers() {
   local barrier age nonce legacy_record legacy_seconds=$(( timeout_seconds * 3 + 10 ))
+  (( legacy_seconds >= 30 )) || legacy_seconds=30
   for barrier in "$refresh_lock".quarantine.*; do
     [[ -d "$barrier" ]] || continue
     nonce=$(read_refresh_lock_field "$barrier/owner-pid" nonce)
@@ -318,8 +369,9 @@ remove_legacy_refresh_lock() {
 }
 
 inspect_contended_refresh_lock() {
-  local acquisition_started="$1" age observed_nonce legacy_record
+  local acquisition_started="$1" age observed_nonce legacy_record observed_generation
   local legacy_seconds=$(( timeout_seconds * 3 + 10 )) elapsed=$(( SECONDS - acquisition_started ))
+  (( legacy_seconds >= 30 )) || legacy_seconds=30
   (( elapsed >= 0 )) || elapsed=0
   refresh_lock_contention_state="contended"
   if [[ "${CLAUDEX_TEST_MODE:-0}" == 1 && -n "${CLAUDEX_TEST_REFRESH_LOCK_CONTENDED_READY_FILE:-}" ]]; then
@@ -328,20 +380,23 @@ inspect_contended_refresh_lock() {
   age=$(refresh_lock_age_seconds)
   observed_nonce=$(read_refresh_lock_field "$refresh_owner_file" nonce)
   if [[ -n "$observed_nonce" ]]; then
-    if ! refresh_owner_is_current "$refresh_owner_file" && (( age >= 2 )); then remove_owned_refresh_generation "$observed_nonce" || true; fi
-  elif [[ -n "$(read_refresh_generation_nonce)" && "$age" -ge 2 ]]; then
-    remove_owned_refresh_generation "$(read_refresh_generation_nonce)" || true
+    if (( age >= 2 )) && ! refresh_owner_is_current "$refresh_owner_file"; then remove_owned_refresh_generation "$observed_nonce" || true; fi
   else
-    legacy_record=$(read_legacy_refresh_owner)
-    if [[ -n "$legacy_record" ]] && ! legacy_refresh_owner_is_current "$legacy_record" && (( age >= 2 )); then
-      remove_legacy_refresh_lock "$legacy_record" || true
-    # The contender's own wait must not age a directory that was still inside
-    # its publication grace when this acquisition began.
-    elif [[ -z "$legacy_record" ]]; then
-      if (( age >= legacy_seconds + elapsed )); then
+    observed_generation=$(read_refresh_generation_nonce)
+    if [[ -n "$observed_generation" && "$age" -ge 2 ]]; then
+      remove_owned_refresh_generation "$observed_generation" || true
+    else
+      legacy_record=$(read_legacy_refresh_owner)
+      if [[ -n "$legacy_record" ]] && (( age >= 2 )) && ! legacy_refresh_owner_is_current "$legacy_record"; then
         remove_legacy_refresh_lock "$legacy_record" || true
-      else
-        refresh_lock_contention_state="fresh-ownerless"
+      # The contender's own wait must not age a directory that was still inside
+      # its publication grace when this acquisition began.
+      elif [[ -z "$legacy_record" ]]; then
+        if (( age >= legacy_seconds + elapsed )); then
+          remove_legacy_refresh_lock "$legacy_record" || true
+        else
+          refresh_lock_contention_state="fresh-ownerless"
+        fi
       fi
     fi
   fi
@@ -805,9 +860,7 @@ select_account() {
     fi
   done < <(ordered_auth_files "$auth_dir")
   [[ -n "$selected" ]] || { fail "no Codex account matched '$selector'. Run: claudex --accounts"; return 1; }
-  umask 077
-  printf '%s\n' "$(basename "$selected")" > "$account_selection_file"
-  chmod 600 "$account_selection_file" 2>/dev/null || true
+  write_atomic_text "$account_selection_file" "$(basename "$selected")" || return 1
   invalidate_usage_cache
   printf 'Selected Codex usage account: %s\n' "$(jq -r '.email // "unknown account"' "$selected")"
 }
@@ -828,7 +881,7 @@ fetch_web_usage() {
   token=$(jq -er '.access_token' "$auth_file") || return 1
   account=$(jq -er '.account_id // empty' "$auth_file") || account=""
   case "$token$account" in
-    *$'\n'*|*$'\r'*|*'"'*) fail 'the Codex credential contains unsupported characters.'; return 1 ;;
+    *$'\n'*|*$'\r'*|*'"'*|*'\\'*) fail 'the Codex credential contains unsupported characters.'; return 1 ;;
   esac
 
   {
@@ -939,22 +992,47 @@ fetch_appserver_usage() {
     fail 'Codex app-server closed during initialization.'
     return 1
   fi
+  # Parse one JSON-RPC response line by id without aborting on non-JSON banners
+  # or a final line truncated at the 1 MiB drain cap.
+  appserver_poll_id() {
+    local expected_id="$1"
+    [[ -s "$output_file" ]] || return 0
+    jq -rR --argjson id "$expected_id" '
+      fromjson? | select(type == "object" and .id == $id)
+      | if (.error != null) or (.result == null) then "ERR"
+        else "OK\t" + (.result | tojson) end
+    ' "$output_file" 2>/dev/null | tail -n 1 || true
+  }
+
+  local poll_line=""
   # One shared budget covers initialization and rate-limit retrieval. This is
   # deliberately not reset after initialize succeeds.
   attempts=$(( timeout_seconds * 20 ))
   while (( attempts > 0 )); do
-    if jq -e 'select(.id == 1 and .result)' "$output_file" >/dev/null 2>&1; then
+    poll_line=$(appserver_poll_id 1)
+    if [[ "$poll_line" == OK$'\t'* ]]; then
       initialized=1
       break
-    fi
-    # A JSON-RPC error (or a response without a result) is final; waiting for
-    # the timeout would only delay the failure, as on Windows.
-    if jq -e 'select(.id == 1 and .result == null)' "$output_file" >/dev/null 2>&1; then
+    elif [[ "$poll_line" == ERR ]]; then
       finish_appserver
       fail 'Codex app-server request 1 failed.'
       return 1
     fi
-    kill -0 "$appserver_pid" 2>/dev/null || break
+    if ! kill -0 "$appserver_pid" 2>/dev/null; then
+      # Allow the async stdout drainer a brief moment to flush the final line.
+      if [[ -n "$appserver_stdout_drain_pid" ]]; then
+        sleep 0.05
+      fi
+      poll_line=$(appserver_poll_id 1)
+      if [[ "$poll_line" == OK$'\t'* ]]; then
+        initialized=1
+      elif [[ "$poll_line" == ERR ]]; then
+        finish_appserver
+        fail 'Codex app-server request 1 failed.'
+        return 1
+      fi
+      break
+    fi
     attempts=$(( attempts - 1 ))
     sleep 0.05
   done
@@ -970,14 +1048,29 @@ fetch_appserver_usage() {
     return 1
   fi
   while (( attempts > 0 )); do
-    response=$(jq -c 'select(.id == 2 and .result) | .result' "$output_file" 2>/dev/null | tail -1)
-    [[ -z "$response" ]] || break
-    if jq -e 'select(.id == 2 and .result == null)' "$output_file" >/dev/null 2>&1; then
+    poll_line=$(appserver_poll_id 2)
+    if [[ "$poll_line" == OK$'\t'* ]]; then
+      response="${poll_line#OK$'\t'}"
+      break
+    elif [[ "$poll_line" == ERR ]]; then
       finish_appserver
       fail 'Codex app-server request 2 failed.'
       return 1
     fi
-    kill -0 "$appserver_pid" 2>/dev/null || break
+    if ! kill -0 "$appserver_pid" 2>/dev/null; then
+      if [[ -n "$appserver_stdout_drain_pid" ]]; then
+        sleep 0.05
+      fi
+      poll_line=$(appserver_poll_id 2)
+      if [[ "$poll_line" == OK$'\t'* ]]; then
+        response="${poll_line#OK$'\t'}"
+      elif [[ "$poll_line" == ERR ]]; then
+        finish_appserver
+        fail 'Codex app-server request 2 failed.'
+        return 1
+      fi
+      break
+    fi
     attempts=$(( attempts - 1 ))
     sleep 0.05
   done
@@ -1030,9 +1123,7 @@ fetch_appserver_usage() {
 
 window_label_short() {
   local seconds="$1"
-  if (( seconds > 0 && seconds % 604800 == 0 )); then
-    printf '%sd' "$(( seconds / 86400 ))"
-  elif (( seconds > 0 && seconds % 86400 == 0 )); then
+  if (( seconds > 0 && seconds % 86400 == 0 )); then
     printf '%sd' "$(( seconds / 86400 ))"
   elif (( seconds > 0 && seconds % 3600 == 0 )); then
     printf '%sh' "$(( seconds / 3600 ))"
@@ -1057,17 +1148,27 @@ window_label_long() {
 }
 
 format_epoch() {
-  local epoch="$1"
-  if date -r "$epoch" '+%b %-d, %-I:%M %p' >/dev/null 2>&1; then
+  local epoch="$1" formatted=""
+  if [[ "$usage_date_flavor" == bsd ]]; then
     date -r "$epoch" '+%b %-d, %-I:%M %p'
+  elif [[ "$usage_date_flavor" == gnu ]]; then
+    date -d "@$epoch" '+%b %-d, %-I:%M %p'
+  elif formatted=$(date -r "$epoch" '+%b %-d, %-I:%M %p' 2>/dev/null); then
+    usage_date_flavor="bsd"
+    printf '%s\n' "$formatted"
   else
+    usage_date_flavor="gnu"
     date -d "@$epoch" '+%b %-d, %-I:%M %p'
   fi
 }
 
 compact_summary() {
-  local name seconds remaining reached label part output="" separator="" any_alert=0
+  local name seconds remaining reached label part output="" separator="" any_alert=0 reached_type_set=0
   while IFS=$'\t' read -r name seconds remaining reached; do
+    if [[ "$name" == "__META__" ]]; then
+      [[ "$seconds" == "true" ]] && reached_type_set=1
+      continue
+    fi
     # "-" marks an unknown percentage; an empty field would collapse into
     # the next tab separated column.
     [[ "$seconds" =~ ^[0-9]+$ && ( "$remaining" == - || "$remaining" =~ ^[0-9]+$ ) ]] || continue
@@ -1090,24 +1191,24 @@ compact_summary() {
       | [remaining, ($limit.limit_reached == true)] as $state
       | select($always or $state[1] or ($alert > 0 and $state[0] != null and $state[0] <= $alert))
       | [$name, (.limit_window_seconds // 0), ($state[0] // "-"), $state[1]] | @tsv;
+    (["__META__", (
+      .rate_limit.limit_reached == true
+      or .code_review_rate_limit.limit_reached == true
+      or any(.additional_rate_limits[]?; .rate_limit.limit_reached == true)
+      or .rate_limit_reached_type != null
+    ), "-", "-"] | @tsv),
     rows("Codex"; .rate_limit; true; $alert),
     rows("Review"; .code_review_rate_limit; false; $alert),
     (.additional_rate_limits[]? | rows((.limit_name // "Additional"); .rate_limit; false; $alert))
   ' --argjson alert "$alert_percent" "$cache_file" 2>/dev/null)
 
   if [[ -n "$output" ]]; then
-    if (( any_alert )); then
+    if (( any_alert || reached_type_set )); then
       printf '⚠ Codex %s\n' "$output"
     else
       printf 'Codex %s\n' "$output"
     fi
-  elif jq -e '
-      .rate_limit.limit_reached == true
-      or .code_review_rate_limit.limit_reached == true
-      or any(.additional_rate_limits[]?; .rate_limit.limit_reached == true)
-      or .rate_limit_reached_type != null
-    ' \
-    "$cache_file" >/dev/null 2>&1; then
+  elif (( reached_type_set )); then
     printf '%s\n' 'Codex limit reached'
   fi
 }
@@ -1285,11 +1386,10 @@ refresh_cache() {
     fail 'the selected Codex usage credential changed during refresh; discarded the obsolete snapshot.'
     return 1
   fi
-  printf '%s\n' "$now" > "$last_success_file" || {
+  write_atomic_text "$last_success_file" "$now" || {
     fail 'cannot record the successful usage refresh.'
     return 1
   }
-  chmod 600 "$last_success_file" 2>/dev/null || true
 }
 
 # A readable name for a Codex PlanType value. Raw values such as
@@ -1317,10 +1417,27 @@ plan_display_name() {
 }
 
 render_detail() {
-  local plan fetched name seconds used reset remaining label reset_text
-  plan=$(jq -r '.plan_type | if type == "string" then . else "" end' "$cache_file")
+  local plan fetched lowest_remaining reset_credits limit_reached source name seconds used reset remaining label reset_text
+  local meta
+  meta=$(jq -r '[
+    (.plan_type | if type == "string" then . else "" end),
+    (.fetched_at // 0 | tostring),
+    ([[.rate_limit.primary_window, .rate_limit.secondary_window,
+      .code_review_rate_limit.primary_window, .code_review_rate_limit.secondary_window,
+      .additional_rate_limits[]?.rate_limit.primary_window,
+      .additional_rate_limits[]?.rate_limit.secondary_window][]?
+      | select(type == "object" and (.used_percent | type) == "number")
+      | (100 - (.used_percent | floor))
+      | if . < 0 then 0 elif . > 100 then 100 else . end] | min // 101 | tostring),
+    (.reset_credits_available // 0 | tostring),
+    (if (.rate_limit.limit_reached == true
+        or .code_review_rate_limit.limit_reached == true
+        or any(.additional_rate_limits[]?; .rate_limit.limit_reached == true)
+        or .rate_limit_reached_type != null) then "1" else "0" end),
+    (.source // "web" | tostring)
+  ] | join("\u001f")' "$cache_file")
+  IFS=$'\x1f' read -r plan fetched lowest_remaining reset_credits limit_reached source <<< "$meta"
   plan=$(plan_display_name "$plan")
-  fetched=$(jq -r '.fetched_at // 0' "$cache_file")
   printf 'Codex usage limits (%s plan)\n' "$plan"
   while IFS=$'\t' read -r name seconds used reset; do
     [[ "$seconds" =~ ^[0-9]+$ ]] || continue
@@ -1349,38 +1466,18 @@ render_detail() {
     (.additional_rate_limits[]? | rows(.limit_name; .rate_limit))
   ' "$cache_file")
 
-  local lowest_remaining source
-  lowest_remaining=$(jq -r '
-    [[.rate_limit.primary_window, .rate_limit.secondary_window,
-      .code_review_rate_limit.primary_window, .code_review_rate_limit.secondary_window,
-      .additional_rate_limits[]?.rate_limit.primary_window,
-      .additional_rate_limits[]?.rate_limit.secondary_window][]?
-      | select(type == "object" and (.used_percent | type) == "number")
-      | (100 - (.used_percent | floor))
-      | if . < 0 then 0 elif . > 100 then 100 else . end] | min // 101
-  ' "$cache_file")
   if (( alert_percent > 0 )) && [[ "$lowest_remaining" =~ ^[0-9]+$ ]] && (( lowest_remaining <= alert_percent )); then
     printf 'Warning: Codex capacity is at or below the configured %s%% alert threshold.\n' "$alert_percent"
   fi
-
-  local reset_credits
-  reset_credits=$(jq -r '.reset_credits_available // 0' "$cache_file")
   if [[ "$reset_credits" =~ ^[0-9]+$ ]] && (( reset_credits > 0 )); then
     printf 'Rate-limit reset credits: %s\n' "$reset_credits"
   fi
-  if jq -e '
-      .rate_limit.limit_reached == true
-      or .code_review_rate_limit.limit_reached == true
-      or any(.additional_rate_limits[]?; .rate_limit.limit_reached == true)
-      or .rate_limit_reached_type != null
-    ' \
-    "$cache_file" >/dev/null 2>&1; then
+  if [[ "$limit_reached" == 1 ]]; then
     printf '%s\n' 'Status: usage limit reached'
   fi
   if [[ "$fetched" =~ ^[0-9]+$ ]] && (( fetched > 0 )); then
     printf 'Updated: %s\n' "$(format_epoch "$fetched")"
   fi
-  source=$(jq -r '.source // "web"' "$cache_file")
   printf 'Source: %s\n' "$source"
 }
 
@@ -1421,10 +1518,11 @@ case "$mode" in
     now=$(date +%s)
     last_success=0
     if [[ -r "$last_success_file" ]]; then
-      IFS= read -r last_success < "$last_success_file" || last_success=0
+      IFS= read -r last_success < "$last_success_file" || [[ -n "$last_success" ]] || last_success=0
     fi
-    if [[ "$last_success" =~ ^[0-9]+$ ]] && (( now - last_success <= max_stale_seconds )); then
-      IFS= read -r summary < "$summary_file" || summary=""
+    if [[ "$last_success" =~ ^[0-9]+$ ]] && (( last_success > 0 && last_success <= now && now - last_success <= max_stale_seconds )); then
+      summary=""
+      IFS= read -r summary < "$summary_file" || [[ -n "$summary" ]] || summary=""
       printf '%s\n' "$summary"
     fi
     ;;

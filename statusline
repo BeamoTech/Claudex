@@ -9,6 +9,11 @@ else
 fi
 statusline_stat_flavor=""
 
+statusline_file_mtime() {
+  # GNU stat first; see lock_age_seconds in claudex.
+  stat -c '%Y' -- "$1" 2>/dev/null || stat -f '%m' "$1" 2>/dev/null
+}
+
 statusline_detect_stat_flavor() {
   if [[ -n "$statusline_stat_flavor" ]]; then
     return 0

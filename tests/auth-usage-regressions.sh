@@ -149,8 +149,10 @@ session_sync_lock="$CLAUDEX_CODEX_AUTH_DIR/.codex-session-sync.lock"
 write_source_auth account-b access-stale
 mkdir "$session_sync_lock"
 printf '%s\n' "$$ held-by-test" > "$session_sync_lock/owner"
-"$root/codex-session" sync & stale_sync_pid=$!
-wait_for_session_temporary 'stale credential candidate publication'
+stale_lock_ready="$tmp/stale-sync-lock-ready"
+CLAUDEX_TEST_MODE=1 CLAUDEX_TEST_SESSION_SYNC_LOCK_WAIT_READY_FILE="$stale_lock_ready" \
+  "$root/codex-session" sync & stale_sync_pid=$!
+wait_for_file "$stale_lock_ready" 'stale credential worker to reach the publication lock'
 write_source_auth account-b access-current
 rm -rf "$session_sync_lock"
 wait "$stale_sync_pid"
@@ -210,18 +212,25 @@ write_source_auth account-b access-revalidated
 # Catchable termination cannot strand the candidate credential beside the
 # bridge file. The EXIT cleanup is shared by HUP, INT, and TERM handlers.
 write_source_auth account-b access-interrupted
-mkdir "$session_sync_lock"
-printf '%s\n' "$$ held-by-test" > "$session_sync_lock/owner"
-"$root/codex-session" sync & interrupted_sync_pid=$!
-wait_for_session_temporary 'interruptible credential candidate publication'
+interrupt_ready="$tmp/interrupt-publish-ready"
+interrupt_continue="$tmp/interrupt-publish-continue"
+CLAUDEX_TEST_MODE=1 \
+  CLAUDEX_TEST_SESSION_PUBLISH_READY_FILE="$interrupt_ready" \
+  CLAUDEX_TEST_SESSION_PUBLISH_CONTINUE_FILE="$interrupt_continue" \
+  "$root/codex-session" sync & interrupted_sync_pid=$!
+wait_for_file "$interrupt_ready" 'interruptible credential candidate publication'
+wait_for_session_temporary 'interruptible credential candidate temporary file'
 kill -TERM "$interrupted_sync_pid"
 if wait "$interrupted_sync_pid"; then
   printf '%s\n' 'terminated credential synchronization unexpectedly succeeded' >&2
   exit 1
 fi
-rm -rf "$session_sync_lock"
 if find "$CLAUDEX_CODEX_AUTH_DIR" -maxdepth 1 -name '.codex-session.tmp.*' -print -quit | grep . >/dev/null; then
   printf '%s\n' 'terminated credential synchronization leaked a secret temporary' >&2
+  exit 1
+fi
+if [[ -e "$session_sync_lock" ]]; then
+  printf '%s\n' 'terminated credential synchronization leaked its sync lock' >&2
   exit 1
 fi
 
