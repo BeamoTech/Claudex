@@ -1339,15 +1339,17 @@ function Invoke-ArchiveUpdate($Receipt, $Release) {
                             $entryParent = Split-Path $entry.Path -Parent
                             [IO.Directory]::CreateDirectory($entryParent) | Out-Null
                             $stagedRestore = Join-Path $entryParent ('.' + (Split-Path $entry.Path -Leaf) + '.' + [guid]::NewGuid().ToString('N') + '.restore')
+                            $restoreBackup = Join-Path $entryParent ('.' + (Split-Path $entry.Path -Leaf) + '.' + [guid]::NewGuid().ToString('N') + '.restore-bak')
                             try {
                                 [IO.File]::Copy($entry.Backup, $stagedRestore, $true)
                                 if ([IO.File]::Exists($entry.Path)) {
-                                    [IO.File]::Replace($stagedRestore, $entry.Path, $null, $true)
+                                    [IO.File]::Replace($stagedRestore, $entry.Path, $restoreBackup, $true)
                                 } else {
                                     [IO.File]::Move($stagedRestore, $entry.Path)
                                 }
                             } finally {
                                 if ([IO.File]::Exists($stagedRestore)) { Remove-Item -LiteralPath $stagedRestore -Force -ErrorAction SilentlyContinue }
+                                if ([IO.File]::Exists($restoreBackup)) { Remove-Item -LiteralPath $restoreBackup -Force -ErrorAction SilentlyContinue }
                             }
                         } else {
                             Remove-Item -LiteralPath $entry.Path -Force -ErrorAction SilentlyContinue
