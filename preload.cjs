@@ -21,16 +21,44 @@ const preloadProbeOnly = recordPreloadProbe();
 // Claudex replaces only that one startup field with the real ChatGPT plan.
 // It never modifies the signed Claude binary or conversation data.
 const csi = '\\x1b\\[[0-?]*[ -\\/]*[@-~]';
-const positionedBilling = new RegExp(
-  `${csi}·${csi}API${csi}Usage${csi}Billing`,
-  'g',
-);
-const splitPositionedBilling = new RegExp(`· API Usage Bil${csi}ing`, 'g');
 const welcomeBillingColumns = /\x1b\[(\d+)GAPI\x1b\[(\d+)GUsage\x1b\[(\d+)GBilling/;
+const welcomeBillingColumnsGlobal = new RegExp(welcomeBillingColumns.source, 'g');
 const billingFieldWidth = 'API Usage Billing'.length;
 const welcomeFrameMarker = '\x1b[?1049h';
 const welcomeTitleMarker = 'Claude Code';
 const welcomeDetectionTailLength = 128;
+
+let legacyFilterAssets = null;
+function getLegacyFilterAssets() {
+  if (legacyFilterAssets) return legacyFilterAssets;
+  const positionedBilling = new RegExp(
+    `${csi}·${csi}API${csi}Usage${csi}Billing`,
+    'g',
+  );
+  const splitPositionedBilling = new RegExp(`· API Usage Bil${csi}ing`, 'g');
+  // Claude Code owns the session ID, but users launched this session through
+  // Claudex. Keep the generated resume instruction on the same authenticated
+  // model path. Preserve any ANSI positioning between the command and flag.
+  const resumeCommand = new RegExp(
+    `\\bclaude((?:${csi})*[ \\t]+(?:${csi})*(?:--resume|-r|-resume)\\b)`,
+    'g',
+  );
+  const rateLimitMessages = [
+    ['gpt-6.3-astra', 'GPT-6.3 Astra'],
+    ['gpt-6.2-sol', 'GPT-6.2 Sol'],
+    ['gpt-6.1-terra', 'GPT-6.1 Terra'],
+    ['gpt-6-luna', 'GPT-6 Luna'],
+  ].flatMap(([model, label]) => {
+    const replacement = `Your Codex rate limit for ${label} is exhausted. Run /usage-limit to check when it resets, or sign in to another Codex account.`;
+    return [
+      [`API Error: Request rejected (429) · All credentials for model ${model} are cooling down`, replacement],
+      [`429 All credentials for model ${model} are cooling down`, replacement],
+      [`All credentials for model ${model} are cooling down`, replacement],
+    ];
+  });
+  legacyFilterAssets = { positionedBilling, splitPositionedBilling, resumeCommand, rateLimitMessages };
+  return legacyFilterAssets;
+}
 
 function chatGptPlanLabel(value = process.env.CLAUDEX_CHATGPT_PLAN_LABEL) {
   const label = typeof value === 'string' ? value.trim() : '';
@@ -73,9 +101,10 @@ function positionedBillingReplacement(match, label) {
 }
 
 function findPositionedBilling(text, minimumEnd = 0, label = chatGptPlanLabel()) {
-  const pattern = new RegExp(welcomeBillingColumns.source, 'g');
+  if (!text.includes('Billing')) return null;
+  welcomeBillingColumnsGlobal.lastIndex = 0;
   let match;
-  while ((match = pattern.exec(text)) !== null) {
+  while ((match = welcomeBillingColumnsGlobal.exec(text)) !== null) {
     if (match.index + match[0].length <= minimumEnd) continue;
     const replacement = positionedBillingReplacement(match, label);
     if (replacement) return { match, replacement };
@@ -156,6 +185,7 @@ function replaceTerminalPhrase(text, phrase, replacement) {
 }
 
 function withChatGptPlanLabel(text, label = chatGptPlanLabel()) {
+  const { positionedBilling, splitPositionedBilling } = getLegacyFilterAssets();
   const positioned = replaceWelcomeBillingColumns(text, label).output;
   const replacement = `· ${label}`;
   return replaceTerminalPhrase(
@@ -165,14 +195,6 @@ function withChatGptPlanLabel(text, label = chatGptPlanLabel()) {
   );
 }
 
-// Claude Code owns the session ID, but users launched this session through
-// Claudex. Keep the generated resume instruction on the same authenticated
-// model path. Preserve any ANSI positioning between the command and flag.
-const resumeCommand = new RegExp(
-  `\\bclaude((?:${csi})*[ \\t]+(?:${csi})*(?:--resume|-r|-resume)\\b)`,
-  'g',
-);
-
 const modelFooterLabels = [
   ['/model opusplan', '/model GPT-6.3 Astraplan'],
   ['/model opus', '/model GPT-6.3 Astra'],
@@ -181,20 +203,6 @@ const modelFooterLabels = [
   ['/model gpt-6.1-terra', '/model GPT-6.1 Terra'],
   ['/model gpt-6-luna', '/model GPT-6 Luna'],
 ];
-
-const rateLimitMessages = [
-  ['gpt-6.3-astra', 'GPT-6.3 Astra'],
-  ['gpt-6.2-sol', 'GPT-6.2 Sol'],
-  ['gpt-6.1-terra', 'GPT-6.1 Terra'],
-  ['gpt-6-luna', 'GPT-6 Luna'],
-].flatMap(([model, label]) => {
-  const replacement = `Your Codex rate limit for ${label} is exhausted. Run /usage-limit to check when it resets, or sign in to another Codex account.`;
-  return [
-    [`API Error: Request rejected (429) · All credentials for model ${model} are cooling down`, replacement],
-    [`429 All credentials for model ${model} are cooling down`, replacement],
-    [`All credentials for model ${model} are cooling down`, replacement],
-  ];
-});
 
 function replaceModelFooterLabels(text) {
   let filtered = text;
@@ -215,6 +223,7 @@ function replaceModelFooterLabels(text) {
 }
 
 function filterClaudexOutput(text) {
+  const { resumeCommand, rateLimitMessages } = getLegacyFilterAssets();
   let filtered = replaceModelFooterLabels(withChatGptPlanLabel(text).replace(resumeCommand, 'claudex$1'));
   for (const [phrase, replacement] of [
     ['Opus Plan Mode', 'GPT-6.3 Astraplan'],
@@ -237,10 +246,15 @@ function installWelcomePlanFilter() {
   const originalWrite = process.stdout.write;
   let inspectedBytes = 0;
   let active = true;
+  let timeout = null;
   const streamFilter = createWelcomePlanStreamFilter();
   const restore = () => {
     if (!active) return;
     active = false;
+    if (timeout) {
+      clearTimeout(timeout);
+      timeout = null;
+    }
     if (process.stdout.write === filteredWrite) process.stdout.write = originalWrite;
   };
   function filterWelcomeChunk(chunk, encoding) {
@@ -248,8 +262,7 @@ function installWelcomePlanFilter() {
     if (typeof chunk === 'string') {
       byteLength = Buffer.byteLength(chunk, typeof encoding === 'string' ? encoding : 'utf8');
     } else if (Buffer.isBuffer(chunk) || chunk instanceof Uint8Array) {
-      const source = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-      byteLength = source.length;
+      byteLength = chunk.byteLength;
     }
     inspectedBytes += byteLength;
     const result = streamFilter(chunk, encoding);
@@ -263,7 +276,7 @@ function installWelcomePlanFilter() {
   }
 
   process.stdout.write = filteredWrite;
-  const timeout = setTimeout(restore, 15000);
+  timeout = setTimeout(restore, 15000);
   timeout.unref?.();
 }
 
@@ -285,6 +298,8 @@ function utf8SequenceLength(byte) {
   if (byte >= 0xf0 && byte <= 0xf4) return 4;
   return 1;
 }
+
+const MAX_TRACKED_LINE_UNITS = 256;
 
 class InputAliasRewriter {
   constructor() {
@@ -314,17 +329,23 @@ class InputAliasRewriter {
     }
     if (this.pendingUtf8) this.pendingUtf8.start = null;
 
-    const output = [];
-    for (const byte of input) this.processByte(byte, output);
+    let output = null;
+    for (let index = 0; index < input.length; index += 1) {
+      output = this.processByte(input[index], input, index, output);
+    }
     if (input.length > 0) {
       this.escapeEndedRead = Boolean(!this.bracketedPaste && this.control && this.control.length === 1);
+    }
+    if (output === null) {
+      if (isString || Buffer.isBuffer(original)) return original;
+      return Buffer.from(input);
     }
     const rewritten = Buffer.from(output);
     if (isString) return rewritten.toString('utf8');
     return rewritten.equals(input) && Buffer.isBuffer(original) ? original : rewritten;
   }
 
-  processByte(byte, output) {
+  processByte(byte, input, index, output) {
     if (this.control && !this.bracketedPaste && this.endsEscapeBefore(byte)) {
       // The pending ESC was a complete key press (Escape to interrupt or
       // dismiss) or an SS3 introducer without a valid final byte. This byte is
@@ -333,35 +354,43 @@ class InputAliasRewriter {
     }
     this.escapeEndedRead = false;
     if (this.control) {
-      const start = output.length;
-      output.push(byte);
-      this.control.push({ byte, start, end: output.length });
+      const start = output === null ? index : output.length;
+      if (output !== null) output.push(byte);
+      this.control.push({ byte, start, end: start + 1 });
       if (this.bracketedPaste) this.continueBracketedPasteControl();
       else this.continueControl();
-      return;
+      return output;
     }
 
     if (byte === ESC) {
-      const start = output.length;
-      output.push(byte);
-      this.control = [{ byte, start, end: output.length }];
-      return;
+      const start = output === null ? index : output.length;
+      if (output !== null) output.push(byte);
+      this.control = [{ byte, start, end: start + 1 }];
+      return output;
     }
 
     if (!this.bracketedPaste && (byte === CR || byte === LF)) {
-      this.submit(output, byte);
-      return;
+      return this.submit(input, index, output, byte);
     }
 
-    const start = output.length;
-    output.push(byte);
-    this.consumeLogicalByte(byte, start, output.length);
+    const start = output === null ? index : output.length;
+    if (output !== null) output.push(byte);
+    this.consumeLogicalByte(byte, start, start + 1);
+    return output;
   }
 
   continueBracketedPasteControl() {
-    const bytes = this.control.map((entry) => entry.byte);
-    const isPrefix = bytes.every((byte, index) => byte === bracketedPasteEnd[index]);
-    if (isPrefix && bytes.length < bracketedPasteEnd.length) return;
+    const length = this.control.length;
+    let isPrefix = length <= bracketedPasteEnd.length;
+    if (isPrefix) {
+      for (let i = 0; i < length; i += 1) {
+        if (this.control[i].byte !== bracketedPasteEnd[i]) {
+          isPrefix = false;
+          break;
+        }
+      }
+    }
+    if (isPrefix && length < bracketedPasteEnd.length) return;
     if (isPrefix) {
       this.control = null;
       this.bracketedPaste = false;
@@ -384,31 +413,43 @@ class InputAliasRewriter {
   }
 
   continueControl() {
-    const bytes = this.control.map((entry) => entry.byte);
-    if (bytes.length === 1) return;
-    if (bytes[1] === 0x4f) {
-      if (bytes.length < 3) return;
+    const length = this.control.length;
+    if (length === 1) return;
+    const second = this.control[1].byte;
+    if (second === 0x4f) {
+      if (length < 3) return;
+      const final = this.control[2].byte;
       this.control = null;
-      this.applyCsi('', bytes[2]);
+      this.applyCsi('', final);
       return;
     }
-    if (bytes[1] !== 0x5b) {
+    if (second !== 0x5b) {
       // Alt key bindings (word moves, Alt-Backspace, Alt-D) edit the prompt in
       // ways this tracker does not model, so stop trusting it until submit.
       this.control = null;
       this.reliable = false;
       return;
     }
-    const final = bytes[bytes.length - 1];
-    if (bytes.length < 3 || final < 0x40 || final > 0x7e) {
-      if (bytes.length > 64) this.control = null;
+    const final = this.control[length - 1].byte;
+    if (length < 3 || final < 0x40 || final > 0x7e) {
+      if (length > 64) this.control = null;
       return;
     }
+    let parameters = '';
+    for (let i = 2; i < length - 1; i += 1) {
+      parameters += String.fromCharCode(this.control[i].byte);
+    }
     this.control = null;
-    this.applyCsi(Buffer.from(bytes.slice(2, -1)).toString('ascii'), final);
+    this.applyCsi(parameters, final);
   }
 
   applyCsi(parameters, final) {
+    // Non-editing terminal reports (SGR mouse tracking ESC[<b;x;yM/m and cursor
+    // position reports ESC[row;colR) arrive interleaved with keystrokes in
+    // fullscreen TUIs and must not poison line tracking.
+    if ((parameters.startsWith('<') && (final === 0x4d || final === 0x6d)) || final === 0x52) {
+      return;
+    }
     const count = Math.max(1, Number.parseInt(parameters, 10) || 1);
     if (parameters.includes(';') || final === 0x75) {
       // Modified keys (Ctrl or Alt arrows move by word) and CSI u key reports
@@ -488,7 +529,15 @@ class InputAliasRewriter {
 
   insertUnit(text, start, end) {
     if (!this.reliable) return;
-    this.line.splice(this.cursor, 0, { text, start, end });
+    if (this.line.length >= MAX_TRACKED_LINE_UNITS) {
+      this.reliable = false;
+      this.line = [];
+      this.cursor = 0;
+      return;
+    }
+    const unit = { text, start, end };
+    if (this.cursor === this.line.length) this.line.push(unit);
+    else this.line.splice(this.cursor, 0, unit);
     this.cursor += 1;
   }
 
@@ -506,7 +555,7 @@ class InputAliasRewriter {
     }
   }
 
-  submit(output, newline) {
+  submit(input, index, output, newline) {
     if (this.pendingUtf8) this.commitInvalidUtf8();
     const line = this.reliable ? this.line.map((unit) => unit.text).join('') : '';
     // Claude Code turns Enter after a trailing backslash into a newline within
@@ -518,13 +567,14 @@ class InputAliasRewriter {
     const freshPrompt = !this.continuation && !continues;
     const solplan = freshPrompt && line.match(/^\/model[ \t]+(?:astraplan|solplan)[ \t]*$/i);
     if (solplan) {
+      if (output === null) output = Array.from(input.subarray(0, index));
       const prefix = line.match(/^\/model[ \t]+/i)[0];
       const argumentStart = [...prefix].length;
       const replacedUnits = this.line.slice(argumentStart);
       const first = replacedUnits[0];
-      const contiguous = first && replacedUnits.every((unit, index) => (
+      const contiguous = first && replacedUnits.every((unit, unitIndex) => (
         unit.start != null && unit.end != null
-        && (index === 0 || replacedUnits[index - 1].end === unit.start)
+        && (unitIndex === 0 || replacedUnits[unitIndex - 1].end === unit.start)
       ));
       if (contiguous) {
         output.splice(first.start, replacedUnits[replacedUnits.length - 1].end - first.start,
@@ -537,11 +587,12 @@ class InputAliasRewriter {
     } else if (freshPrompt && /^\/model(?:[ \t]+.*)?$/i.test(line)) {
       delete process.env.CLAUDEX_MODEL_MODE;
     }
-    output.push(newline);
+    if (output !== null) output.push(newline);
     this.continuation = continues;
     this.line = [];
     this.cursor = 0;
     this.reliable = true;
+    return output;
   }
 }
 
@@ -549,8 +600,9 @@ function createInputRewriter() {
   return new InputAliasRewriter();
 }
 
-const defaultInputRewriter = createInputRewriter();
+let defaultInputRewriter = null;
 function rewriteSolplanInput(text) {
+  if (!defaultInputRewriter) defaultInputRewriter = createInputRewriter();
   return defaultInputRewriter.rewrite(text);
 }
 
