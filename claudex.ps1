@@ -1402,7 +1402,6 @@ if ($claudexInternalClaudeUpdate) {
 $nativeHarness = ''
 $nativeArguments = @()
 $forceFirstPartyClaude = $false
-$nativeClassification = $null
 if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -cin @('codex', 'claude')) {
     $nativeHarness = [string] $ClaudeArguments[0]
     if ($ClaudeArguments.Count -gt 1) { $nativeArguments = @($ClaudeArguments[1..($ClaudeArguments.Count - 1)]) }
@@ -1638,8 +1637,7 @@ if ($ClaudeArguments.Count -gt 0 -and $ClaudeArguments[0] -cin @('--login', '--l
 # Maintenance commands and the direct Chrome route skip managed configuration
 # validation. As on Unix, --claude-chrome counts only inside the leading
 # Claudex prefix; later it is a Claude Code argument and passes through.
-$earlyClassification = if ($null -ne $nativeClassification) { $nativeClassification } else { Get-ClaudeArgvClassification ([string[]] @($ClaudeArguments)) }
-$earlyRuntimeBypass = [bool] $earlyClassification.MaintenanceCommand
+$earlyRuntimeBypass = [bool] (Get-ClaudeArgvClassification ([string[]] @($ClaudeArguments))).MaintenanceCommand
 foreach ($earlyArgument in $ClaudeArguments) {
     if ([string] $earlyArgument -ceq '--claude-chrome') { $earlyRuntimeBypass = $true; break }
     if ([string] $earlyArgument -cin $claudexPrefixOptions) { continue }
