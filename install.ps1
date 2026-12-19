@@ -6,12 +6,19 @@ $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 $ps7ModulePattern = '(?:^|[\\/])(?:Documents|Program Files(?: \(x86\))?)[\\/]PowerShell(?:[\\/][^\\/;]+)?[\\/]Modules(?:[\\/]|$)|(?:^|[\\/])PowerShell[\\/][6-9][^\\/;]*[\\/]Modules(?:[\\/]|$)|[\\/]Microsoft\.PowerShell(?:Preview)?_\d'
-if ($PSVersionTable.PSVersion.Major -lt 6 -and $env:PSModulePath -and
-    [regex]::IsMatch($env:PSModulePath, $ps7ModulePattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant)) {
-    $env:PSModulePath = (@($env:PSModulePath -split ';' | Where-Object {
-        $entry = $_.Trim()
-        $entry -and -not [regex]::IsMatch($entry, $ps7ModulePattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant)
-    }) -join ';')
+if ($PSVersionTable.PSVersion.Major -lt 6 -and $env:PSModulePath) {
+    $ps7Removed = $false
+    $keptModules = New-Object 'Collections.Generic.List[string]'
+    foreach ($rawEntry in ($env:PSModulePath -split ';')) {
+        $entry = $rawEntry.Trim()
+        if (-not $entry) { continue }
+        if ([regex]::IsMatch($entry, $ps7ModulePattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant)) {
+            $ps7Removed = $true
+        } else {
+            $keptModules.Add($entry)
+        }
+    }
+    if ($ps7Removed) { $env:PSModulePath = ($keptModules -join ';') }
 }
 
 function Get-AbsoluteInstallDirectory([string] $Value, [string] $VariableName) {
