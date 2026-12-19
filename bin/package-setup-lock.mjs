@@ -29,7 +29,7 @@ function readOwner(lockPath) {
 function sameDirectory(left, right) {
   if (!left || !right) return false;
   if (left.ino && right.ino) return left.dev === right.dev && left.ino === right.ino;
-  return left.birthtimeMs === right.birthtimeMs && left.mtimeMs === right.mtimeMs;
+  return left.birthtimeNs === right.birthtimeNs && left.mtimeNs === right.mtimeNs;
 }
 
 function ownerMatches(left, right) {
@@ -58,12 +58,17 @@ function reclaimIntentDirectory(lockPath) {
   return `${lockPath}.reclaim-intents`;
 }
 
-function publishReclaimIntent(lockPath, generation, timestamp) {
+function publishReclaimIntent(lockPath, generation, timestamp, attempt) {
   const directory = reclaimIntentDirectory(lockPath);
   mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const intentPath = join(directory, `${process.pid}.${generation}.json`);
+  const intentPath = join(directory, `${process.pid}.${generation}.${attempt}.json`);
   const intent = { pid: process.pid, generation, startedAt: new Date(timestamp).toISOString() };
-  writeFileSync(intentPath, `${JSON.stringify(intent)}\n`, { flag: 'wx', mode: 0o600 });
+  try {
+    writeFileSync(intentPath, `${JSON.stringify(intent)}\n`, { flag: 'wx', mode: 0o600 });
+  } catch (error) {
+    try { unlinkSync(intentPath); } catch {}
+    throw error;
+  }
   return intentPath;
 }
 
@@ -116,6 +121,7 @@ export function acquireSetupLock(lockPath, {
   whileWaitingForReclaimers = () => {},
 } = {}) {
   const deadline = now() + timeoutMs;
+  let intentAttempt = 0;
   while (now() < deadline) {
     let created = false;
     try {
@@ -155,35 +161,57 @@ export function acquireSetupLock(lockPath, {
         }
         sleep(pollMs);
       }
+      if (now() >= deadline) {
+        releaseSetupLock(lockPath, generation, { now });
+        return null;
+      }
     }
 
-    // Publish before observing the candidate. A replacement owner therefore
-    // waits until this observation has either completed or been abandoned.
-    // This closes the three-contender race where a delayed stale observer moves
-    // a fresh owner and cannot restore it because another owner took canonical.
-    let intentPath;
+    // Peek read-only before publishing a reclaim intent: when the current
+    // holder is fresh or alive we will not rename canonical on this pass, so
+    // skip writing and unlinking an intent file on every poll tick.
+    let maybeStale = false;
     try {
-      intentPath = publishReclaimIntent(lockPath, generation, now());
-      const observed = readOwner(lockPath);
-      const observedStat = statSync(lockPath);
-      const age = now() - observedStat.mtimeMs;
-      if (age >= staleGraceMs && !isProcessAlive(Number(observed?.pid))) {
-        const quarantine = `${lockPath}.stale.${process.pid}.${generation}.${now()}`;
-        beforeReclaimRename(observed);
-        renameSync(lockPath, quarantine);
-        const moved = readOwner(quarantine);
-        const movedStat = statSync(quarantine);
-        if (sameDirectory(movedStat, observedStat) && ownerMatches(moved, observed)) {
-          rmSync(quarantine, { recursive: true, force: true });
-          continue;
-        }
-        restoreChangedLock(quarantine, lockPath);
+      const peekOwner = readOwner(lockPath);
+      const peekStat = statSync(lockPath);
+      const peekAge = now() - peekStat.mtimeMs;
+      if (peekAge >= staleGraceMs && !isProcessAlive(Number(peekOwner?.pid))) {
+        maybeStale = true;
       }
     } catch {
-      // Another waiter changed the observed lock. Re-read it on the next pass.
-    } finally {
-      if (intentPath) {
-        try { unlinkSync(intentPath); } catch {}
+      // Lock disappeared or changed concurrently; retry mkdir on next pass.
+    }
+
+    if (maybeStale) {
+      // Publish before observing the candidate. A replacement owner therefore
+      // waits until this observation has either completed or been abandoned.
+      // This closes the three-contender race where a delayed stale observer moves
+      // a fresh owner and cannot restore it because another owner took canonical.
+      let intentPath;
+      try {
+        intentAttempt += 1;
+        intentPath = publishReclaimIntent(lockPath, generation, now(), intentAttempt);
+        const observed = readOwner(lockPath);
+        const observedStat = statSync(lockPath, { bigint: true });
+        const age = now() - Number(observedStat.mtimeNs / 1_000_000n);
+        if (age >= staleGraceMs && !isProcessAlive(Number(observed?.pid))) {
+          const quarantine = `${lockPath}.stale.${process.pid}.${generation}.${now()}`;
+          beforeReclaimRename(observed);
+          renameSync(lockPath, quarantine);
+          const moved = readOwner(quarantine);
+          const movedStat = statSync(quarantine, { bigint: true });
+          if (sameDirectory(movedStat, observedStat) && ownerMatches(moved, observed)) {
+            rmSync(quarantine, { recursive: true, force: true });
+            continue;
+          }
+          restoreChangedLock(quarantine, lockPath);
+        }
+      } catch {
+        // Another waiter changed the observed lock. Re-read it on the next pass.
+      } finally {
+        if (intentPath) {
+          try { unlinkSync(intentPath); } catch {}
+        }
       }
     }
     if (!shouldContinue()) return null;

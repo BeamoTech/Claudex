@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { constants as osConstants, homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -81,16 +82,21 @@ function readMarker() {
 
 function writeMarker() {
   mkdirSync(configDir, { recursive: true, mode: 0o700 });
-  const temporary = `${markerPath}.tmp.${process.pid}`;
+  const temporary = `${markerPath}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
   const marker = {
     package: packageName,
     version,
     method: installMethod,
     installedAt: new Date().toISOString(),
   };
-  writeFileSync(temporary, `${JSON.stringify(marker, null, 2)}\n`, { mode: 0o600 });
-  if (!isWindows) chmodSync(temporary, 0o600);
-  renameSync(temporary, markerPath);
+  try {
+    writeFileSync(temporary, `${JSON.stringify(marker, null, 2)}\n`, { mode: 0o600 });
+    if (!isWindows) chmodSync(temporary, 0o600);
+    renameSync(temporary, markerPath);
+  } catch (error) {
+    try { unlinkSync(temporary); } catch {}
+    throw error;
+  }
 }
 
 function readSetupResult() {
@@ -121,9 +127,14 @@ function writeSetupResult(generation, status) {
     status,
     finishedAt: new Date().toISOString(),
   };
-  writeFileSync(temporary, `${JSON.stringify(result, null, 2)}\n`, { mode: 0o600 });
-  if (!isWindows) chmodSync(temporary, 0o600);
-  renameSync(temporary, setupResultPath);
+  try {
+    writeFileSync(temporary, `${JSON.stringify(result, null, 2)}\n`, { mode: 0o600 });
+    if (!isWindows) chmodSync(temporary, 0o600);
+    renameSync(temporary, setupResultPath);
+  } catch (error) {
+    try { unlinkSync(temporary); } catch {}
+    throw error;
+  }
 }
 
 function isFailureForWave(result, baseline, joinedGeneration) {
@@ -355,41 +366,43 @@ async function runInstaller(login) {
   return 0;
 }
 
+const managedFiles = isWindows
+  ? [
+      launcherPath,
+      join(binDir, 'claudex.cmd'),
+      join(configDir, 'settings.json'),
+      join(configDir, 'statusline.ps1'),
+      join(configDir, 'usage-limit.ps1'),
+      join(configDir, 'codex-session.ps1'),
+      join(configDir, 'preload.cjs'),
+      join(configDir, 'skill-bridge.cjs'),
+      join(configDir, 'self-update.ps1'),
+      join(configDir, 'skills', 'usage-limit', 'SKILL.md'),
+      join(configDir, 'cliproxyapi.yaml'),
+    ]
+  : [
+      launcherPath,
+      join(configDir, 'settings.json'),
+      join(configDir, 'statusline'),
+      join(configDir, 'usage-limit'),
+      join(configDir, 'codex-session'),
+      join(configDir, 'preload.cjs'),
+      join(configDir, 'skill-bridge.cjs'),
+      join(configDir, 'self-update'),
+      join(configDir, 'skills', 'usage-limit', 'SKILL.md'),
+      join(configDir, 'cliproxyapi.yaml'),
+    ];
+
 function needsSetup() {
   const marker = readMarker();
-  const managedFiles = isWindows
-    ? [
-        launcherPath,
-        join(binDir, 'claudex.cmd'),
-        join(configDir, 'settings.json'),
-        join(configDir, 'statusline.ps1'),
-        join(configDir, 'usage-limit.ps1'),
-        join(configDir, 'codex-session.ps1'),
-        join(configDir, 'preload.cjs'),
-        join(configDir, 'skill-bridge.cjs'),
-        join(configDir, 'self-update.ps1'),
-        join(configDir, 'skills', 'usage-limit', 'SKILL.md'),
-        join(configDir, 'cliproxyapi.yaml'),
-      ]
-    : [
-        launcherPath,
-        join(configDir, 'settings.json'),
-        join(configDir, 'statusline'),
-        join(configDir, 'usage-limit'),
-        join(configDir, 'codex-session'),
-        join(configDir, 'preload.cjs'),
-        join(configDir, 'skill-bridge.cjs'),
-        join(configDir, 'self-update'),
-        join(configDir, 'skills', 'usage-limit', 'SKILL.md'),
-        join(configDir, 'cliproxyapi.yaml'),
-      ];
-  return (
-    !existsSync(envPath) ||
-    managedFiles.some((path) => !existsSync(path)) ||
+  if (
     marker?.package !== packageName ||
     marker?.version !== version ||
     marker?.method !== installMethod
-  );
+  ) {
+    return true;
+  }
+  return !existsSync(envPath) || managedFiles.some((path) => !existsSync(path));
 }
 
 const args = process.argv.slice(2);

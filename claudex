@@ -696,7 +696,8 @@ if [[ "${CLAUDEX_INTERNAL_VALIDATE_ONLY:-0}" == 1 ]]; then exit 0; fi
 export CLAUDEX_USAGE_DISPLAY CLAUDEX_USAGE_REFRESH_SECONDS CLAUDEX_USAGE_TIMEOUT_SECONDS CLAUDEX_USAGE_MAX_STALE_SECONDS
 export CLAUDEX_USAGE_SOURCE CLAUDEX_USAGE_ALERT_PERCENT
 export CLAUDEX_SKILL_BRIDGE CLAUDEX_INSTRUCTION_BRIDGE CLAUDEX_SKILL_PLUGINS CLAUDEX_SKILL_DOLLAR_REFERENCES
-export CLAUDEX_CLAUDE_CONFIG_DIR CLAUDEX_CLAUDE_MANAGED_SETTINGS_FILE CLAUDEX_SKILL_EXTRA_DIRS CLAUDEX_CODEX_ADMIN_SKILLS_DIR CODEX_HOME
+export CLAUDEX_CLAUDE_CONFIG_DIR CLAUDEX_CLAUDE_MANAGED_SETTINGS_FILE CLAUDEX_CLAUDE_MANAGED_SKILLS_DIR
+export CLAUDEX_SKILL_EXTRA_DIRS CLAUDEX_CODEX_ADMIN_SKILLS_DIR CLAUDEX_CODEX_SYSTEM_CONFIG_FILE CLAUDEX_CODEX_PROJECT_TRUST CODEX_HOME
 
 # Keep Claudex model choices, sessions, and preferences isolated from normal Claude Code.
 export CLAUDE_CONFIG_DIR="$claudex_config_dir"
@@ -718,8 +719,13 @@ fi
 
 current_shell_pid() {
   local destination="$1"
-  # Bash 3.2 does not expose BASHPID. A short-lived child reports the real PID
-  # of whichever launcher or detached worker directly spawned it.
+  # Avoid spawning a subshell helper in the main shell where $$ is already the
+  # true PID. Inside subshells (for example the background Claude update worker)
+  # Bash 3.2 lacks BASHPID, so fall back to sh $PPID.
+  if (( BASH_SUBSHELL == 0 )); then
+    printf '%s\n' "$$" > "$destination"
+    return 0
+  fi
   sh -c 'printf "%s\n" "$PPID" > "$1"' claudex-pid "$destination"
 }
 
@@ -760,12 +766,41 @@ legacy_process_identity() {
   ps -p "$1" -o lstart= 2>/dev/null | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]][[:space:]]*/ /g' || true
 }
 
+claudex_stat_flavor=""
+claudex_unix_time() {
+  if [[ -z "${claudex_printf_time_ok:-}" ]]; then
+    local probe=""
+    if printf -v probe '%(%s)T' -1 2>/dev/null && [[ "$probe" =~ ^[0-9]+$ ]]; then
+      claudex_printf_time_ok=1
+    else
+      claudex_printf_time_ok=0
+    fi
+  fi
+  if [[ "${claudex_printf_time_ok:-0}" == 1 ]]; then
+    printf '%(%s)T\n' -1
+  else
+    date +%s
+  fi
+}
+
 lock_age_seconds() {
-  local path="$1" mtime=0 now
+  local path="$1" mtime=0 now=""
   # GNU stat first: its -f mode treats '%m' as another path, so a file named
   # '%m' in the working directory would make the BSD probe succeed.
-  mtime=$(stat -c '%Y' -- "$path" 2>/dev/null) || mtime=$(stat -f '%m' "$path" 2>/dev/null) || mtime=0
-  now=$(date +%s)
+  if [[ "${claudex_stat_flavor:-}" == gnu ]]; then
+    mtime=$(stat -c '%Y' -- "$path" 2>/dev/null) || mtime=0
+  elif [[ "${claudex_stat_flavor:-}" == bsd ]]; then
+    mtime=$(stat -f '%m' "$path" 2>/dev/null) || mtime=0
+  elif mtime=$(stat -c '%Y' -- "$path" 2>/dev/null) && [[ "$mtime" =~ ^[0-9]+$ ]]; then
+    claudex_stat_flavor=gnu
+  elif mtime=$(stat -f '%m' "$path" 2>/dev/null) && [[ "$mtime" =~ ^[0-9]+$ ]]; then
+    claudex_stat_flavor=bsd
+  else
+    mtime=0
+  fi
+  if ! printf -v now '%(%s)T' -1 2>/dev/null || [[ ! "$now" =~ ^[0-9]+$ ]]; then
+    now=$(date +%s)
+  fi
   if [[ "$mtime" =~ ^[0-9]+$ && "$now" =~ ^[0-9]+$ ]]; then
     printf '%s\n' "$(( now - mtime ))"
   else
@@ -774,8 +809,14 @@ lock_age_seconds() {
 }
 
 read_lock_field() {
-  local owner_file="$1" field="$2"
-  awk -F= -v field="$field" '$1 == field { sub(/^[^=]*=/, ""); print; exit }' "$owner_file" 2>/dev/null
+  local owner_file="$1" field="$2" prefix="${2}=" line=""
+  [[ -r "$owner_file" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" == "$prefix"* ]]; then
+      printf '%s\n' "${line#"$prefix"}"
+      return 0
+    fi
+  done < "$owner_file" 2>/dev/null || true
 }
 
 lock_owner_is_current() {
@@ -855,9 +896,18 @@ lock_directory_has_unknown_entries() {
 lock_directory_identity() {
   local directory="$1" identity=""
   [[ -d "$directory" ]] || return 1
-  identity=$(stat -c '%d:%i' -- "$directory" 2>/dev/null || true)
-  if [[ ! "$identity" =~ ^[0-9]+:[0-9]+$ ]]; then
+  if [[ "${claudex_stat_flavor:-}" == gnu ]]; then
+    identity=$(stat -c '%d:%i' -- "$directory" 2>/dev/null || true)
+  elif [[ "${claudex_stat_flavor:-}" == bsd ]]; then
     identity=$(stat -f '%d:%i' "$directory" 2>/dev/null || true)
+  else
+    identity=$(stat -c '%d:%i' -- "$directory" 2>/dev/null || true)
+    if [[ "$identity" =~ ^[0-9]+:[0-9]+$ ]]; then
+      claudex_stat_flavor=gnu
+    else
+      identity=$(stat -f '%d:%i' "$directory" 2>/dev/null || true)
+      [[ ! "$identity" =~ ^[0-9]+:[0-9]+$ ]] || claudex_stat_flavor=bsd
+    fi
   fi
   [[ "$identity" =~ ^[0-9]+:[0-9]+$ ]] || return 1
   printf '%s\n' "$identity"
@@ -1074,19 +1124,26 @@ acquire_owned_lock() {
   owned_lock_directory=""
   owned_lock_nonce=""
   owner_file="$lock_dir/owner"
-  mkdir -p "$(dirname "$lock_dir")"
+  local lock_parent
+  lock_parent=$(dirname "$lock_dir")
+  mkdir -p "$lock_parent"
+  if (( BASH_SUBSHELL == 0 )); then
+    owner_pid="$$"
+  else
+    pid_file=$(mktemp "$lock_parent/.lock-owner-pid.XXXXXX")
+    current_shell_pid "$pid_file"
+    read -r owner_pid < "$pid_file"
+    rm -f "$pid_file"
+  fi
+  owner_identity=$(process_identity "$owner_pid" || true)
   for (( attempt=0; attempt<attempts; attempt++ )); do
     recover_lock_barriers "$lock_dir" "$legacy_ownerless_seconds"
     if lock_barrier_exists "$lock_dir"; then sleep "$delay"; continue; fi
 
-    pid_file=$(mktemp "$(dirname "$lock_dir")/.lock-owner-pid.XXXXXX")
-    current_shell_pid "$pid_file"
-    read -r owner_pid < "$pid_file"
-    rm -f "$pid_file"
-    owner_identity=$(process_identity "$owner_pid" || true)
-    generation_nonce="${owner_pid}.$(date +%s).${RANDOM}.${RANDOM}"
-    generation_tmp=$(mktemp "$(dirname "$lock_dir")/.lock-generation.XXXXXX")
-    owner_tmp=$(mktemp "$(dirname "$lock_dir")/.lock-owner.XXXXXX")
+    if [[ ! -d "$lock_dir" ]]; then
+    generation_nonce="${owner_pid}.$(claudex_unix_time).${RANDOM}.${RANDOM}"
+    generation_tmp=$(mktemp "$lock_parent/.lock-generation.XXXXXX")
+    owner_tmp=$(mktemp "$lock_parent/.lock-owner.XXXXXX")
     printf '%s\n' "$generation_nonce" > "$generation_tmp"
     {
       printf 'pid=%s\n' "$owner_pid"
@@ -1182,6 +1239,7 @@ acquire_owned_lock() {
       continue
     fi
     rm -f "$generation_tmp" "$owner_tmp"
+    fi
 
     age=$(lock_age_seconds "$lock_dir")
     observed_nonce=$(read_lock_field "$owner_file" nonce)
@@ -1289,6 +1347,20 @@ ensure_model_display_names() {
   # retired family next to the current one.
   local retired_options='["gpt-5.6-sol","gpt-5.6-terra","gpt-5.6-luna"]'
 
+  # Fast lock-free freshness check: on steady-state launches .claude.json
+  # already holds the current managed display names, avoiding lock churn.
+  if [[ -z "${CLAUDEX_TEST_LOCK_MATCH:-}" && -s "$state_file" ]] && jq -e --argjson managed "$managed_options" --argjson retired "$retired_options" '
+    . as $root
+    | ([$root.additionalModelOptionsCache[]? | select(.value as $value | ($retired | index($value)) != null)] | length) == 0
+    and all($managed[] as $expected;
+        [$root.additionalModelOptionsCache[]? | select(.value == $expected.value)] as $matches
+        | ($matches | length) == 1
+        and $matches[0].label == $expected.label
+        and $matches[0].description == $expected.description)
+  ' "$state_file" >/dev/null 2>&1; then
+    return 0
+  fi
+
   acquire_state_lock "$lock_dir" || return 0
   if [[ -s "$state_file" ]] && jq -e --argjson managed "$managed_options" --argjson retired "$retired_options" '
     . as $root
@@ -1338,6 +1410,39 @@ ensure_model_display_names() {
   release_state_lock "$lock_dir"
 }
 
+if [[ "${1:-}" == "--usage-limit" ]]; then
+  shift
+  usage_helper="$CLAUDE_CONFIG_DIR/usage-limit"
+  [[ -x "$usage_helper" ]] || {
+    printf '%s\n' "claudex: usage-limit helper is missing; reinstall Claudex." >&2
+    exit 1
+  }
+  exec "$usage_helper" "$@"
+fi
+
+if [[ "${1:-}" == "--accounts" ]]; then
+  usage_helper="$CLAUDE_CONFIG_DIR/usage-limit"
+  [[ -x "$usage_helper" ]] || {
+    printf '%s\n' "claudex: usage-limit helper is missing; reinstall Claudex." >&2
+    exit 1
+  }
+  exec "$usage_helper" --accounts
+fi
+
+if [[ "${1:-}" == "--account" ]]; then
+  shift
+  [[ $# -eq 1 ]] || {
+    printf '%s\n' "Usage: claudex --account <number|email|filename|auto>" >&2
+    exit 2
+  }
+  usage_helper="$CLAUDE_CONFIG_DIR/usage-limit"
+  [[ -x "$usage_helper" ]] || {
+    printf '%s\n' "claudex: usage-limit helper is missing; reinstall Claudex." >&2
+    exit 1
+  }
+  exec "$usage_helper" --account "$1"
+fi
+
 if (( ! early_runtime_bypass )) || { [[ -r "$settings_file" ]] && command -v jq >/dev/null 2>&1; }; then
   ensure_model_display_names
 fi
@@ -1359,9 +1464,15 @@ fetch_models() {
     "${CLAUDEX_PROXY_URL%/}/v1/models" > "$status_file" &
   request_pid=$!
   (
-    sleep "$timeout_seconds"
+    local sleep_pid=""
+    trap '[[ -z "$sleep_pid" ]] || kill "$sleep_pid" 2>/dev/null || true; exit 0' TERM
+    sleep "$timeout_seconds" &
+    sleep_pid=$!
+    wait "$sleep_pid" 2>/dev/null || exit 0
     kill -TERM "$request_pid" 2>/dev/null || exit 0
-    sleep 0.1
+    sleep 0.1 &
+    sleep_pid=$!
+    wait "$sleep_pid" 2>/dev/null || exit 0
     kill -KILL "$request_pid" 2>/dev/null || true
   ) &
   timer_pid=$!
@@ -1395,11 +1506,14 @@ models_are_valid() {
   jq -e '[.data[]?.id | select(type == "string" and length > 0)] | length > 0' >/dev/null 2>&1
 }
 
+last_proxy_models=""
 proxy_ready() {
   local models fetch_status=0
+  last_proxy_models=""
   models=$(fetch_models 1 2>/dev/null) || fetch_status=$?
   (( fetch_status == 0 )) || return "$fetch_status"
   printf '%s\n' "$models" | models_are_valid || return 43
+  last_proxy_models="$models"
 }
 
 model_is_advertised() {
@@ -1427,10 +1541,14 @@ normalize_managed_model() {
 }
 
 launch_model_is_available() {
-  local selected_model="$1" fallback_models="${2:-}" models fetch_status=0 candidate normalized
+  local selected_model="$1" fallback_models="${2:-}" models="" fetch_status=0 candidate normalized
   local fallback_candidates=()
-  models=$(fetch_models 2) || fetch_status=$?
-  (( fetch_status == 0 )) || return "$fetch_status"
+  if [[ -n "${last_proxy_models:-}" ]]; then
+    models="$last_proxy_models"
+  else
+    models=$(fetch_models 2) || fetch_status=$?
+    (( fetch_status == 0 )) || return "$fetch_status"
+  fi
   if model_is_advertised "$selected_model" "$models"; then return 0; fi
   IFS=',' read -r -a fallback_candidates <<< "$fallback_models"
   for candidate in ${fallback_candidates[@]+"${fallback_candidates[@]}"}; do
@@ -1548,7 +1666,11 @@ start_proxy_watcher() {
       else
         break
       fi
-      sleep 1
+      local poll_interval=1
+      if (( consecutive_failures == 0 )) && [[ "${CLAUDEX_TEST_MODE:-0}" != 1 && -z "${CLAUDEX_TEST_PROXY_REACHABLE_FILE:-}" ]]; then
+        poll_interval=3
+      fi
+      sleep "$poll_interval"
       if proxy_reachable; then
         consecutive_failures=0
       else
@@ -1743,12 +1865,15 @@ ensure_proxy() {
   stop_unhealthy_managed_proxy
   proxy_config="${CLAUDEX_PROXY_CONFIG:-$CLAUDE_CONFIG_DIR/cliproxyapi.yaml}"
   homebrew_proxy_config=""
-  if command -v brew >/dev/null 2>&1; then
+  use_homebrew_proxy=0
+  if { [[ ! -r "$proxy_config" ]] || [[ "$proxy_config" == */etc/cliproxyapi.conf ]]; } && command -v brew >/dev/null 2>&1; then
     homebrew_proxy_config="$(brew --prefix)/etc/cliproxyapi.conf"
+    if brew list --formula cliproxyapi >/dev/null 2>&1 \
+        && { [[ ! -r "$proxy_config" ]] || [[ "$proxy_config" == "$homebrew_proxy_config" ]]; }; then
+      use_homebrew_proxy=1
+    fi
   fi
-  if command -v brew >/dev/null 2>&1 \
-      && brew list --formula cliproxyapi >/dev/null 2>&1 \
-      && { [[ ! -r "$proxy_config" ]] || [[ "$proxy_config" == "$homebrew_proxy_config" ]]; }; then
+  if (( use_homebrew_proxy )); then
     if ! brew services start cliproxyapi >/dev/null; then
       record_proxy_recovery "Homebrew proxy service failed to start"
       release_proxy_lock "$lock_dir" "$owner_nonce"
@@ -1788,11 +1913,11 @@ ensure_proxy() {
       # config directory, as Windows does, and drop any inherited selection.
       cd "$claudex_config_dir" || exit 1
       shopt -s nocasematch
-      for proxy_environment_name in $(compgen -e); do
+      while IFS= read -r proxy_environment_name; do
         case "$proxy_environment_name" in
           HOME_JWT|DEPLOY|WRITABLE_PATH|GITSTORE_*|PGSTORE_*|OBJECTSTORE_*) unset "$proxy_environment_name" ;;
         esac
-      done
+      done < <(compgen -e)
       shopt -u nocasematch
       exec nohup "$proxy_bin" -config "$proxy_config"
     ) >"$log_dir/cliproxyapi.log" 2>&1 </dev/null &
@@ -1826,6 +1951,10 @@ ensure_proxy() {
       fi
     else
       startup_auth_failures=0
+    fi
+    if [[ -n "${proxy_pid:-}" ]] && ! kill -0 "$proxy_pid" 2>/dev/null; then
+      record_proxy_recovery "newly started proxy exited before becoming healthy"
+      break
     fi
     sleep 0.1
   done
@@ -2038,13 +2167,67 @@ maybe_self_update() {
   [[ "$CLAUDEX_AUTO_UPDATE" == on ]] && action=--apply
   mkdir -p "$log_dir"
   show_self_update_notice || true
+  if [[ "${CLAUDEX_TEST_MODE:-0}" != 1 ]]; then
+    local state_file="$log_dir/state.json" receipt_file="$claudex_config_dir/install.json" now
+    if [[ -r "$state_file" ]] && command -v jq >/dev/null 2>&1; then
+      now=$(claudex_unix_time)
+      if jq -e --argjson now "$now" --argjson interval "$CLAUDEX_UPDATE_INTERVAL_SECONDS" --arg action "$action" \
+          --arg receipt_ver "$(jq -r 'if (.version | type) == "string" then .version else "" end' "$receipt_file" 2>/dev/null || true)" '
+        def ver: if type == "string" and test("^[0-9]+\\.[0-9]+\\.[0-9]+$") then split(".") | map(tonumber) else null end;
+        (.consecutiveFailures // 0) as $fails
+        | if $fails > 0 then
+            ((.nextCheckAt // 0) | type == "number") and .nextCheckAt > $now
+          elif $action == "--apply"
+              and (.availableVersion | ver) != null
+              and ($receipt_ver | ver) != null
+              and (.availableVersion | ver) > ($receipt_ver | ver)
+              and (.availableVersion != (.pendingVersion // "")) then
+            false
+          else
+            ((.lastCheckedAt // 0) | type == "number") and .lastCheckedAt <= $now and ($now - .lastCheckedAt) < $interval
+          end
+      ' "$state_file" >/dev/null 2>&1; then
+        return 0
+      fi
+    fi
+  fi
   CLAUDEX_UPDATE_BACKGROUND=1 CLAUDEX_UPDATE_INTERVAL_SECONDS="$CLAUDEX_UPDATE_INTERVAL_SECONDS" \
     nohup "$self_update_helper" "$action" --background </dev/null >"$log_dir/background.log" 2>&1 &
 }
 
-claude_supports() {
-  local option="$1"
-  printf '%s\n' "${claude_help_cache:-}" | awk -v wanted="$option" '
+claudex_file_stat_stamp() {
+  local target="$1" stamp=""
+  [[ -e "$target" ]] || return 1
+  if [[ "${claudex_stat_flavor:-}" == gnu ]]; then
+    stamp=$(stat -L -c '%s:%Y' -- "$target" 2>/dev/null || true)
+  elif [[ "${claudex_stat_flavor:-}" == bsd ]]; then
+    stamp=$(stat -L -f '%z:%m' "$target" 2>/dev/null || true)
+  else
+    stamp=$(stat -L -c '%s:%Y' -- "$target" 2>/dev/null || true)
+    if [[ "$stamp" =~ ^[0-9]+:[0-9]+$ ]]; then
+      claudex_stat_flavor=gnu
+    else
+      stamp=$(stat -L -f '%z:%m' "$target" 2>/dev/null || true)
+      [[ ! "$stamp" =~ ^[0-9]+:[0-9]+$ ]] || claudex_stat_flavor=bsd
+    fi
+  fi
+  [[ "$stamp" =~ ^[0-9]+:[0-9]+$ ]] || return 1
+  printf '%s\n' "$stamp"
+}
+
+claude_binary_fingerprint() {
+  local claude_path="" stamp=""
+  claude_path=$(command -v claude 2>/dev/null || true)
+  [[ -n "$claude_path" ]] || return 1
+  stamp=$(claudex_file_stat_stamp "$claude_path" || true)
+  [[ -n "$stamp" ]] || return 1
+  printf '%s|%s\n' "$claude_path" "$stamp"
+}
+
+claude_supported_options=""
+extract_claude_supported_options() {
+  claude_supported_options=$(printf '%s\n' "${claude_help_cache:-}" | awk '
+    BEGIN { out = " " }
     {
       line = $0
       sub(/^[[:space:]]+/, "", line)
@@ -2054,14 +2237,23 @@ claude_supports() {
         sub(/,$/, "", candidate)
         sub(/[= ].*$/, "", candidate)
         if (candidate !~ /^-/) break
-        if (candidate == wanted) found = 1
+        if (!(candidate in seen)) { seen[candidate] = 1; out = out candidate " " }
       }
     }
-    END { exit(found ? 0 : 1) }
-  '
+    END { printf "%s", out }
+  ')
+}
+
+claude_supports() {
+  local option="$1"
+  if [[ -z "${claude_supported_options:-}" && -n "${claude_help_cache:-}" ]]; then
+    extract_claude_supported_options
+  fi
+  [[ "${claude_supported_options:-}" == *" $option "* ]]
 }
 
 load_claude_capabilities() {
+  local fresh="${1:-}"
   command -v claude >/dev/null 2>&1 || {
     printf '%s\n' 'claudex: Claude Code was not found. Install Claude Code and retry.' >&2
     return 1
@@ -2069,9 +2261,49 @@ load_claude_capabilities() {
   # The help call also checks whether this Claude Code build still runs the
   # managed preload (ahead of time builds from 2.1.339 ignore BUN_OPTIONS).
   claude_preload_supported=0
+  claude_supported_options=""
+  local want_preload_probe=0
+  if [[ -n "${managed_preload_option:-}" && "${BUN_OPTIONS:-}" == "$managed_preload_option"* ]]; then
+    want_preload_probe=1
+  fi
+  local use_cache=0 cache_file="$claudex_config_dir/run/claude-capabilities.cache"
+  local cache_key="" now=0
+  if [[ "$fresh" != --fresh && "${CLAUDEX_TEST_MODE:-0}" != 1 && "${CLAUDEX_DISABLE_CAPABILITY_CACHE:-0}" != 1 ]]; then
+    local bin_fp="" preload_fp="none"
+    bin_fp=$(claude_binary_fingerprint || true)
+    if [[ -n "$bin_fp" ]]; then
+      if (( want_preload_probe )) && [[ -r "$claudex_preload" ]]; then
+        preload_fp=$(claudex_file_stat_stamp "$claudex_preload" || printf 'none')
+      fi
+      cache_key="v1|${bin_fp}|${want_preload_probe}|${preload_fp}"
+      now=$(claudex_unix_time)
+      use_cache=1
+    fi
+  fi
+  if (( use_cache )) && [[ -r "$cache_file" ]]; then
+    local cached_key="" cached_time="" cached_preload="" cached_opts="" cached_help=""
+    {
+      IFS= read -r cached_key
+      IFS= read -r cached_time
+      IFS= read -r cached_preload
+      IFS= read -r cached_opts
+      cached_help=$(cat)
+    } < "$cache_file" 2>/dev/null || cached_key=""
+    if [[ "$cached_key" == "$cache_key" && "$cached_time" =~ ^[0-9]+$ ]] \
+        && (( cached_time <= now && now - cached_time < 86400 )) \
+        && [[ ( "$cached_preload" == 0 || "$cached_preload" == 1 ) && -n "$cached_opts" ]]; then
+      claude_preload_supported="$cached_preload"
+      claude_supported_options="$cached_opts"
+      claude_help_cache="$cached_help"
+      if claude_supports '--model'; then
+        return 0
+      fi
+    fi
+  fi
+
   local preload_probe_file=""
   # Doctor and maintenance paths load capabilities before the preload is set.
-  if [[ -n "${managed_preload_option:-}" && "${BUN_OPTIONS:-}" == "$managed_preload_option"* ]]; then
+  if (( want_preload_probe )); then
     preload_probe_file=$(mktemp "$claudex_config_dir/.preload-probe.XXXXXX" 2>/dev/null) || preload_probe_file=""
   fi
   if [[ -n "$preload_probe_file" ]]; then
@@ -2085,21 +2317,53 @@ load_claude_capabilities() {
     printf '%s\n' 'claudex: Claude Code did not return its capability list.' >&2
     return 1
   }
+  extract_claude_supported_options
   if ! claude_supports '--model'; then
     printf '%s\n' 'claudex: this Claude Code build does not support custom models; run `claude update`.' >&2
     return 1
   fi
+  if (( use_cache )) && mkdir -p "$claudex_config_dir/run" 2>/dev/null; then
+    local cache_tmp=""
+    cache_tmp=$(mktemp "$claudex_config_dir/run/.claude-capabilities.XXXXXX" 2>/dev/null || true)
+    if [[ -n "$cache_tmp" ]]; then
+      (
+        umask 077
+        printf '%s\n%s\n%s\n%s\n%s' "$cache_key" "$now" "$claude_preload_supported" "$claude_supported_options" "$claude_help_cache" > "$cache_tmp"
+      ) 2>/dev/null && mv -f "$cache_tmp" "$cache_file" 2>/dev/null || rm -f "$cache_tmp"
+    fi
+  fi
 }
 
 ensure_auto_mode_rules() {
+  local fresh="${1:-}"
   # Claude Code replaces an autoMode array when settings provide that key.
   # Recompose from the current binary's defaults so Claudex's scoped additions
   # never discard new or existing upstream safety rules after an update.
   [[ "$settings_file" == "$claudex_config_dir/settings.json" ]] || return 0
   local defaults_json previous_defaults='{}' tmp_file snapshot_file snapshot_tmp defaults_are_fresh=0
   local lock_dir="$claudex_config_dir/run/auto-mode.lock"
-  acquire_state_lock "$lock_dir" || return 0
+  local auto_cache_file="$claudex_config_dir/run/auto-mode-rules.cache"
+  local use_auto_cache=0 auto_cache_key=""
   snapshot_file="$claudex_config_dir/auto-mode-defaults.json"
+  if [[ "$fresh" != --fresh && "${CLAUDEX_TEST_MODE:-0}" != 1 && "${CLAUDEX_DISABLE_CAPABILITY_CACHE:-0}" != 1 && -z "${CLAUDEX_TEST_LOCK_MATCH:-}" ]]; then
+    local bin_fp="" settings_fp="" snapshot_fp=""
+    bin_fp=$(claude_binary_fingerprint || true)
+    settings_fp=$(claudex_file_stat_stamp "$settings_file" || true)
+    snapshot_fp=$(claudex_file_stat_stamp "$snapshot_file" || true)
+    if [[ -n "$bin_fp" && -n "$settings_fp" && -n "$snapshot_fp" ]]; then
+      auto_cache_key="v1|${bin_fp}|${settings_fp}|${snapshot_fp}"
+      use_auto_cache=1
+      if [[ -r "$auto_cache_file" ]]; then
+        local cached_auto_key=""
+        { IFS= read -r cached_auto_key < "$auto_cache_file"; } 2>/dev/null || cached_auto_key=""
+        if [[ "$cached_auto_key" == "$auto_cache_key" ]]; then
+          return 0
+        fi
+      fi
+    fi
+  fi
+
+  acquire_state_lock "$lock_dir" || return 0
   if [[ -s "$snapshot_file" ]] && jq -e '
     (.allow | type == "array") and
     (.environment | type == "array") and
@@ -2207,8 +2471,25 @@ ensure_auto_mode_rules() {
   if (( defaults_are_fresh )); then
     snapshot_tmp=$(mktemp "$claudex_config_dir/.auto-mode-defaults.XXXXXX")
     printf '%s\n' "$defaults_json" | jq '.' > "$snapshot_tmp"
-    chmod 600 "$snapshot_tmp" 2>/dev/null || true
-    mv -f "$snapshot_tmp" "$snapshot_file"
+    if [[ -s "$snapshot_file" ]] && cmp -s "$snapshot_tmp" "$snapshot_file"; then
+      rm -f "$snapshot_tmp"
+    else
+      chmod 600 "$snapshot_tmp" 2>/dev/null || true
+      mv -f "$snapshot_tmp" "$snapshot_file"
+    fi
+  fi
+  if [[ "$fresh" != --fresh && "${CLAUDEX_TEST_MODE:-0}" != 1 && "${CLAUDEX_DISABLE_CAPABILITY_CACHE:-0}" != 1 && -z "${CLAUDEX_TEST_LOCK_MATCH:-}" ]]; then
+    local final_bin_fp="" final_settings_fp="" final_snapshot_fp="" auto_cache_tmp=""
+    final_bin_fp=$(claude_binary_fingerprint || true)
+    final_settings_fp=$(claudex_file_stat_stamp "$settings_file" || true)
+    final_snapshot_fp=$(claudex_file_stat_stamp "$snapshot_file" || true)
+    if [[ -n "$final_bin_fp" && -n "$final_settings_fp" && -n "$final_snapshot_fp" ]] && mkdir -p "$claudex_config_dir/run" 2>/dev/null; then
+      auto_cache_tmp=$(mktemp "$claudex_config_dir/run/.auto-mode-rules.XXXXXX" 2>/dev/null || true)
+      if [[ -n "$auto_cache_tmp" ]]; then
+        (umask 077; printf 'v1|%s|%s|%s\n' "$final_bin_fp" "$final_settings_fp" "$final_snapshot_fp" > "$auto_cache_tmp") 2>/dev/null \
+          && mv -f "$auto_cache_tmp" "$auto_cache_file" 2>/dev/null || rm -f "$auto_cache_tmp"
+      fi
+    fi
   fi
   release_state_lock "$lock_dir"
 }
@@ -2225,13 +2506,17 @@ model_name() {
 }
 
 doctor() {
-  load_claude_capabilities
-  ensure_auto_mode_rules
+  load_claude_capabilities --fresh
+  ensure_auto_mode_rules --fresh
   ensure_proxy
 
   local saved_model models proxy_version missing=0 model
   saved_model=$(jq -r '.model // "gpt-6.3-astra"' "$settings_file")
-  models=$(fetch_models 5)
+  if [[ -n "${last_proxy_models:-}" ]]; then
+    models="$last_proxy_models"
+  else
+    models=$(fetch_models 5)
+  fi
   local proxy_bin
   proxy_bin=$(proxy_executable) || proxy_bin=""
   if [[ -n "$proxy_bin" ]]; then
@@ -2292,39 +2577,6 @@ doctor() {
 if [[ "${1:-}" == "--doctor" ]]; then
   doctor
   exit
-fi
-
-if [[ "${1:-}" == "--usage-limit" ]]; then
-  shift
-  usage_helper="$CLAUDE_CONFIG_DIR/usage-limit"
-  [[ -x "$usage_helper" ]] || {
-    printf '%s\n' "claudex: usage-limit helper is missing; reinstall Claudex." >&2
-    exit 1
-  }
-  exec "$usage_helper" "$@"
-fi
-
-if [[ "${1:-}" == "--accounts" ]]; then
-  usage_helper="$CLAUDE_CONFIG_DIR/usage-limit"
-  [[ -x "$usage_helper" ]] || {
-    printf '%s\n' "claudex: usage-limit helper is missing; reinstall Claudex." >&2
-    exit 1
-  }
-  exec "$usage_helper" --accounts
-fi
-
-if [[ "${1:-}" == "--account" ]]; then
-  shift
-  [[ $# -eq 1 ]] || {
-    printf '%s\n' "Usage: claudex --account <number|email|filename|auto>" >&2
-    exit 2
-  }
-  usage_helper="$CLAUDE_CONFIG_DIR/usage-limit"
-  [[ -x "$usage_helper" ]] || {
-    printf '%s\n' "claudex: usage-limit helper is missing; reinstall Claudex." >&2
-    exit 1
-  }
-  exec "$usage_helper" --account "$1"
 fi
 
 start_model="$CLAUDEX_MODEL"
@@ -2589,25 +2841,14 @@ else
 fi
 
 emit_skill_bridge_warnings() {
-  local bridge_json="$1" warning_lines warning_count warning_digest
+  local warning_lines="$1" warning_count warning_digest
   local run_dir="$claudex_config_dir/run" state_file
   local now last_time=0 last_digest="" temporary=""
-  state_file="$run_dir/skill-warning-state"
-  warning_lines=$(printf '%s\n' "$bridge_json" | jq -r '
-    [.warnings[]?
-      | select(type == "string" and length > 0)
-      | gsub("[[:cntrl:]]+"; " ")
-      | gsub("[\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]"; "")
-      | gsub("  +"; " ")
-      | gsub("^ +| +$"; "")
-      | if length > 500 then .[0:500] + "..." else . end
-      | select(length > 0)]
-    | unique[]
-  ')
   [[ -n "$warning_lines" ]] || return 0
+  state_file="$run_dir/skill-warning-state"
   warning_count=$(printf '%s\n' "$warning_lines" | awk 'END { print NR }')
   warning_digest=$(printf '%s\n' "$warning_lines" | cksum | awk '{print $1 ":" $2}')
-  now=$(date +%s)
+  now=$(claudex_unix_time)
   if [[ -r "$state_file" ]]; then
     read -r last_time last_digest < "$state_file" || { last_time=0; last_digest=""; }
   fi
@@ -2633,37 +2874,63 @@ skill_bridge_add_dirs=()
 skill_bridge_plugin_dirs=()
 if (( inject_skills )) && [[ "$CLAUDEX_SKILL_BRIDGE" == on ]]; then
   activate_managed_node
-  node_supports_skill_bridge || { printf '%s\n' 'claudex: Node.js 18 or newer is required for Claude and Codex skill compatibility.' >&2; exit 1; }
+  command -v node >/dev/null 2>&1 || { printf '%s\n' 'claudex: Node.js 18 or newer is required for Claude and Codex skill compatibility.' >&2; exit 1; }
   [[ -r "$skill_bridge_helper" ]] || { printf '%s\n' 'claudex: skill bridge helper is missing; reinstall Claudex.' >&2; exit 1; }
   skill_bridge_scope_args=()
   if (( parsed_worktree )); then skill_bridge_scope_args+=(--global-only); fi
+  skill_bridge_status=0
   skill_bridge_json=$(node "$skill_bridge_helper" sync --project "$PWD" \
-    ${skill_bridge_scope_args[@]+"${skill_bridge_scope_args[@]}"}) || {
+    ${skill_bridge_scope_args[@]+"${skill_bridge_scope_args[@]}"}) || skill_bridge_status=$?
+  if (( skill_bridge_status != 0 )); then
+    if (( skill_bridge_status == 78 )) || ! node_supports_skill_bridge; then
+      printf '%s\n' 'claudex: Node.js 18 or newer is required for Claude and Codex skill compatibility.' >&2
+      exit 1
+    fi
     printf '%s\n' 'claudex: skill discovery failed; run `claudex skills` for details.' >&2
     exit 1
-  }
-  if ! printf '%s\n' "$skill_bridge_json" | jq -e '
-      type == "object"
-      and ((.addDirs // []) | type == "array")
-      and ((.pluginDirs // []) | type == "array")
-      and ((.instructions // []) | type == "array")
-      and ((.warnings // []) | type == "array")
-    ' >/dev/null 2>&1; then
+  fi
+  skill_bridge_parsed=""
+  if ! skill_bridge_parsed=$(printf '%s\n' "$skill_bridge_json" | jq -er '
+      if (type == "object"
+        and ((.addDirs // []) | type == "array")
+        and ((.pluginDirs // []) | type == "array")
+        and ((.instructions // []) | type == "array")
+        and ((.warnings // []) | type == "array")) then
+        (
+          "OK",
+          ((.addDirs // [])[] | select(type == "string" and length > 0) | "A\t" + .),
+          ((.pluginDirs // [])[] | select(type == "string" and length > 0) | "P\t" + .),
+          (if ((.instructions // []) | length) > 0 then "I\t1" else empty end),
+          ([.warnings[]?
+            | select(type == "string" and length > 0)
+            | gsub("[[:cntrl:]]+"; " ")
+            | gsub("[\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]"; "")
+            | gsub("  +"; " ")
+            | gsub("^ +| +$"; "")
+            | if length > 500 then .[0:500] + "..." else . end
+            | select(length > 0)] | unique[] | "W\t" + .)
+        )
+      else error("invalid skill bridge response") end
+    ' 2>/dev/null); then
     printf '%s\n' 'claudex: skill discovery returned an invalid response; run `claudex skills` for details.' >&2
     exit 1
   fi
-  emit_skill_bridge_warnings "$skill_bridge_json"
-  while IFS= read -r skill_directory; do
-    [[ -z "$skill_directory" ]] || skill_bridge_add_dirs+=("$skill_directory")
-  done < <(printf '%s\n' "$skill_bridge_json" | jq -r '.addDirs[]?')
-  while IFS= read -r plugin_directory; do
-    [[ -z "$plugin_directory" ]] || skill_bridge_plugin_dirs+=("$plugin_directory")
-  done < <(printf '%s\n' "$skill_bridge_json" | jq -r '.pluginDirs[]?')
-  if (( $(printf '%s\n' "$skill_bridge_json" | jq '(.instructions // []) | length') > 0 )); then
-    # Claude Code normally ignores CLAUDE.md from --add-dir roots. The bridge's
-    # generated overlay uses that file to carry snapshotted Codex instructions.
-    export CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1
-  fi
+  skill_bridge_warning_lines=""
+  while IFS= read -r sb_line; do
+    case "$sb_line" in
+      A$'\t'*) skill_bridge_add_dirs+=("${sb_line#A$'\t'}") ;;
+      P$'\t'*) skill_bridge_plugin_dirs+=("${sb_line#P$'\t'}") ;;
+      I$'\t'*)
+        # Claude Code normally ignores CLAUDE.md from --add-dir roots. The bridge's
+        # generated overlay uses that file to carry snapshotted Codex instructions.
+        export CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1
+        ;;
+      W$'\t'*)
+        skill_bridge_warning_lines="${skill_bridge_warning_lines}${skill_bridge_warning_lines:+$'\n'}${sb_line#W$'\t'}"
+        ;;
+    esac
+  done <<< "$skill_bridge_parsed"
+  emit_skill_bridge_warnings "$skill_bridge_warning_lines"
   if (( ${#skill_bridge_add_dirs[@]} > 0 )) && ! claude_supports '--add-dir'; then
     printf '%s\n' 'claudex: this Claude Code build lacks --add-dir, which is required for installed Codex skills; run `claude update`.' >&2
     exit 1
@@ -2687,6 +2954,7 @@ if (( use_proxy )); then
   if (( selected_model_status != 0 && selected_model_status != 44 )); then
     # The bridge can exit after the initial semantic readiness check. Recover
     # transport failures once instead of misreporting them as a missing model.
+    last_proxy_models=""
     ensure_proxy_for_launch "$start_model"
     selected_model_status=0
     launch_model_is_available "$start_model" "$forwarded_fallback_model" || selected_model_status=$?
@@ -2715,7 +2983,11 @@ if (( use_proxy )); then
   start_auth_watcher
   start_proxy_watcher
 
-  prepare_chatgpt_plan_label
+  if (( claude_preload_supported )); then
+    prepare_chatgpt_plan_label
+  else
+    unset CLAUDEX_CHATGPT_PLAN_LABEL
+  fi
 
   export ANTHROPIC_BASE_URL="$CLAUDEX_PROXY_URL"
   export ANTHROPIC_AUTH_TOKEN="$CLAUDEX_PROXY_TOKEN"
@@ -2927,8 +3199,12 @@ forward_claude_signal() {
   [[ -z "$claude_pid" ]] || kill -s "$signal" "$claude_pid" 2>/dev/null || true
   if [[ -n "$claude_pid" && -z "$claude_escalation_pid" ]]; then
     (
-      trap - EXIT TERM INT HUP
-      sleep 2
+      local esc_sleep=""
+      trap - EXIT INT HUP
+      trap '[[ -z "$esc_sleep" ]] || kill "$esc_sleep" 2>/dev/null || true; exit 0' TERM
+      sleep 2 &
+      esc_sleep=$!
+      wait "$esc_sleep" 2>/dev/null || exit 0
       kill -KILL "$claude_pid" 2>/dev/null || true
     ) &
     claude_escalation_pid=$!
@@ -2943,7 +3219,9 @@ start_claude
 wait "$claude_pid"
 claude_exit=$?
 if (( claude_signal_exit != 0 )); then
-  if kill -0 "$claude_pid" 2>/dev/null; then wait "$claude_pid" 2>/dev/null || true; fi
+  while kill -0 "$claude_pid" 2>/dev/null; do
+    wait "$claude_pid" 2>/dev/null || true
+  done
   if [[ -n "$claude_escalation_pid" ]]; then
     kill "$claude_escalation_pid" 2>/dev/null || true
     wait "$claude_escalation_pid" 2>/dev/null || true
