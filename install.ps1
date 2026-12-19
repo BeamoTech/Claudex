@@ -389,12 +389,21 @@ function Receive-FileWithRetry([string] $Uri, [string] $Destination, [int] $Time
                 }
                 if (-not $downloaded) { throw "too many redirects downloading $Uri" }
             } else {
-                $response = Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $Destination -TimeoutSec $TimeoutSeconds -PassThru
-                if ($RequireHttps) {
+                $supportsPassThru = (-not $useMockedWebRequest) -or $webRequestCmd.Parameters.ContainsKey('PassThru')
+                if ($RequireHttps -and $supportsPassThru) {
+                    $response = Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $Destination -TimeoutSec $TimeoutSeconds -PassThru
                     $finalUri = Get-ResponseUri $response
                     if ($null -eq $finalUri -or -not $finalUri.IsAbsoluteUri -or $finalUri.Scheme -cne 'https') {
                         throw "the download from $Uri did not stay on HTTPS"
                     }
+                } else {
+                    if ($RequireHttps) {
+                        $checkedUri = [Uri] $Uri
+                        if (-not $checkedUri.IsAbsoluteUri -or $checkedUri.Scheme -cne 'https') {
+                            throw "the download from $Uri did not stay on HTTPS"
+                        }
+                    }
+                    Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $Destination -TimeoutSec $TimeoutSeconds | Out-Null
                 }
             }
         } catch {
