@@ -3,28 +3,101 @@
 Canonical backlog for incomplete Claudex work. Newest items first. Verify each
 claim against current source before acting on it.
 
-## CLX-2026-12-18-02: deploy claudex.work 1.7.4 home page card (open)
+## CLX-2026-12-18-02: deploy claudex.work 1.8.0 home page and changelog Worker (open)
 
 - Status: open (merged on `main`, awaiting Cloudflare deploy token).
-  2026-12-18, Antigravity session for the repository owner.
-- Repo/ref: `BeamoTech/claudex-website` `main` at `f2965c6` (PR #9, squash
-  merged from `release/1.7.4` `b8e613b` after independent review and 56/56
-  passing tests in WSL).
-- Live state: `https://claudex.work/changelog` already renders `v1.7.4` live
-  from the Worker (HTTP 200, verified 2026-12-18). The home page "What's new"
-  1.7.4 card in `public/index.html` and the updated `public/changelog.html`
-  fallback are pushed to `main` (`f2965c6`) but not yet deployed because the
-  Cloudflare API token prompt timed out after 3 minutes and Wrangler is not
-  authenticated on this host.
+  Updated 2026-12-19, Antigravity session for the repository owner.
+- Repo/ref: `BeamoTech/claudex-website` `main` at `3c0419e` (PR #10, squash
+  merged from `release/1.8.0` `7e444b4` after independent review and 57/57
+  passing tests in WSL; supersedes `f2965c6` from PR #9).
+- Live state: `https://claudex.work/changelog` already renders `v1.8.0` live
+  from the Worker (HTTP 200, `X-Changelog-Source: v1.8.0`, verified
+  2026-12-19). The home page "What's new in Claudex 1.8" 1.8.0 card in
+  `public/index.html`, nested sub bullet rendering in `src/changelog.js` and
+  `public/styles.css`, and the updated `public/changelog.html` fallback are
+  pushed to `main` (`3c0419e`) but not yet deployed because Wrangler is not
+  authenticated on this host and a Cloudflare API token is needed.
 - Remaining acceptance criteria: deploy `BeamoTech/claudex-website` `main`
-  (`f2965c6`) from an LF checkout with `npm run deploy`, delete the temporary
+  (`3c0419e`) from an LF checkout with `npm run deploy`, delete the temporary
   token file immediately after deploy, and verify production `/` shows
-  Claudex 1.7.4 while `/changelog`, redirects, and HSTS remain healthy.
+  Claudex 1.8.0 while `/changelog` renders nested `v1.8.0` bullets and
+  redirects and HSTS remain healthy.
 - Blockers: requires a Cloudflare API token with Workers Scripts Edit and
-  Workers Routes Edit permissions (expiry after 2026-12-18 UTC) via
-  `request_secret`.
+  Workers Routes Edit permissions via `request_secret`.
 - Next action: request a Cloudflare API token from the owner, deploy from a
   clean LF clone in WSL, verify production, and mark this item done.
+
+## CLX-2026-12-19-01: Claudex 1.8.0 comprehensive performance, reliability, and security hardening (done)
+
+- Status: done 2026-12-19; Claudex 1.8.0 is released, packaged, verified on
+  Homebrew and Scoop, and merged to `BeamoTech/claudex-website` (`CLX-2026-12-18-02`
+  tracks the pending Cloudflare deploy of `3c0419e`). Antigravity session for
+  the repository owner.
+- Repo/branch: `BeamoTech/Claudex` `perf/1.8.0-comprehensive-hardening` from
+  `main` `14850d3`, PR #49 squash merged as `588cbb1` (tree identical to
+  reviewed head `0f37757`).
+- Improvements delivered:
+  - Launchers (`claudex`, `claudex.ps1`): fingerprinted capability, preload,
+    and auto mode defaults cache (`CLAUDEX_DISABLE_CAPABILITY_CACHE=1`
+    override), Unix `fetch_models` orphaned `sleep` pipe stall fix, Windows in
+    memory `.NET` `HttpWebRequest` loopback `/v1/models` fast path, validated
+    model response reuse, lock free `.claude.json` and deferred `self-update`
+    checks, collapsed skill bridge `jq` pass, guarded `brew` lookup, adaptive
+    proxy watcher polling, double signal `wait` cleanup, Fableplan
+    `PSModulePath` restore and implementer cleanup, and `CODEX_HOME` env
+    parser support.
+  - Status line (`statusline`, `statusline.ps1`): consolidated Unix execution
+    to 1 to 2 `jq` passes, skipped unchanged cache writes and directory
+    prunes, single pass enumeration, split first PowerShell 7 `PSModulePath`
+    scrubbing, isolated NUL background refresh, and clock skew guards.
+  - Skill bridge (`skill-bridge.cjs`): embedded Node 18 guard, atomic live
+    generation and pointer publication, persistent multi project dirty tracked
+    file digest cache with racy clean protection, hardlinked standalone
+    aliases, throttled generation touches, lock free warm GC precheck, legacy
+    command sensitive symlink blocking, `.cursor-plugin`/`.app.json`/`.lsp.json`
+    exclusions, and hardened TOML and YAML parsers.
+  - Auth, usage, installers, self update, preload, and package lock: cached
+    `stat`/`date` probes, pure Bash `read_lock_field`, stdin piped `jq` auth
+    projection, early private ACL check, lazy `CredentialSyncCleanup`,
+    buffered `CappedTextReader`, `CancellationTokenSource` disposal, atomic
+    installs and rollback, custom loopback `CLAUDEX_PROXY_PORT` preservation,
+    Linux setgid clearing, per hop HTTPS redirect checks on Windows, in
+    process zip extraction and PowerShell AST validation of staged updates,
+    SGR mouse and CPR immunity and bounded buffer in `preload.cjs`, and
+    `bin/package-setup-lock.mjs` timeout self release and read only live peek.
+- Verified benchmarks: Unix warm launch `4,189 ms` to `414 ms` (10.1x faster);
+  Windows warm launch `7,341.3 ms` to `5,350.6 ms` (~2.0 s saved plus skipped
+  background update spawn); Unix `statusline` (50 sessions) `688.9 ms` to
+  `12.8 ms` (53.8x faster); Windows `statusline.ps1` (30 sessions) `863.5 ms`
+  to `598.1 ms`; `skill-bridge.cjs` warm sync `231.6 ms` to `183.9 ms`;
+  deferred Windows `self-update.ps1` `2,940.9 ms` to `1,403.4 ms` directly and
+  under 1 ms when skipped by `claudex.ps1`.
+- Independent review (Greptile unavailable): independent read only subagent
+  (`b7152483-b686-433b-ac5e-9e6bbc9091d2`) reviewed `main..0f37757` across all
+  rounds; all 10 findings fixed with regression tests; approved with zero
+  blocking findings and recorded on PR #49.
+- Verification: full WSL Ubuntu `./test.sh` and
+  `./scripts/check-release-artifacts.sh` passed on `0f37757`; full Windows
+  PowerShell 5.1 `test.ps1` and `tests/self-update-lock-regressions.ps1`
+  passed on `0f37757`; all 11 hosted checks passed on PR #49 (`0f37757`).
+- Release: annotated tag `v1.8.0` on `588cbb1`; `Release assets` workflow run
+  50465662085 passed the full platform matrix and published an immutable
+  release. Independently verified `claudex-1.8.0.tar.gz`
+  `b546289f73fa19c77bb398ed9bb25a9531a80b29b655683c715b645d5fb361a2` and
+  `claudex-1.8.0-windows.zip`
+  `1f950a1383eb7c8677fc6a663863c5694dda6a8d3d62c86b302e095376848af5` against
+  `SHA256SUMS`, GitHub digests, and embedded `package.json` version `1.8.0`.
+- Packages: `BeamoTech/homebrew-tap` `9d1abd5` (`verify-claudex.yml` run
+  50467005213 passed) and `BeamoTech/scoop-bucket` `624b7c6`
+  (`verify-claudex.yml` run 50467007706 passed, including `1.7.4` to `1.8.0`
+  upgrade).
+- Website: PR `BeamoTech/claudex-website#10` squash merged as `3c0419e`
+  (independent review on `dd74de7` found flattened nested sub bullets and 2
+  copy items, all fixed in `7e444b4` and approved; 57/57 tests passed in WSL).
+  Production `/changelog` already renders `v1.8.0` live; Cloudflare deploy
+  tracked in `CLX-2026-12-18-02`.
+- Next action: none. Greptile availability stays open in `CLX-2026-12-14-09`,
+  and the Cloudflare deploy of `3c0419e` is tracked in `CLX-2026-12-18-02`.
 
 ## CLX-2026-12-18-01: Claudex 1.7.4 Windows issue fixes, proxy bump, and cleanup (done)
 
