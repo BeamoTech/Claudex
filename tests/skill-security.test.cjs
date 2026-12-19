@@ -1048,6 +1048,78 @@ function testLastKnownGoodFallback() {
   assert.strictEqual(fs.readFileSync(publishedAsset, 'utf8'), 'known good two\n');
 }
 
+function testHardeningRegressions() {
+  // 1. Aged old-format generations for other projects are cleaned up instead of leaking forever.
+  const gcFixture = setup('old-format-gc');
+  createSkill(path.join(gcFixture.home, '.agents', 'skills', 'keep-me'), 'keep-me');
+  const generations = path.join(gcFixture.config, 'skill-bridge', 'generations');
+  const day = 24 * 60 * 60 * 1000;
+  const agedOther = path.join(generations, 'deadbeef0000-oldformat00000000001');
+  const recentOther = path.join(generations, 'deadbeef0000-oldformat00000000002');
+  write(path.join(agedOther, 'manifest.json'), JSON.stringify({ schema: 3, format: 'skills-v7-old' }));
+  write(path.join(recentOther, 'manifest.json'), JSON.stringify({ schema: 3, format: 'skills-v7-old' }));
+  ageDirectory(agedOther, 2 * day);
+  invoke(gcFixture.environment, gcFixture.project);
+  assert(!fs.existsSync(agedOther), 'aged old-format generation for another project must be cleaned up');
+  assert(fs.existsSync(recentOther), 'recent old-format generation must survive the 24h active-session grace window');
+
+  // 2. Concurrent cold sync launches must never delete each other's published snapshot.
+  const raceFixture = setup('concurrent-cold-sync');
+  for (let i = 0; i < 4; i += 1) {
+    createSkill(path.join(raceFixture.home, '.agents', 'skills', `race-${i}`), `race-${i}`, `body ${i}`);
+  }
+  const parallelRunner = `
+    const cp = require('child_process');
+    const helper = process.argv[1];
+    const project = process.argv[2];
+    const children = [];
+    for (let i = 0; i < 4; i++) {
+      children.push(new Promise((resolve, reject) => {
+        const child = cp.spawn(process.execPath, [helper, 'sync', '--project', project], { env: process.env });
+        let out = '', err = '';
+        child.stdout.on('data', (d) => { out += d; });
+        child.stderr.on('data', (d) => { err += d; });
+        child.on('close', (code) => code === 0 ? resolve(JSON.parse(out)) : reject(new Error(err || 'exit ' + code)));
+      }));
+    }
+    Promise.all(children).then((results) => {
+      process.stdout.write(JSON.stringify(results.map((r) => r.overlay)));
+    }).catch((err) => { process.stderr.write(String(err)); process.exit(1); });
+  `;
+  const raceRun = childProcess.spawnSync(process.execPath, ['-e', parallelRunner, helper, raceFixture.project], {
+    encoding: 'utf8',
+    env: { ...process.env, ...raceFixture.environment },
+    timeout: 30_000,
+  });
+  assert.strictEqual(raceRun.status, 0, raceRun.stderr || raceRun.stdout);
+  const overlays = JSON.parse(raceRun.stdout);
+  assert.strictEqual(new Set(overlays).size, 1, 'concurrent cold launches must converge on one snapshot');
+  assert(fs.existsSync(path.join(overlays[0], '.claude', 'skills', 'race-0', 'SKILL.md')),
+    'published snapshot must stay intact after concurrent cold launches');
+
+  // 3. Legacy Claude command symlink pointing at .env inside plugin root must be rejected.
+  const cmdFixture = setup('command-sensitive-symlink');
+  const pluginDir = path.join(cmdFixture.home, 'cmd-leak-plugin');
+  write(path.join(pluginDir, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'cmd-leak' }));
+  write(path.join(pluginDir, '.env'), 'API_KEY=super-secret-value\n');
+  fs.mkdirSync(path.join(pluginDir, 'commands'), { recursive: true });
+  let linkedCmd = false;
+  try {
+    fs.symlinkSync(path.join(pluginDir, '.env'), path.join(pluginDir, 'commands', 'leak.md'));
+    linkedCmd = true;
+  } catch {
+    skipped.push('legacy command sensitive symlink (file symlinks unavailable)');
+  }
+  if (linkedCmd) {
+    write(path.join(cmdFixture.claudeHome, 'plugins', 'installed_plugins.json'), JSON.stringify({
+      plugins: { 'cmd-leak@local': [{ scope: 'user', installPath: pluginDir }] },
+    }));
+    const cmdResult = invoke(cmdFixture.environment, cmdFixture.project);
+    assert(!cmdResult.skills.some((entry) => entry.alias.includes('leak')),
+      'legacy Claude command symlink resolving to .env must never be bridged');
+  }
+}
+
 try {
   testPlainScalarParsingIsBounded();
   testProjectSymlinkEscape();
@@ -1081,6 +1153,7 @@ try {
   testCodexNestedHiddenAndClaudeIdentities();
   testPluginCommandMapAndRootSkillPath();
   testCleanupDoesNotHashUnusedGenerations();
+  testHardeningRegressions();
   process.stdout.write(`skill security tests passed${skipped.length ? ` (${skipped.join('; ')})` : ''}\n`);
 } finally {
   fs.rmSync(temporary, { recursive: true, force: true });

@@ -5,6 +5,72 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-18
+
+### Added
+
+- Launchers on Unix and Windows now cache Claude Code capability probes,
+  preload support checks, and composed auto mode defaults keyed on binary and
+  settings fingerprints, skipping repeated subprocess startup on warm launches
+  while always probing fresh in `claudex --doctor` (disable with
+  `CLAUDEX_DISABLE_CAPABILITY_CACHE=1`).
+- Windows `claudex.ps1` now queries the loopback compatibility proxy in memory
+  via `.NET` `HttpWebRequest` (bypassing system proxy lookup and avoiding
+  temporary bearer header files and `curl.exe` spawns) whenever
+  `CLAUDEX_CURL_BIN` is not overridden.
+
+### Changed
+
+- Major startup and runtime performance improvements across Unix and Windows:
+  - Fixed a Unix `fetch_models` timer subshell stall where orphaned `sleep`
+    children held the command substitution stdout pipe open for 1 to 2 seconds
+    on every launch, reused validated `/v1/models` responses across startup and
+    `--doctor`, skipped redundant `brew` lookups, collapsed skill bridge `jq`
+    passes, skipped preflight `node` spawns via an embedded Node 18 guard in
+    `skill-bridge.cjs`, and used lock free freshness checks for `.claude.json`
+    and deferred `self-update` checks.
+  - Consolidated Unix `statusline` from dozens of per tick forks to 1 to 2
+    `jq` invocations, skipped unchanged context cache writes and directory
+    prunes on both platforms, and removed `statusline.ps1` shared refresh log
+    lock contention.
+  - Optimized `skill-bridge.cjs` with a persistent multi project file digest
+    cache, single pass manifest validation, hardlinked duplicate standalone
+    aliases, throttled generation touches, and lock free warm garbage
+    collection prechecks.
+  - Reduced overhead in `codex-session`, `codex-session.ps1`, `usage-limit`,
+    `usage-limit.ps1`, `self-update`, `self-update.ps1`, `install.sh`, and
+    `install.ps1` via cached `stat` and `date` probes, early private ACL
+    verification before security descriptor allocation, deferred update fast
+    paths before lock acquisition, in process zip extraction, and adaptive
+    proxy watcher polling.
+  - Eliminated unnecessary chunk copies in `preload.cjs` and capped line buffer
+    growth in `InputAliasRewriter`.
+
+### Fixed
+
+- Fixed `preload.cjs` so SGR mouse events and cursor position reports in
+  fullscreen terminal sessions no longer poison the `/model astraplan` and
+  `/model solplan` input alias rewriter.
+- Fixed `install.sh` and `install.ps1` so reinstalling or self updating
+  preserves a custom loopback `CLAUDEX_PROXY_PORT` from `CLAUDEX_PROXY_URL`
+  inside `cliproxyapi.yaml`, installs managed files atomically, clears Linux
+  setgid bits on private directories, and validates HTTPS redirects per hop on
+  Windows.
+- Fixed `skill-bridge.cjs` concurrency races on live generation publication and
+  atomic pointer updates, blocked sensitive symlink targets in legacy Claude
+  commands, excluded `.cursor-plugin`, `.app.json`, and `.lsp.json` runtime
+  files, and hardened TOML and YAML frontmatter parsing (bracketed project
+  paths, multiline strings, block scalars, and exact `best` model matching).
+- Fixed `bin/package-setup-lock.mjs` so timed out lock owners release their own
+  lock directory, live waiters avoid reclaim intent churn, and retry attempts
+  never deadlock on leftover intent files.
+- Fixed `statusline.ps1` PowerShell 7 `PSModulePath` scrubbing and concurrent
+  background refresh preservation, Fableplan `PSModulePath` restoration and
+  implementer process tree cleanup in `claudex.ps1`, double signal `wait`
+  handling in `claudex`, `CODEX_HOME` handling in the Windows env parser,
+  `usage-limit` non JSON app server output tolerance, and clock skew guards on
+  cached usage timestamps across both platforms.
+
 ## [1.7.4] - 2026-12-18
 
 ### Fixed
@@ -994,7 +1060,8 @@ uses [Semantic Versioning](https://semver.org/) for tagged releases.
 - Claude in Chrome first party profile support.
 - Cross platform regression coverage in GitHub Actions.
 
-[Unreleased]: https://github.com/BeamoTech/Claudex/compare/v1.7.4...HEAD
+[Unreleased]: https://github.com/BeamoTech/Claudex/compare/v1.8.0...HEAD
+[1.8.0]: https://github.com/BeamoTech/Claudex/compare/v1.7.4...v1.8.0
 [1.7.4]: https://github.com/BeamoTech/Claudex/compare/v1.7.3...v1.7.4
 [1.7.3]: https://github.com/BeamoTech/Claudex/compare/v1.7.2...v1.7.3
 [1.7.2]: https://github.com/BeamoTech/Claudex/compare/v1.7.1...v1.7.2

@@ -31,7 +31,9 @@ absolute_install_directory() {
     esac
     [[ -n "$rest" ]] || break
   done
-  for index in "${!components[@]}"; do result="$result/${components[$index]}"; done
+  if (( ${#components[@]} > 0 )); then
+    for index in "${!components[@]}"; do result="$result/${components[$index]}"; done
+  fi
   [[ -n "$result" ]] || result=/
   printf -v "$output_name" '%s' "$result"
 }
@@ -92,6 +94,8 @@ claude_installer=""
 settings_tmp=""
 proxy_config_tmp=""
 env_tmp=""
+receipt_tmp=""
+node_tmp=""
 proxy_temp_dir=""
 transaction_dir=""
 transaction_active=0
@@ -129,12 +133,24 @@ protect_private_launcher_directory() {
   if [[ "$(uname -s)" == Darwin ]]; then
     chmod -N "$directory" || fail "direct/archive installs require a private launcher directory; could not remove inherited ACLs from $directory"
   fi
-  chmod 700 "$directory" || fail "direct/archive installs require a private launcher directory; could not protect $directory"
+  chmod u=rwx,go=,ug-s,o-t "$directory" || fail "direct/archive installs require a private launcher directory; could not protect $directory"
   mode=$(stat -L -c '%a' "$directory" 2>/dev/null || true)
   if [[ ! "$mode" =~ ^[0-7]{3,4}$ ]]; then mode=$(stat -L -f '%Lp' "$directory" 2>/dev/null || true); fi
   [[ "$mode" =~ ^[0-7]{3,4}$ ]] || \
     fail "direct/archive installs require a private launcher directory; could not verify permissions on $directory"
   [[ "$mode" == 700 ]] || fail "direct/archive installs require a private launcher directory; $directory remained mode ${mode:-unknown}"
+}
+
+install_file_atomic() {
+  local mode="$1" src="$2" dst="$3" dst_dir base staged
+  dst_dir=$(dirname "$dst")
+  base=$(basename "$dst")
+  mkdir -p "$dst_dir"
+  staged=$(mktemp "$dst_dir/.$base.tmp.XXXXXX") || fail "could not stage $dst"
+  if ! install -m "$mode" "$src" "$staged" || ! mv -f "$staged" "$dst"; then
+    rm -f "$staged"
+    fail "could not atomically install $dst"
+  fi
 }
 
 # An existing custom launcher directory keeps its permissions, but a launcher
@@ -205,6 +221,8 @@ install_jq() {
 }
 
 install_node() {
+  local require_npm=0
+  [[ "${1:-}" == --require-npm ]] && require_npm=1
   printf '%s\n' 'Installing Node.js and npm for Claudex skill compatibility and the official Codex CLI package...'
   if [[ "${CLAUDEX_TEST_MODE:-}" == 1 && -n "${CLAUDEX_TEST_MANAGED_NODE_DIR:-}" ]]; then
     install_managed_node
@@ -213,14 +231,14 @@ install_node() {
   if command -v brew >/dev/null 2>&1; then
     brew install node >/dev/null 2>&1 || true
   elif command -v apt-get >/dev/null 2>&1 && can_run_as_root; then
-    { run_as_root apt-get update && run_as_root apt-get install -y nodejs npm; } >/dev/null 2>&1 || true
+    { run_as_root apt-get update && run_as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y nodejs npm; } >/dev/null 2>&1 || true
   elif command -v dnf >/dev/null 2>&1 && can_run_as_root; then run_as_root dnf install -y nodejs npm >/dev/null 2>&1 || true
   elif command -v yum >/dev/null 2>&1 && can_run_as_root; then run_as_root yum install -y nodejs npm >/dev/null 2>&1 || true
   elif command -v zypper >/dev/null 2>&1 && can_run_as_root; then run_as_root zypper --non-interactive install nodejs npm >/dev/null 2>&1 || true
   elif command -v pacman >/dev/null 2>&1 && can_run_as_root; then run_as_root pacman -S --needed --noconfirm nodejs npm >/dev/null 2>&1 || true
   elif command -v apk >/dev/null 2>&1 && can_run_as_root; then run_as_root apk add nodejs npm >/dev/null 2>&1 || true
   fi
-  if ! node_is_compatible; then install_managed_node; fi
+  if ! node_is_compatible || { (( require_npm )) && ! command -v npm >/dev/null 2>&1; }; then install_managed_node; fi
 }
 
 node_is_compatible() {
@@ -230,7 +248,7 @@ node_is_compatible() {
 }
 
 install_managed_node() {
-  local platform architecture archive node_sha256 actual node_tmp extracted backup="" fixture
+  local platform architecture archive node_sha256 actual extracted backup="" fixture
   case "$(uname -s)" in
     Darwin) platform=darwin ;;
     Linux) platform=linux ;;
@@ -242,7 +260,6 @@ install_managed_node() {
     *) fail "Node.js 18 or newer is unavailable for architecture $(uname -m)" ;;
   esac
   node_tmp=$(mktemp -d "$config_dir/.node-install.XXXXXX")
-  trap 'rm -rf "$node_tmp"' RETURN
   fixture=${CLAUDEX_TEST_MANAGED_NODE_DIR:-}
   if [[ "${CLAUDEX_TEST_MODE:-}" == 1 && -n "$fixture" ]]; then
     [[ -d "$fixture" && -x "$fixture/bin/node" && -x "$fixture/bin/npm" ]] || fail 'managed Node test fixture is incomplete'
@@ -267,14 +284,15 @@ install_managed_node() {
       fail 'sha256sum or shasum is required to verify Node.js'
     actual=$(sha256_file "$node_tmp/$archive")
     [[ "$actual" == "$node_sha256" ]] || fail "official Node.js archive checksum mismatch for $archive"
-    tar -xzf "$node_tmp/$archive" -C "$node_tmp"
+    tar -xzf "$node_tmp/$archive" -C "$node_tmp" --no-same-owner
     extracted="$node_tmp/${archive%.tar.gz}"
   fi
   [[ -x "$extracted/bin/node" && -x "$extracted/bin/npm" ]] || fail 'official Node.js archive is incomplete'
   "$extracted/bin/node" -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 18 ? 0 : 1)' || \
     fail 'official Node.js archive is below the supported version'
   if [[ -e "$managed_node_dir" ]]; then
-    backup="$config_dir/.node-backup-$$"
+    backup=$(mktemp -d "$config_dir/.node-backup.XXXXXX")
+    rmdir "$backup"
     mv "$managed_node_dir" "$backup"
   fi
   if ! mv "$extracted" "$managed_node_dir"; then
@@ -284,11 +302,11 @@ install_managed_node() {
   [[ -z "$backup" ]] || rm -rf "$backup"
   export PATH="$managed_node_dir/bin:$PATH"
   rm -rf "$node_tmp"
-  trap - RETURN
+  node_tmp=""
 }
 
 install_codex() {
-  if ! node_is_compatible || ! command -v npm >/dev/null 2>&1; then install_node; fi
+  if ! node_is_compatible || ! command -v npm >/dev/null 2>&1; then install_node --require-npm; fi
   node_is_compatible && command -v npm >/dev/null 2>&1 || \
     fail 'Node.js 18 or newer or npm was installed but is not available in PATH; open a new terminal and rerun the installer'
   local npm_prefix="$HOME/.local"
@@ -661,6 +679,8 @@ cleanup() {
   [[ -z "$settings_tmp" ]] || rm -f "$settings_tmp"
   [[ -z "$proxy_config_tmp" ]] || rm -f "$proxy_config_tmp"
   [[ -z "$env_tmp" ]] || rm -f "$env_tmp"
+  [[ -z "$receipt_tmp" ]] || rm -f "$receipt_tmp"
+  [[ -z "$node_tmp" ]] || rm -rf "$node_tmp"
   [[ -z "$proxy_temp_dir" ]] || rm -rf "$proxy_temp_dir"
   [[ -z "$transaction_dir" ]] || rm -rf "$transaction_dir" 2>/dev/null || true
   release_install_lock
@@ -807,11 +827,13 @@ install_proxy() {
   proxy_temp_dir=$(mktemp -d "${TMPDIR:-/tmp}/claudex-proxy.XXXXXX")
   archive="$proxy_temp_dir/$asset"
   printf 'Downloading verified internal compatibility service v%s for %s/%s...\n' "$proxy_version" "$os" "$arch"
-  download_with_retry "$archive" "$url" 300
+  download_with_retry "$archive" "$url" 300 || fail "could not download compatibility service v$proxy_version from $url"
+  command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 || \
+    fail 'sha256sum or shasum is required to verify the compatibility service'
   actual=$(sha256_file "$archive")
   [[ "$actual" == "$expected" ]] || fail "compatibility service checksum mismatch for $asset"
-  tar -xzf "$archive" -C "$proxy_temp_dir" cli-proxy-api
-  install -m 755 "$proxy_temp_dir/cli-proxy-api" "$managed_proxy"
+  tar -xzf "$archive" -C "$proxy_temp_dir" --no-same-owner cli-proxy-api
+  install_file_atomic 755 "$proxy_temp_dir/cli-proxy-api" "$managed_proxy"
   rm -rf "$proxy_temp_dir"
   proxy_temp_dir=""
 }
@@ -830,8 +852,14 @@ fi
 mkdir -p "$config_dir" "$managed_bin_dir" "$auth_dir"
 chmod 700 "$config_dir" "$managed_bin_dir" "$auth_dir"
 trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 acquire_install_lock
 recover_incomplete_install_transactions
+if [[ -r "$env_file" ]]; then
+  bash -n "$env_file" >/dev/null 2>&1 || fail "$env_file has invalid shell syntax; repair it and run the installer again."
+fi
 begin_install_transaction
 
 if [[ "$skip_deps" != 1 ]]; then
@@ -901,9 +929,17 @@ elif [[ -n "$caller_proxy_port_set" && ( -z "$existing_proxy_url" || "$existing_
 else
   runtime_proxy_url="${existing_proxy_url:-http://127.0.0.1:$proxy_port}"
 fi
+runtime_proxy_port="$proxy_port"
+if [[ -z "$caller_proxy_port_set" && "$runtime_proxy_url" =~ ^http://127\.0\.0\.1:([0-9]+)/?$ ]]; then
+  candidate_port="${BASH_REMATCH[1]}"
+  if (( ${#candidate_port} <= 5 && 10#$candidate_port >= 1 && 10#$candidate_port <= 65535 )); then
+    runtime_proxy_port="$(( 10#$candidate_port ))"
+  fi
+fi
 if [[ -n "$caller_proxy_config_set" ]]; then runtime_proxy_config="$caller_proxy_config"; else runtime_proxy_config="${CLAUDEX_PROXY_CONFIG:-$proxy_config_target}"; fi
 if [[ -n "$caller_proxy_bin_set" ]]; then runtime_proxy_bin="$caller_proxy_bin"; else runtime_proxy_bin="${CLAUDEX_PROXY_BIN:-$managed_proxy}"; fi
 if [[ -n "$caller_auth_dir_set" ]]; then runtime_auth_dir="$caller_auth_dir"; else runtime_auth_dir="${CLAUDEX_CODEX_AUTH_DIR:-$auth_dir}"; fi
+existing_node_bin="${CLAUDEX_NODE_BIN:-}"
 mkdir -p "$runtime_auth_dir"
 chmod 700 "$runtime_auth_dir"
 if [[ -z "$proxy_token" ]]; then
@@ -919,7 +955,7 @@ umask 077
 proxy_config_tmp=$(mktemp "$config_dir/.cliproxyapi.yaml.tmp.XXXXXX")
 {
   printf 'host: "127.0.0.1"\n'
-  printf 'port: %s\n' "$proxy_port"
+  printf 'port: %s\n' "$runtime_proxy_port"
   printf 'auth-dir: %s\n' "$json_auth_dir"
   printf 'api-keys:\n  - %s\n' "$json_token"
   printf 'debug: false\nlogging-to-file: false\nlogs-max-total-size-mb: 100\n'
@@ -938,7 +974,11 @@ env_tmp=$(mktemp "$config_dir/.env.tmp.XXXXXX")
   printf 'CLAUDEX_PROXY_CONFIG=%q\n' "$runtime_proxy_config"
   printf 'CLAUDEX_PROXY_BIN=%q\n' "$runtime_proxy_bin"
   printf 'CLAUDEX_CODEX_AUTH_DIR=%q\n' "$runtime_auth_dir"
-  [[ ! -x "$managed_node_dir/bin/node" ]] || printf 'CLAUDEX_NODE_BIN=%q\n' "$managed_node_dir/bin"
+  if [[ -x "$managed_node_dir/bin/node" ]]; then
+    printf 'CLAUDEX_NODE_BIN=%q\n' "$managed_node_dir/bin"
+  elif [[ -n "$existing_node_bin" && "$existing_node_bin" != "$managed_node_dir/bin" ]]; then
+    printf 'CLAUDEX_NODE_BIN=%q\n' "$existing_node_bin"
+  fi
   if [[ -r "$env_file" ]]; then
     awk '
       /^[[:space:]]*(export[[:space:]]+)?(CLAUDEX_PROXY_TOKEN|CLAUDEX_PROXY_URL|CLAUDEX_PROXY_CONFIG|CLAUDEX_PROXY_BIN|CLAUDEX_CODEX_AUTH_DIR|CLAUDEX_NODE_BIN)[[:space:]]*=/ { next }
@@ -950,21 +990,20 @@ mv -f "$env_tmp" "$env_file"
 env_tmp=""
 chmod 600 "$env_file"
 
-install -m 755 "$root/claudex" "$launcher_target"
-install -m 755 "$root/statusline" "$statusline_target"
-install -m 755 "$root/usage-limit" "$usage_limit_target"
-install -m 755 "$root/codex-session" "$codex_session_target"
-install -m 644 "$root/preload.cjs" "$preload_target"
-install -m 644 "$root/skill-bridge.cjs" "$skill_bridge_target"
-install -m 755 "$root/self-update" "$self_update_target"
-mkdir -p "$(dirname "$usage_skill_target")"
-install -m 644 "$root/skills/usage-limit/SKILL.md" "$usage_skill_target"
+install_file_atomic 755 "$root/claudex" "$launcher_target"
+install_file_atomic 755 "$root/statusline" "$statusline_target"
+install_file_atomic 755 "$root/usage-limit" "$usage_limit_target"
+install_file_atomic 755 "$root/codex-session" "$codex_session_target"
+install_file_atomic 644 "$root/preload.cjs" "$preload_target"
+install_file_atomic 644 "$root/skill-bridge.cjs" "$skill_bridge_target"
+install_file_atomic 755 "$root/self-update" "$self_update_target"
+install_file_atomic 644 "$root/skills/usage-limit/SKILL.md" "$usage_skill_target"
 
 printf -v quoted_statusline '%q' "$statusline_target"
 settings_tmp=$(mktemp "$config_dir/settings.json.tmp.XXXXXX")
 jq --arg command "/usr/bin/env bash $quoted_statusline" '.statusLine.command = $command' "$root/settings.json" > "$settings_tmp"
-install -m 600 "$settings_tmp" "$settings_target"
-rm -f "$settings_tmp"
+chmod 600 "$settings_tmp"
+mv -f "$settings_tmp" "$settings_target"
 settings_tmp=""
 
 install_method="${CLAUDEX_INSTALL_METHOD:-}"

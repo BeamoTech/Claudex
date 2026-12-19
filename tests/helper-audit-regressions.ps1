@@ -137,13 +137,48 @@ function Invoke-Helper([string] $Script, [string[]] $Arguments, [string] $HostPa
 
 # claudex.ps1 runs `& $usageHelper @usageArguments` in process. Reproduce that
 # array splatting exactly: `powershell -File` would instead strip one dash and
-# bind `--json` by name, hiding the positional binding bug.
+# bind `--json` by name, hiding the positional binding bug. Use ProcessStartInfo
+# so Windows PowerShell 5.1 does not feed mixed CLIXML progress and plain-text
+# stderr through its parent CLIXML stream parser.
+function Invoke-EncodedHelper([string] $Command) {
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Command))
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName = $shell
+    $psi.Arguments = "-NoLogo -NoProfile -NonInteractive -OutputFormat Text -ExecutionPolicy Bypass -EncodedCommand $encoded"
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $process = [Diagnostics.Process]::Start($psi)
+    try {
+        $process.StandardInput.Close()
+        $outTask = $process.StandardOutput.ReadToEndAsync()
+        $errTask = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit(60000)) {
+            try { $process.Kill() } catch { }
+            throw 'encoded helper timed out after 60s'
+        }
+        $stdout = $outTask.GetAwaiter().GetResult()
+        $stderr = $errTask.GetAwaiter().GetResult()
+        $cleanStderr = [regex]::Replace($stderr, '(?s)#<\s*CLIXML\r?\n<Objs\b[^>]*>.*?</Objs>', '')
+        $combined = if ($stdout.Length -gt 0 -and $cleanStderr.Length -gt 0) {
+            $stdout + $cleanStderr
+        } elseif ($stdout.Length -gt 0) {
+            $stdout
+        } else {
+            $cleanStderr
+        }
+        return [pscustomobject]@{ ExitCode = $process.ExitCode; Output = $combined }
+    } finally {
+        $process.Dispose()
+    }
+}
+
 function Invoke-SplattedHelper([string] $Script, [string[]] $Arguments) {
     $quoted = @($Arguments | ForEach-Object { "'" + $_.Replace("'", "''") + "'" }) -join ', '
-    $command = "`$forwarded = @($quoted); & '" + $Script.Replace("'", "''") + "' @forwarded; exit `$LASTEXITCODE"
-    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
-    $output = & $shell -NoLogo -NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded 2>&1 | Out-String
-    return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = $output }
+    $command = "`$ProgressPreference = 'SilentlyContinue'; `$forwarded = @($quoted); & '" + $Script.Replace("'", "''") + "' @forwarded; exit `$LASTEXITCODE"
+    return Invoke-EncodedHelper $command
 }
 
 function Start-Helper([string] $Script, [string[]] $Arguments, [string] $LogBase) {
@@ -349,9 +384,9 @@ function Test-UsageLimitArgumentBinding {
         }
     }
     # claudex.ps1 forwards no options as a splatted $null.
-    $command = "`$forwarded = `$null; & '" + $usageHelper.Replace("'", "''") + "' @forwarded; exit `$LASTEXITCODE"
-    $output = & $shell -NoLogo -NoProfile -ExecutionPolicy Bypass -EncodedCommand ([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))) 2>&1 | Out-String
-    if ($LASTEXITCODE -ne 0 -or $output.Contains('unknown argument')) { Write-Fail $name "a forwarded null argument was rejected: $output"; return }
+    $command = "`$ProgressPreference = 'SilentlyContinue'; `$forwarded = `$null; & '" + $usageHelper.Replace("'", "''") + "' @forwarded; exit `$LASTEXITCODE"
+    $nullResult = Invoke-EncodedHelper $command
+    if ($nullResult.ExitCode -ne 0 -or $nullResult.Output.Contains('unknown argument')) { Write-Fail $name "a forwarded null argument was rejected: $($nullResult.Output)"; return }
     $result = Invoke-SplattedHelper $usageHelper @('--cached')
     if ($result.ExitCode -ne 0 -or -not $result.Output.Contains('Codex 5-hour: 75% remaining')) { Write-Fail $name "--cached did not render the cached detail: $($result.Output)"; return }
     Write-UsageFixture $caseRoot '{"plan_type":"plus","rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":40,"limit_window_seconds":18000,"reset_at":0}}}'

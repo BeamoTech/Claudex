@@ -528,6 +528,98 @@ Write-Output 'STATUSLINE_TR_OK'
         Write-Fail 'bootstrap.ps1 clears and restores PSModulePath around powershell.exe' 'PSModulePath guard missing from bootstrap.ps1'
     }
 
+    # Regression: statusline.ps1 strips inherited PowerShell 7 PSModulePath and
+    # preserves valid cached usage summary even when triggering background refresh.
+    $slCase = Join-Path $temporary 'statusline-ps7-refresh'
+    $slCfg = Join-Path $slCase 'config'
+    $slCache = Join-Path $slCfg 'usage-cache'
+    [IO.Directory]::CreateDirectory($slCache) | Out-Null
+    $staleAt = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - 600
+    [IO.File]::WriteAllText((Join-Path $slCache 'summary'), '5h 82% | wk 91%', $utf8)
+    [IO.File]::WriteAllText((Join-Path $slCache 'last-success'), "$staleAt`n", $utf8)
+    [IO.File]::WriteAllText((Join-Path $slCfg 'usage-limit.ps1'), "exit 0`n", $utf8)
+    $slPayloadJson = Join-Path $slCase 'payload.json'
+    [IO.File]::WriteAllText($slPayloadJson, '{"session_id":"sl-ps7-test","model":{"id":"gpt-6.3-astra"},"context_window":{"used_percentage":42}}', $utf8)
+    $slStart = New-Object Diagnostics.ProcessStartInfo
+    $slStart.FileName = 'cmd.exe'
+    $slStart.Arguments = '/d /c "type "' + $slPayloadJson + '" | "' + $powerShell51 + '" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "' + (Join-Path $productRoot 'statusline.ps1') + '""'
+    $slStart.UseShellExecute = $false
+    $slStart.CreateNoWindow = $true
+    $slStart.RedirectStandardOutput = $true
+    $slStart.RedirectStandardError = $true
+    $slStart.EnvironmentVariables['CLAUDEX_CONFIG_DIR'] = $slCfg
+    $slStart.EnvironmentVariables['CLAUDE_CONFIG_DIR'] = $slCfg
+    $slStart.EnvironmentVariables['CLAUDEX_USAGE_DISPLAY'] = 'on'
+    $slStart.EnvironmentVariables['CLAUDEX_USAGE_REFRESH_SECONDS'] = '60'
+    $slStart.EnvironmentVariables['CLAUDEX_USAGE_MAX_STALE_SECONDS'] = '86400'
+    $slStart.EnvironmentVariables['CLAUDEX_STATUSLINE_COLUMNS'] = '200'
+    $slStart.EnvironmentVariables['PSModulePath'] = 'C:\Program Files\PowerShell\7\Modules;C:\Windows\system32\WindowsPowerShell\v1.0\Modules'
+    $slProc = New-Object Diagnostics.Process
+    $slProc.StartInfo = $slStart
+    try {
+        [void] $slProc.Start()
+        $slOut = $slProc.StandardOutput.ReadToEnd()
+        $slErr = $slProc.StandardError.ReadToEnd()
+        $slProc.WaitForExit()
+        if ($slProc.ExitCode -eq 0 -and $slOut.Contains('42% context') -and $slOut.Contains('5h 82% | wk 91%')) {
+            Write-Pass 'statusline.ps1 scrubs PS7 PSModulePath and preserves cached usage during refresh'
+        } else {
+            Write-Fail 'statusline.ps1 scrubs PS7 PSModulePath and preserves cached usage during refresh' "exit=$($slProc.ExitCode) out=$slOut err=$slErr"
+        }
+    } finally {
+        $slProc.Dispose()
+    }
+
+    # Regression: install.ps1 preserves custom loopback port from CLAUDEX_PROXY_URL
+    # in cliproxyapi.yaml across reinstalls when CLAUDEX_PROXY_PORT is unset.
+    $portCase = Join-Path $temporary 'custom-port-install'
+    $portHome = Join-Path $portCase 'home'
+    $portCfg = Join-Path $portHome '.config\claudex'
+    $portBin = Join-Path $portHome 'bin'
+    $portFakeBin = Join-Path $portCase 'fake-bin'
+    foreach ($d in @($portHome, $portCfg, $portBin, $portFakeBin, (Join-Path $portHome '.codex'))) { [IO.Directory]::CreateDirectory($d) | Out-Null }
+    [IO.File]::WriteAllText((Join-Path $portFakeBin 'codex.cmd'), "@echo off`r`nexit /b 0`r`n", $utf8)
+    [IO.File]::WriteAllText((Join-Path $portFakeBin 'claude.cmd'), "@echo off`r`necho 2.9.0`r`n", $utf8)
+    [IO.File]::WriteAllText((Join-Path $portFakeBin 'cliproxyapi.exe'), 'stub', $utf8)
+    [IO.File]::WriteAllText((Join-Path $portCfg 'env'), "CLAUDEX_PROXY_TOKEN=port-test-token`r`nCLAUDEX_PROXY_URL=http://127.0.0.1:9444`r`n", $utf8)
+    $portStart = New-Object Diagnostics.ProcessStartInfo
+    $portStart.FileName = $powerShell51
+    $portStart.Arguments = '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + (Join-Path $productRoot 'install.ps1') + '"'
+    $portStart.UseShellExecute = $false
+    $portStart.CreateNoWindow = $true
+    $portStart.RedirectStandardOutput = $true
+    $portStart.RedirectStandardError = $true
+    $portStart.EnvironmentVariables['USERPROFILE'] = $portHome
+    $portStart.EnvironmentVariables['HOME'] = $portHome
+    $portStart.EnvironmentVariables['LOCALAPPDATA'] = Join-Path $portHome 'AppData\Local'
+    [IO.Directory]::CreateDirectory((Join-Path $portHome 'AppData\Local')) | Out-Null
+    $portStart.EnvironmentVariables['CLAUDEX_CONFIG_DIR'] = $portCfg
+    $portStart.EnvironmentVariables['CLAUDEX_BIN_DIR'] = $portBin
+    $portStart.EnvironmentVariables['CLAUDEX_SKIP_DEPENDENCY_INSTALL'] = '1'
+    $portStart.EnvironmentVariables['CLAUDEX_SKIP_SERVICE_START'] = '1'
+    $portStart.EnvironmentVariables['CLAUDEX_SKIP_CLAUDE_UPDATE'] = '1'
+    $portStart.EnvironmentVariables['CLAUDEX_INSTALL_METHOD'] = 'archive'
+    $portStart.EnvironmentVariables.Remove('CLAUDEX_PROXY_PORT')
+    $portStart.EnvironmentVariables.Remove('CLAUDEX_PROXY_URL')
+    $portStart.EnvironmentVariables['PATH'] = "$portFakeBin;$($env:PATH)"
+    $portProc = New-Object Diagnostics.Process
+    $portProc.StartInfo = $portStart
+    try {
+        [void] $portProc.Start()
+        $portOut = $portProc.StandardOutput.ReadToEnd()
+        $portErr = $portProc.StandardError.ReadToEnd()
+        $portProc.WaitForExit()
+        $portYaml = if (Test-Path -LiteralPath (Join-Path $portCfg 'cliproxyapi.yaml')) { [IO.File]::ReadAllText((Join-Path $portCfg 'cliproxyapi.yaml')) } else { '' }
+        $portEnvOut = if (Test-Path -LiteralPath (Join-Path $portCfg 'env')) { [IO.File]::ReadAllText((Join-Path $portCfg 'env')) } else { '' }
+        if ($portProc.ExitCode -eq 0 -and $portYaml -match '(?m)^port:\s*9444\s*$' -and $portEnvOut.Contains('http://127.0.0.1:9444')) {
+            Write-Pass 'install.ps1 preserves custom loopback proxy port across reinstalls'
+        } else {
+            Write-Fail 'install.ps1 preserves custom loopback proxy port across reinstalls' "exit=$($portProc.ExitCode) yaml=$portYaml err=$portErr"
+        }
+    } finally {
+        $portProc.Dispose()
+    }
+
     if ($failures.Count -gt 0) {
         throw ("Windows issues regressions failed:`n" + ($failures -join "`n"))
     }

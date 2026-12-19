@@ -254,6 +254,61 @@ function runPackageSetup(wrapper, env) {
   assert.equal(JSON.parse(fs.readFileSync(path.join(serviceConfig, 'package-manager.json'), 'utf8')).version, '9.9.8',
     'package setup did not write its completion marker');
 
+  // An owner waiting on an active reclaim intent that hits its deadline must
+  // release its own lock instead of leaving an orphaned live-PID lock behind.
+  const timeoutLock = path.join(temporary, 'timeout-release.lock');
+  const timeoutIntentDir = `${timeoutLock}.reclaim-intents`;
+  let clock = 1_000_000;
+  const timedOutGen = acquireSetupLock(timeoutLock, {
+    generation: 'timeout-owner',
+    timeoutMs: 100,
+    pollMs: 60,
+    now: () => clock,
+    sleep: (ms) => { clock += ms; },
+    isProcessAlive: () => true,
+    beforeOwnerWrite: () => {
+      fs.mkdirSync(timeoutIntentDir, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(path.join(timeoutIntentDir, `${process.pid}.blocker.json`),
+        `${JSON.stringify({ pid: process.pid, generation: 'blocker', startedAt: new Date(clock).toISOString() })}\n`);
+    },
+  });
+  assert.equal(timedOutGen, null, 'timed-out acquisition must return null');
+  assert.equal(fs.existsSync(timeoutLock), false, 'timed-out owner must release its own lock directory');
+
+  // A waiter observing a live owner must not publish reclaim-intent churn on
+  // every poll tick.
+  const liveLock = path.join(temporary, 'live-peek.lock');
+  writeOwner(liveLock, { pid: process.pid, generation: 'live-holder', startedAt: new Date().toISOString() });
+  let livePolls = 0;
+  const liveWait = acquireSetupLock(liveLock, {
+    generation: 'live-waiter',
+    staleGraceMs: 60_000,
+    isProcessAlive: () => true,
+    shouldContinue: () => { livePolls += 1; return livePolls < 3; },
+    sleep: () => {},
+  });
+  assert.equal(liveWait, null);
+  assert.equal(fs.existsSync(`${liveLock}.reclaim-intents`), false,
+    'live waiter must not create reclaim-intents while holder is alive and fresh');
+
+  // A leftover intent file matching attempt 1 must not deadlock later retries.
+  const retryLock = path.join(temporary, 'retry-intent.lock');
+  const retryIntentDir = `${retryLock}.reclaim-intents`;
+  writeOwner(retryLock, { pid: 99999997, generation: 'dead-holder', startedAt: '2020-01-01T00:00:00.000Z' }, 10_000);
+  fs.mkdirSync(retryIntentDir, { recursive: true, mode: 0o700 });
+  const preExistingIntent = path.join(retryIntentDir, `${process.pid}.retry-gen.1.json`);
+  fs.writeFileSync(preExistingIntent, `${JSON.stringify({ pid: 99999996, generation: 'stale-intent', startedAt: '2020-01-01T00:00:00.000Z' })}\n`);
+  const oldTime = new Date(Date.now() - 10_000);
+  fs.utimesSync(preExistingIntent, oldTime, oldTime);
+  const recoveredGen = acquireSetupLock(retryLock, {
+    generation: 'retry-gen',
+    staleGraceMs: 1,
+    isProcessAlive: (pid) => pid === process.pid,
+    sleep: () => {},
+  });
+  assert.equal(recoveredGen, 'retry-gen', 'monotonically numbered intent retry must recover past a conflicting intent file');
+  assert.equal(releaseSetupLock(retryLock, recoveredGen), true);
+
   fs.rmSync(temporary, { recursive: true, force: true });
   process.stdout.write('package setup lock tests passed\n');
 })().catch((error) => {

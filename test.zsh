@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# test.zsh mutates a single fake claude stub via FAKE_CLAUDE_* and
+# FAKE_AUTO_MODE_* environment variables without changing the file's stat
+# metadata. Dedicated capability/auto-mode cache regressions live in
+# tests/helper-audit-regressions.sh.
+export CLAUDEX_DISABLE_CAPABILITY_CACHE=1
+
 readonly root="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

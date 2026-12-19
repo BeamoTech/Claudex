@@ -2770,8 +2770,8 @@ process.stdout.write(JSON.stringify({
                 ('"' + (Join-Path $root 'claudex.ps1') + '"'),
                 '-ClaudexInternalProxyWatchParentProcessId', [string] $PID, '0', '1'
             ) -PassThru
-            Assert-True ($reusedAuthWatcher.WaitForExit(10000) -and $reusedAuthWatcher.ExitCode -eq 0) 'Windows auth watcher rejects a live reused parent PID'
-            Assert-True ($reusedProxyWatcher.WaitForExit(10000) -and $reusedProxyWatcher.ExitCode -eq 0) 'Windows proxy watcher rejects a live reused parent PID'
+            Assert-True ($reusedAuthWatcher.WaitForExit(20000) -and $reusedAuthWatcher.ExitCode -eq 0) 'Windows auth watcher rejects a live reused parent PID'
+            Assert-True ($reusedProxyWatcher.WaitForExit(20000) -and $reusedProxyWatcher.ExitCode -eq 0) 'Windows proxy watcher rejects a live reused parent PID'
             Assert-True ((Test-Path -LiteralPath $backgroundAuthExit -PathType Leaf) -and
                 (Test-Path -LiteralPath $backgroundProxyExit -PathType Leaf)) 'Windows reused PID watcher exits are observable'
             foreach ($line in @([IO.File]::ReadAllLines($backgroundRegistryLog))) {

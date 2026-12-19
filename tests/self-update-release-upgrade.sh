@@ -89,7 +89,7 @@ cat > "$temporary/install-shim/install" <<EOF
 #!/usr/bin/env bash
 "$(command -v install)" "\$@" || exit
 destination="\${!#}"
-[[ "\$destination" != "$bin_dir/claudex" ]] || ls -i "\$destination" | awk '{print \$1}' > "$temporary/installed-launcher-inode"
+[[ "\$destination" != "$bin_dir/claudex" && "\$destination" != "$bin_dir/.claudex.tmp."* ]] || ls -i "\$destination" | awk '{print \$1}' > "$temporary/installed-launcher-inode"
 EOF
 chmod +x "$temporary/install-shim/install"
 launcher_before=$(cat "$bin_dir/claudex")

@@ -389,6 +389,22 @@ grep -Fx "https://github.com/router-for-me/CLIProxyAPI/releases/download/v$pinne
 grep -F 'compatibility service checksum mismatch' "$temporary/proxy-refresh.err" >/dev/null
 [[ "$("$refresh_config/bin/cliproxyapi" -version)" == 'Version: 7.2.80' ]]
 
+# Reinstalling without CLAUDEX_PROXY_PORT set must preserve an existing custom
+# loopback port from CLAUDEX_PROXY_URL inside cliproxyapi.yaml.
+custom_port_home="$temporary/custom-port-home"
+custom_port_config="$custom_port_home/.config/claudex"
+mkdir -p "$custom_port_config" "$custom_port_home/.codex"
+cp "$home/.codex/auth.json" "$custom_port_home/.codex/auth.json"
+printf 'CLAUDEX_PROXY_TOKEN=custom-port-token\nCLAUDEX_PROXY_URL=http://127.0.0.1:9444\n' > "$custom_port_config/env"
+env -u CLAUDEX_PROXY_PORT -u CLAUDEX_PROXY_URL \
+  HOME="$custom_port_home" PATH="$fake_bin:$PATH" \
+  CLAUDEX_CONFIG_DIR="$custom_port_config" CLAUDEX_BIN_DIR="$custom_port_home/.local/bin" \
+  CLAUDEX_SKIP_DEPENDENCY_INSTALL=1 CLAUDEX_SKIP_SERVICE_START=1 CLAUDEX_SKIP_CLAUDE_UPDATE=1 \
+  CLAUDEX_INSTALL_METHOD=archive CLAUDEX_TEST_REAL_STAT="$real_stat" \
+  "$root/install.sh" >/dev/null
+grep -Fx 'port: 9444' "$custom_port_config/cliproxyapi.yaml" >/dev/null
+grep -F 'CLAUDEX_PROXY_URL=http://127.0.0.1:9444' "$custom_port_config/env" >/dev/null
+
 # Cross-platform source checks enforce the Windows installer ACL policy even on
 # Unix CI: direct/archive bin directories are private, while package-manager
 # shim directories retain their package-owned ACLs.

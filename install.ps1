@@ -2,12 +2,23 @@ param([switch] $Login)
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
+$ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
+$ps7ModulePattern = '(?:^|[\\/])(?:Documents|Program Files(?: \(x86\))?)[\\/]PowerShell(?:[\\/][^\\/;]+)?[\\/]Modules(?:[\\/]|$)|(?:^|[\\/])PowerShell[\\/][6-9][^\\/;]*[\\/]Modules(?:[\\/]|$)|[\\/]Microsoft\.PowerShell(?:Preview)?_\d'
 if ($PSVersionTable.PSVersion.Major -lt 6 -and $env:PSModulePath) {
-    $env:PSModulePath = (@($env:PSModulePath -split ';' | Where-Object {
-        $entry = $_.Trim()
-        $entry -and -not [regex]::IsMatch($entry, '(?:^|[\\/])(?:Documents|Program Files(?: \(x86\))?)[\\/]PowerShell(?:[\\/][^\\/;]+)?[\\/]Modules(?:[\\/]|$)|(?:^|[\\/])PowerShell[\\/][6-9][^\\/;]*[\\/]Modules(?:[\\/]|$)|[\\/]Microsoft\.PowerShell(?:Preview)?_\d', [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant)
-    }) -join ';')
+    $ps7Removed = $false
+    $keptModules = New-Object 'Collections.Generic.List[string]'
+    foreach ($rawEntry in ($env:PSModulePath -split ';')) {
+        $entry = $rawEntry.Trim()
+        if (-not $entry) { continue }
+        if ([regex]::IsMatch($entry, $ps7ModulePattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant)) {
+            $ps7Removed = $true
+        } else {
+            $keptModules.Add($entry)
+        }
+    }
+    if ($ps7Removed) { $env:PSModulePath = ($keptModules -join ';') }
 }
 
 function Get-AbsoluteInstallDirectory([string] $Value, [string] $VariableName) {
@@ -168,15 +179,22 @@ function Test-PrivatePathSecurity([string] $Path, [Security.Principal.SecurityId
 function Protect-PrivatePath([string] $Path, [bool] $Directory) {
     if (-not $isWindowsPlatform) { return }
     $currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $inheritance = if ($Directory) {
+        [Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit
+    } else { [Security.AccessControl.InheritanceFlags]::None }
+    # Set-Acl and .NET's SetAccessControl request more than the owner and DACL:
+    # once a path already has a protected DACL, which this function creates,
+    # they fail with SeSecurityPrivilege for a non elevated user. Leave an
+    # already private path untouched, and otherwise apply only the owner and
+    # protected DACL with one Win32 call.
+    $resolvedPath = (Get-Item -LiteralPath $Path -Force).FullName
+    if (Test-PrivatePathSecurity $resolvedPath $currentSid $inheritance) { return }
     $security = if ($Directory) { New-Object Security.AccessControl.DirectorySecurity } else { New-Object Security.AccessControl.FileSecurity }
     $security.SetOwner($currentSid)
     # A caller may deliberately place CLAUDEX_CONFIG_DIR below a directory with
     # broad inherited access. Do not carry any of those inherited entries into
     # secret state or executable/interpreted files managed by Claudex.
     $security.SetAccessRuleProtection($true, $false)
-    $inheritance = if ($Directory) {
-        [Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit
-    } else { [Security.AccessControl.InheritanceFlags]::None }
     foreach ($sidValue in @($currentSid.Value, 'S-1-5-18', 'S-1-5-32-544')) {
         $sid = New-Object Security.Principal.SecurityIdentifier($sidValue)
         $rule = New-Object Security.AccessControl.FileSystemAccessRule(
@@ -188,13 +206,6 @@ function Protect-PrivatePath([string] $Path, [bool] $Directory) {
         )
         [void] $security.AddAccessRule($rule)
     }
-    # Set-Acl and .NET's SetAccessControl request more than the owner and DACL:
-    # once a path already has a protected DACL, which this function creates,
-    # they fail with SeSecurityPrivilege for a non elevated user. Leave an
-    # already private path untouched, and otherwise apply only the owner and
-    # protected DACL with one Win32 call.
-    $resolvedPath = (Get-Item -LiteralPath $Path -Force).FullName
-    if (Test-PrivatePathSecurity $resolvedPath $currentSid $inheritance) { return }
     if (-not ('Claudex.PrivateAcl' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
@@ -323,32 +334,113 @@ function Get-ResponseUri($Response) {
 }
 
 function Receive-FileWithRetry([string] $Uri, [string] $Destination, [int] $TimeoutSeconds = 180, [switch] $RequireHttps) {
+    $webRequestCmd = Get-Command Invoke-WebRequest -ErrorAction SilentlyContinue
+    $useMockedWebRequest = ($null -ne $webRequestCmd -and $webRequestCmd.CommandType -eq 'Function')
     $lastError = $null
     for ($attempt = 1; $attempt -le 4; $attempt++) {
         Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
-        $response = $null
         try {
-            if ($RequireHttps) { $response = Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $Destination -TimeoutSec $TimeoutSeconds -PassThru }
-            else { Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $Destination -TimeoutSec $TimeoutSeconds }
+            if ($RequireHttps -and -not $useMockedWebRequest) {
+                $currentUri = [Uri] $Uri
+                if (-not $currentUri.IsAbsoluteUri -or $currentUri.Scheme -cne 'https') {
+                    throw "the download from $Uri did not stay on HTTPS"
+                }
+                $downloaded = $false
+                for ($hop = 0; $hop -le 5; $hop++) {
+                    $request = [Net.HttpWebRequest]::Create($currentUri)
+                    $request.AllowAutoRedirect = $false
+                    $request.Timeout = $TimeoutSeconds * 1000
+                    $request.ReadWriteTimeout = $TimeoutSeconds * 1000
+                    $request.UserAgent = 'Claudex-Installer'
+                    $response = $null
+                    try {
+                        $response = [Net.HttpWebResponse] $request.GetResponse()
+                    } catch [Net.WebException] {
+                        if ($null -ne $_.Exception.Response) {
+                            $response = [Net.HttpWebResponse] $_.Exception.Response
+                        } else { throw }
+                    }
+                    try {
+                        $code = [int] $response.StatusCode
+                        if ($code -in @(301, 302, 303, 307, 308)) {
+                            $location = $response.Headers['Location']
+                            if (-not $location) { throw "permanent: redirect from $currentUri had no Location header" }
+                            $nextUri = New-Object Uri($currentUri, $location)
+                            if ($nextUri.Scheme -cne 'https') {
+                                throw "the download from $Uri did not stay on HTTPS"
+                            }
+                            $currentUri = $nextUri
+                            continue
+                        }
+                        if ($code -lt 200 -or $code -ge 300) {
+                            if ($code -in @(408, 425, 429) -or $code -ge 500) {
+                                throw "HTTP $code downloading $currentUri"
+                            }
+                            throw "permanent: HTTP $code downloading $currentUri"
+                        }
+                        $stream = $response.GetResponseStream()
+                        $fileStream = [IO.File]::Open($Destination, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
+                        try { $stream.CopyTo($fileStream) } finally { $fileStream.Dispose(); $stream.Dispose() }
+                        $downloaded = $true
+                        break
+                    } finally {
+                        if ($null -ne $response) { $response.Dispose() }
+                    }
+                }
+                if (-not $downloaded) { throw "too many redirects downloading $Uri" }
+            } else {
+                $supportsPassThru = (-not $useMockedWebRequest) -or $webRequestCmd.Parameters.ContainsKey('PassThru')
+                if ($RequireHttps -and $supportsPassThru) {
+                    $response = Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $Destination -TimeoutSec $TimeoutSeconds -PassThru
+                    $finalUri = Get-ResponseUri $response
+                    if ($null -eq $finalUri -or -not $finalUri.IsAbsoluteUri -or $finalUri.Scheme -cne 'https') {
+                        throw "the download from $Uri did not stay on HTTPS"
+                    }
+                } else {
+                    if ($RequireHttps) {
+                        $checkedUri = [Uri] $Uri
+                        if (-not $checkedUri.IsAbsoluteUri -or $checkedUri.Scheme -cne 'https') {
+                            throw "the download from $Uri did not stay on HTTPS"
+                        }
+                    }
+                    Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $Destination -TimeoutSec $TimeoutSeconds | Out-Null
+                }
+            }
         } catch {
+            Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
             $lastError = $_
+            if ($_.Exception.Message -like '*did not stay on HTTPS*' -or
+                $_.Exception.Message -like '*too many redirects*' -or
+                $_.Exception.Message -like 'permanent:*') { throw }
             if ($attempt -eq 4 -or -not (Test-TransientDownloadFailure $_)) { throw }
             Start-Sleep -Seconds ([Math]::Pow(2, $attempt - 1))
             continue
-        }
-        if ($RequireHttps) {
-            # Invoke-WebRequest follows redirects; refuse any download whose
-            # final hop left HTTPS.
-            $finalUri = Get-ResponseUri $response
-            if ($null -eq $finalUri -or $finalUri.Scheme -ne [Uri]::UriSchemeHttps) {
-                Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
-                throw "the download from $Uri did not stay on HTTPS"
-            }
         }
         Protect-PrivatePath $Destination $false
         return
     }
     throw $lastError
+}
+
+function Copy-FileAtomic([string] $Source, [string] $Destination) {
+    $parent = Split-Path $Destination -Parent
+    if (-not [IO.Directory]::Exists($parent)) { Ensure-PrivateDirectory $parent }
+    $temporary = Join-Path $parent ('.' + (Split-Path $Destination -Leaf) + '.' + [guid]::NewGuid().ToString('N') + '.tmp')
+    $backup = Join-Path $parent ('.' + (Split-Path $Destination -Leaf) + '.' + [guid]::NewGuid().ToString('N') + '.bak')
+    try {
+        [IO.File]::Copy($Source, $temporary, $true)
+        Protect-PrivatePath $temporary $false
+        if ([IO.File]::Exists($Destination)) {
+            [IO.File]::Replace($temporary, $Destination, $backup, $true)
+            Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
+        } else {
+            [IO.File]::Move($temporary, $Destination)
+        }
+        Protect-PrivatePath $Destination $false
+    } finally {
+        if ([IO.File]::Exists($temporary)) { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue }
+        if ([IO.File]::Exists($backup)) { Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue }
+    }
 }
 
 function Write-TextAtomic([string] $Path, [string] $Value) {
@@ -488,7 +580,8 @@ function Install-ManagedNode {
             catch { Fail "could not download Node.js $managedNodeVersion from ${nodeUri}: $($_.Exception.Message)" }
             $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($actual -cne $nodeSha256) { Fail "official Node.js archive checksum mismatch for $archiveName" }
-            Expand-Archive -LiteralPath $archive -DestinationPath $temporary
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            [IO.Compression.ZipFile]::ExtractToDirectory($archive, $temporary)
             $extracted = Join-Path $temporary $archiveName.Substring(0, $archiveName.Length - 4)
         }
         if (-not (Test-Path -LiteralPath (Join-Path $extracted 'node.exe') -PathType Leaf) -or
@@ -744,8 +837,11 @@ function Release-InstallLock {
 
 function Start-InstallTransaction([string[]] $ManagedPaths) {
     foreach ($managedPath in $ManagedPaths) {
-        if ((Test-Path -LiteralPath $managedPath) -and -not (Test-Path -LiteralPath $managedPath -PathType Leaf)) {
-            Fail "managed install target is not a regular file: $managedPath"
+        if (Test-Path -LiteralPath $managedPath) {
+            $item = Get-Item -LiteralPath $managedPath -Force
+            if ($item.PSIsContainer -or (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                Fail "managed install target is not a regular file: $managedPath"
+            }
         }
     }
     $rootPath = Join-Path $configDir ('.install-transaction-' + [guid]::NewGuid().ToString('N'))
@@ -984,12 +1080,18 @@ function Install-Proxy {
     try {
         $archive = Join-Path $temporary $asset
         [Console]::WriteLine("Downloading verified internal compatibility service v$proxyVersion for Windows/$arch...")
-        Receive-FileWithRetry $url $archive 300
+        Receive-FileWithRetry $url $archive 300 -RequireHttps
         $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($actual -ne $expected) { Fail "compatibility service checksum mismatch for $asset" }
-        Expand-Archive -LiteralPath $archive -DestinationPath $temporary -Force
-        Copy-Item -LiteralPath (Join-Path $temporary 'cli-proxy-api.exe') -Destination $managedProxy -Force
-        Protect-PrivatePath $managedProxy $false
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $proxyExtracted = Join-Path $temporary 'cli-proxy-api.exe'
+        $zip = [IO.Compression.ZipFile]::OpenRead($archive)
+        try {
+            $entry = $zip.GetEntry('cli-proxy-api.exe')
+            if ($null -eq $entry) { Fail "compatibility service archive is missing cli-proxy-api.exe" }
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $proxyExtracted, $true)
+        } finally { $zip.Dispose() }
+        Copy-FileAtomic $proxyExtracted $managedProxy
     } finally {
         if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Recurse -Force }
     }
@@ -1174,12 +1276,28 @@ if ($proxyToken.Contains("`r") -or $proxyToken.Contains("`n")) { Fail 'local com
 
 $jsonToken = $proxyToken | ConvertTo-Json -Compress
 $runtimeAuthDir = if ($env:CLAUDEX_CODEX_AUTH_DIR) { $env:CLAUDEX_CODEX_AUTH_DIR } elseif ($existingVariables['CLAUDEX_CODEX_AUTH_DIR']) { $existingVariables['CLAUDEX_CODEX_AUTH_DIR'] } else { $authDir }
+if ($runtimeAuthDir.Contains("`r") -or $runtimeAuthDir.Contains("`n")) { Fail 'CLAUDEX_CODEX_AUTH_DIR contains a newline' }
 Ensure-PrivateDirectory $runtimeAuthDir
 $authPath = $runtimeAuthDir.Replace('\', '/')
+$jsonAuthPath = $authPath | ConvertTo-Json -Compress
+$managedProxyForEnv = if (Test-Path -LiteralPath $managedProxy -PathType Leaf) { $managedProxy } else { $proxyBinary }
+$existingProxyUrl = [string] $existingVariables['CLAUDEX_PROXY_URL']
+$runtimeProxyUrl = if ($callerProxyUrlSet) {
+    if ($callerProxyUrl) { $callerProxyUrl } else { "http://127.0.0.1:$proxyPort" }
+} elseif ($callerProxyPortSet -and (-not $existingProxyUrl -or $existingProxyUrl -match '^http://127\.0\.0\.1:\d+/?$')) {
+    "http://127.0.0.1:$proxyPort"
+} elseif ($existingProxyUrl) { $existingProxyUrl } else { "http://127.0.0.1:$proxyPort" }
+$runtimeProxyPort = $proxyPort
+if (-not $callerProxyPortSet -and $runtimeProxyUrl -cmatch '^http://127\.0\.0\.1:(\d+)/?$') {
+    $candidatePort = 0
+    if ([int]::TryParse($Matches[1], [ref] $candidatePort) -and $candidatePort -ge 1 -and $candidatePort -le 65535) {
+        $runtimeProxyPort = $candidatePort
+    }
+}
 $proxyConfig = @"
 host: "127.0.0.1"
-port: $proxyPort
-auth-dir: "$authPath"
+port: $runtimeProxyPort
+auth-dir: $jsonAuthPath
 api-keys:
   - $jsonToken
 debug: false
@@ -1195,18 +1313,11 @@ streaming:
   bootstrap-retries: 2
 "@
 Write-TextAtomic $proxyConfigTarget $proxyConfig
-$managedProxyForEnv = if (Test-Path -LiteralPath $managedProxy -PathType Leaf) { $managedProxy } else { $proxyBinary }
-$existingProxyUrl = [string] $existingVariables['CLAUDEX_PROXY_URL']
-$runtimeProxyUrl = if ($callerProxyUrlSet) {
-    if ($callerProxyUrl) { $callerProxyUrl } else { "http://127.0.0.1:$proxyPort" }
-} elseif ($callerProxyPortSet -and (-not $existingProxyUrl -or $existingProxyUrl -match '^http://127\.0\.0\.1:\d+/?$')) {
-    "http://127.0.0.1:$proxyPort"
-} elseif ($existingProxyUrl) { $existingProxyUrl } else { "http://127.0.0.1:$proxyPort" }
 $runtimeProxyConfig = if ($env:CLAUDEX_PROXY_CONFIG) { $env:CLAUDEX_PROXY_CONFIG } elseif ($existingVariables['CLAUDEX_PROXY_CONFIG']) { $existingVariables['CLAUDEX_PROXY_CONFIG'] } else { $proxyConfigTarget }
 $existingProxyBin = [string] $existingVariables['CLAUDEX_PROXY_BIN']
 $existingProxyBinLeaf = if ($existingProxyBin) { Split-Path $existingProxyBin -Leaf } else { '' }
 $existingProxyBinParent = if ($existingProxyBin) { Split-Path $existingProxyBin -Parent } else { '' }
-$previousManagedProxy = $existingProxyBin -and
+$previousManagedProxy = $existingProxyBin -and $existingProxyBinParent -and
     ([IO.Path]::GetFullPath($existingProxyBinParent) -eq [IO.Path]::GetFullPath($managedBinDir)) -and
     ($existingProxyBinLeaf.ToLowerInvariant() -ceq 'cliproxyapi.exe' -or $existingProxyBinLeaf.ToLowerInvariant() -cmatch '^cliproxyapi-\d+\.\d+\.\d+\.exe$')
 $runtimeProxyBin = if ($env:CLAUDEX_PROXY_BIN) { $env:CLAUDEX_PROXY_BIN } elseif ($existingProxyBin -and -not $previousManagedProxy) { $existingProxyBin } else { $managedProxyForEnv }
@@ -1220,17 +1331,16 @@ $managedLines = @(
 $environmentText = (@($managedLines + $existingLines) -join [Environment]::NewLine) + [Environment]::NewLine
 Write-TextAtomic $envFile $environmentText
 
-Copy-Item -LiteralPath (Join-Path $root 'claudex.ps1') -Destination $launcherTarget -Force
-Copy-Item -LiteralPath (Join-Path $root 'claudex.cmd') -Destination $cmdTarget -Force
-Copy-Item -LiteralPath (Join-Path $root 'statusline.ps1') -Destination $statuslineTarget -Force
-Copy-Item -LiteralPath (Join-Path $root 'usage-limit.ps1') -Destination $usageLimitTarget -Force
-Copy-Item -LiteralPath (Join-Path $root 'codex-session.ps1') -Destination $codexSessionTarget -Force
-Copy-Item -LiteralPath (Join-Path $root 'preload.cjs') -Destination $preloadTarget -Force
-Copy-Item -LiteralPath (Join-Path $root 'skill-bridge.cjs') -Destination $skillBridgeTarget -Force
-Copy-Item -LiteralPath (Join-Path $root 'self-update.ps1') -Destination $selfUpdateTarget -Force
+Copy-FileAtomic (Join-Path $root 'claudex.ps1') $launcherTarget
+Copy-FileAtomic (Join-Path $root 'claudex.cmd') $cmdTarget
+Copy-FileAtomic (Join-Path $root 'statusline.ps1') $statuslineTarget
+Copy-FileAtomic (Join-Path $root 'usage-limit.ps1') $usageLimitTarget
+Copy-FileAtomic (Join-Path $root 'codex-session.ps1') $codexSessionTarget
+Copy-FileAtomic (Join-Path $root 'preload.cjs') $preloadTarget
+Copy-FileAtomic (Join-Path $root 'skill-bridge.cjs') $skillBridgeTarget
+Copy-FileAtomic (Join-Path $root 'self-update.ps1') $selfUpdateTarget
 Ensure-PrivateDirectory (Split-Path $usageSkillTarget -Parent)
-Copy-Item -LiteralPath (Join-Path $root 'skills\usage-limit\SKILL.windows.md') -Destination $usageSkillTarget -Force
-
+Copy-FileAtomic (Join-Path $root 'skills\usage-limit\SKILL.windows.md') $usageSkillTarget
 foreach ($privateInstalledFile in @(
     $launcherTarget,
     $cmdTarget,

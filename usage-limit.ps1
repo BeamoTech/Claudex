@@ -21,11 +21,20 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
 
+$ps7ModulePattern = '(?:^|[\\/])(?:Documents|Program Files(?: \(x86\))?)[\\/]PowerShell(?:[\\/][^\\/;]+)?[\\/]Modules(?:[\\/]|$)|(?:^|[\\/])PowerShell[\\/][6-9][^\\/;]*[\\/]Modules(?:[\\/]|$)|[\\/]Microsoft\.PowerShell(?:Preview)?_\d'
 if ($PSVersionTable.PSVersion.Major -lt 6 -and $env:PSModulePath) {
-    $env:PSModulePath = (@($env:PSModulePath -split ';' | Where-Object {
-        $entry = $_.Trim()
-        $entry -and -not [regex]::IsMatch($entry, '(?:^|[\\/])(?:Documents|Program Files(?: \(x86\))?)[\\/]PowerShell(?:[\\/][^\\/;]+)?[\\/]Modules(?:[\\/]|$)|(?:^|[\\/])PowerShell[\\/][6-9][^\\/;]*[\\/]Modules(?:[\\/]|$)|[\\/]Microsoft\.PowerShell(?:Preview)?_\d', [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant)
-    }) -join ';')
+    $ps7Removed = $false
+    $keptModules = New-Object 'Collections.Generic.List[string]'
+    foreach ($rawEntry in ($env:PSModulePath -split ';')) {
+        $entry = $rawEntry.Trim()
+        if (-not $entry) { continue }
+        if ([regex]::IsMatch($entry, $ps7ModulePattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant)) {
+            $ps7Removed = $true
+        } else {
+            $keptModules.Add($entry)
+        }
+    }
+    if ($ps7Removed) { $env:PSModulePath = ($keptModules -join ';') }
 }
 
 function Write-UsageHelp {
@@ -143,12 +152,19 @@ function Test-PrivatePathSecurity([string] $Path, [Security.Principal.SecurityId
 function Protect-PrivatePath([string] $Path, [bool] $Directory) {
     if (-not $isWindowsPlatform) { return }
     $currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
-    $security = if ($Directory) { New-Object Security.AccessControl.DirectorySecurity } else { New-Object Security.AccessControl.FileSecurity }
-    $security.SetOwner($currentSid)
-    $security.SetAccessRuleProtection($true, $false)
     $inheritance = if ($Directory) {
         [Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit
     } else { [Security.AccessControl.InheritanceFlags]::None }
+    # Set-Acl and .NET's SetAccessControl request more than the owner and DACL:
+    # once a path already has a protected DACL, which this function creates,
+    # they fail with SeSecurityPrivilege for a non elevated user. Leave an
+    # already private path untouched, and otherwise apply only the owner and
+    # protected DACL with one Win32 call.
+    $resolvedPath = (Get-Item -LiteralPath $Path -Force).FullName
+    if (Test-PrivatePathSecurity $resolvedPath $currentSid $inheritance) { return }
+    $security = if ($Directory) { New-Object Security.AccessControl.DirectorySecurity } else { New-Object Security.AccessControl.FileSecurity }
+    $security.SetOwner($currentSid)
+    $security.SetAccessRuleProtection($true, $false)
     foreach ($sidValue in @($currentSid.Value, 'S-1-5-18', 'S-1-5-32-544')) {
         $sid = New-Object Security.Principal.SecurityIdentifier($sidValue)
         $rule = New-Object Security.AccessControl.FileSystemAccessRule(
@@ -160,13 +176,6 @@ function Protect-PrivatePath([string] $Path, [bool] $Directory) {
         )
         [void] $security.AddAccessRule($rule)
     }
-    # Set-Acl and .NET's SetAccessControl request more than the owner and DACL:
-    # once a path already has a protected DACL, which this function creates,
-    # they fail with SeSecurityPrivilege for a non elevated user. Leave an
-    # already private path untouched, and otherwise apply only the owner and
-    # protected DACL with one Win32 call.
-    $resolvedPath = (Get-Item -LiteralPath $Path -Force).FullName
-    if (Test-PrivatePathSecurity $resolvedPath $currentSid $inheritance) { return }
     if (-not ('Claudex.PrivateAcl' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
@@ -916,8 +925,8 @@ function Get-WebUsageResponse {
     $token = [string] (Get-Property $auth 'access_token' '')
     $account = [string] (Get-Property $auth 'account_id' '')
     if (-not $token) { throw 'the Codex OAuth credential has no access token.' }
-    if ($token.Contains("`r") -or $token.Contains("`n") -or $token.Contains('"') -or
-        $account.Contains("`r") -or $account.Contains("`n") -or $account.Contains('"')) {
+    if ($token.Contains("`r") -or $token.Contains("`n") -or $token.Contains('"') -or $token.Contains('\') -or
+        $account.Contains("`r") -or $account.Contains("`n") -or $account.Contains('"') -or $account.Contains('\')) {
         throw 'the Codex credential contains unsupported characters.'
     }
 
@@ -962,17 +971,27 @@ namespace Claudex {
         public bool Truncated { get; set; }
         public bool EndOfStream { get; set; }
     }
-    public static class CappedTextReader {
-        public static async Task<CappedLine> ReadLineAsync(TextReader reader, int maximum) {
+    public sealed class CappedTextReader {
+        private readonly TextReader _reader;
+        private readonly char[] _buffer = new char[4096];
+        private int _pos;
+        private int _len;
+        public CappedTextReader(TextReader reader) { _reader = reader; }
+        public async Task<CappedLine> ReadLineAsync(int maximum) {
             var text = new StringBuilder(Math.Min(maximum, 4096));
-            var one = new char[1];
             var truncated = false;
             while (true) {
-                var read = await reader.ReadAsync(one, 0, 1).ConfigureAwait(false);
-                if (read == 0) return new CappedLine { Text = text.ToString(), Truncated = truncated, EndOfStream = true };
-                if (one[0] == '\n') return new CappedLine { Text = text.ToString(), Truncated = truncated, EndOfStream = false };
-                if (one[0] == '\r') continue;
-                if (text.Length < maximum) text.Append(one[0]); else truncated = true;
+                if (_pos >= _len) {
+                    _pos = 0;
+                    _len = await _reader.ReadAsync(_buffer, 0, _buffer.Length).ConfigureAwait(false);
+                    if (_len == 0) return new CappedLine { Text = text.ToString(), Truncated = truncated, EndOfStream = true };
+                }
+                while (_pos < _len) {
+                    char ch = _buffer[_pos++];
+                    if (ch == '\n') return new CappedLine { Text = text.ToString(), Truncated = truncated, EndOfStream = false };
+                    if (ch == '\r') continue;
+                    if (text.Length < maximum) text.Append(ch); else truncated = true;
+                }
             }
         }
         public static async Task<string> DrainAsync(TextReader reader, int maximum) {
@@ -1041,8 +1060,10 @@ function Get-AppServerUsageResponse {
         # execution disabled cannot CreateProcess a .ps1/.cmd file directly,
         # so invoke that trusted local shim through the current PowerShell.
         $escapedCodexPath = $codexPath.Replace("'", "''")
-        $startInfo.FileName = (Get-Process -Id $PID).Path
-        $startInfo.Arguments = "-NoLogo -NoProfile -ExecutionPolicy Bypass -Command `"& '$escapedCodexPath' app-server`""
+        $bootstrap = "& '$escapedCodexPath' app-server"
+        $startInfo.FileName = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+        $startInfo.Arguments = '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ' +
+            [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($bootstrap))
     } else {
         $startInfo.FileName = $codexPath
         $startInfo.Arguments = 'app-server'
@@ -1063,20 +1084,27 @@ function Get-AppServerUsageResponse {
         # Drain stderr independently and retain at most 64 KiB. The drain keeps
         # running after the cap so a noisy child cannot fill the OS pipe.
         $stderrTask = [Claudex.CappedTextReader]::DrainAsync($process.StandardError, 65536)
+        $stdoutReader = New-Object Claudex.CappedTextReader($process.StandardOutput)
         $deadline = [DateTime]::UtcNow.AddSeconds($timeoutSeconds)
         $phase = 1
-        $lineTask = [Claudex.CappedTextReader]::ReadLineAsync($process.StandardOutput, 1048576)
+        $lineTask = $stdoutReader.ReadLineAsync(1048576)
         $process.StandardInput.WriteLine('{"id":1,"method":"initialize","params":{"clientInfo":{"name":"Claudex","title":"Claudex usage fallback","version":"1.0.0"}}}')
         $process.StandardInput.Flush()
         while ([DateTime]::UtcNow -lt $deadline) {
             $remaining = [math]::Max(1, [int] ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
-            $delayTask = [Threading.Tasks.Task]::Delay($remaining)
-            $completed = [Threading.Tasks.Task]::WhenAny($lineTask, $delayTask).GetAwaiter().GetResult()
-            if (-not [object]::ReferenceEquals($completed, $lineTask)) { throw 'Codex app-server response timed out.' }
+            $delayCts = New-Object Threading.CancellationTokenSource
+            try {
+                $delayTask = [Threading.Tasks.Task]::Delay($remaining, $delayCts.Token)
+                $completed = [Threading.Tasks.Task]::WhenAny($lineTask, $delayTask).GetAwaiter().GetResult()
+                if (-not [object]::ReferenceEquals($completed, $lineTask)) { throw 'Codex app-server response timed out.' }
+            } finally {
+                try { $delayCts.Cancel() } catch { }
+                $delayCts.Dispose()
+            }
             $lineResult = $lineTask.GetAwaiter().GetResult()
             if ($lineResult.Truncated) { throw 'Codex app-server returned an oversized response line.' }
             if ($lineResult.EndOfStream -and -not $lineResult.Text) { throw 'Codex app-server closed before returning rate limits.' }
-            $lineTask = [Claudex.CappedTextReader]::ReadLineAsync($process.StandardOutput, 1048576)
+            $lineTask = $stdoutReader.ReadLineAsync(1048576)
             try { $message = $lineResult.Text | ConvertFrom-Json } catch { continue }
             if ([int] (Get-Property $message 'id' -1) -ne $phase) { continue }
             $result = Get-Property $message 'result' $null
@@ -1357,7 +1385,7 @@ if ($Json) {
     $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     $lastSuccess = 0L
     if (Test-Path -LiteralPath $lastSuccessFile -PathType Leaf) { [long]::TryParse(([IO.File]::ReadAllText($lastSuccessFile).Trim()), [ref] $lastSuccess) | Out-Null }
-    if ($now - $lastSuccess -le $maxStaleSeconds) { Write-Output (Get-CompactSummary $snapshot) }
+    if ($lastSuccess -gt 0 -and $lastSuccess -le $now -and $now - $lastSuccess -le $maxStaleSeconds) { Write-Output (Get-CompactSummary $snapshot) }
 } else {
     Write-Detail $snapshot
 }

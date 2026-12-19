@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -76,7 +76,7 @@ for (const file of readdirSync(join(root, '.github/workflows'))
 }
 
 const crossPlatformWorkflow = readFileSync(join(root, '.github/workflows/test.yml'), 'utf8');
-const unixJob = crossPlatformWorkflow.match(/\r?\n  unix:\r?\n([\s\S]*?)(?=\r?\n  [A-Za-z0-9_-]+:\r?\n)/);
+const unixJob = crossPlatformWorkflow.match(/\r?\n  unix:\r?\n([\s\S]*?)(?=\r?\n  [A-Za-z0-9_-]+:\r?\n|$)/);
 const unixTimeout = unixJob?.[1].match(/^\s+timeout-minutes:\s*(\d+)\s*$/m);
 if (!unixTimeout || Number(unixTimeout[1]) < 60) {
   failures.push('.github/workflows/test.yml must allow at least 60 minutes for the full Unix matrix');
@@ -148,14 +148,15 @@ if (releaseHeadings.length === 0) {
 
 function collectMarkdown(directory) {
   const files = [];
-  for (const entry of readdirSync(directory)) {
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const name = entry.name;
     // dist/ is a generated release staging tree. It can coexist with a source
     // checkout after artifact verification and must not be treated as another
     // repository root when resolving relative documentation links.
-    if (entry === '.git' || entry === 'node_modules' || (directory === root && entry === 'dist')) continue;
-    const path = join(directory, entry);
-    if (statSync(path).isDirectory()) files.push(...collectMarkdown(path));
-    else if (entry.endsWith('.md')) files.push(path);
+    if (name === '.git' || name === 'node_modules' || (directory === root && name === 'dist')) continue;
+    const path = join(directory, name);
+    if (entry.isDirectory()) files.push(...collectMarkdown(path));
+    else if (entry.isFile() && name.endsWith('.md')) files.push(path);
   }
   return files;
 }
@@ -250,14 +251,24 @@ const lfPatterns = readFileSync(join(root, '.gitattributes'), 'utf8')
     const body = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]');
     return new RegExp(anchored ? `^${body}$` : `(^|/)${body}$`);
   });
+function hasShebang(path) {
+  const fd = openSync(path, 'r');
+  try {
+    const header = Buffer.allocUnsafe(2);
+    return readSync(fd, header, 0, 2, 0) === 2 && header[0] === 0x23 && header[1] === 0x21;
+  } finally {
+    closeSync(fd);
+  }
+}
 function collectScripts(directory) {
   const files = [];
-  for (const entry of readdirSync(directory)) {
-    if (entry === '.git' || entry === 'node_modules' || (directory === root && entry === 'dist')) continue;
-    const path = join(directory, entry);
-    if (statSync(path).isDirectory()) { files.push(...collectScripts(path)); continue; }
-    const head = readFileSync(path).subarray(0, 2).toString('latin1');
-    if (head === '#!' || entry === 'env.example') files.push(relative(root, path).split(sep).join('/'));
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const name = entry.name;
+    if (name === '.git' || name === 'node_modules' || (directory === root && name === 'dist')) continue;
+    const path = join(directory, name);
+    if (entry.isDirectory()) { files.push(...collectScripts(path)); continue; }
+    if (!entry.isFile()) continue;
+    if (name === 'env.example' || hasShebang(path)) files.push(relative(root, path).split(sep).join('/'));
   }
   return files;
 }

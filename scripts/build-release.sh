@@ -97,9 +97,12 @@ for required in "${required_release_files[@]}"; do
     exit 1
   }
 done
+node --check "$stage/preload.cjs"
 node --check "$stage/skill-bridge.cjs"
 node --check "$stage/bin/claudex-package.mjs"
 node --check "$stage/bin/package-setup-lock.mjs"
+bash -n "$stage/bootstrap.sh" "$stage/claudex" "$stage/codex-session" "$stage/install.sh" "$stage/self-update" "$stage/statusline" "$stage/usage-limit"
+sh -n "$stage/install.zsh"
 (cd "$dist" && shasum -a 256 -c SHA256SUMS >/dev/null 2>&1) || \
   (cd "$dist" && sha256sum -c SHA256SUMS >/dev/null)
 

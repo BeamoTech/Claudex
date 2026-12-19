@@ -1,4 +1,23 @@
 $ErrorActionPreference = 'SilentlyContinue'
+# Strip inherited PowerShell 7/Preview module paths under Windows PowerShell 5.1
+# so built in modules do not collide with PowerShell 7 extended type data. Only
+# rewrite PSModulePath when a PowerShell 7 entry is actually present so we do
+# not trigger unnecessary ModuleAnalysisCache invalidation.
+$ps7ModulePattern = '(?:^|[\\/])(?:Documents|Program Files(?: \(x86\))?)[\\/]PowerShell(?:[\\/][^\\/;]+)?[\\/]Modules(?:[\\/]|$)|(?:^|[\\/])PowerShell[\\/][6-9][^\\/;]*[\\/]Modules(?:[\\/]|$)|[\\/]Microsoft\.PowerShell(?:Preview)?_\d'
+if ($PSVersionTable.PSVersion.Major -lt 6 -and $env:PSModulePath) {
+    $ps7Removed = $false
+    $keptModules = New-Object 'Collections.Generic.List[string]'
+    foreach ($rawEntry in ($env:PSModulePath -split ';')) {
+        $entry = $rawEntry.Trim()
+        if (-not $entry) { continue }
+        if ([regex]::IsMatch($entry, $ps7ModulePattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant)) {
+            $ps7Removed = $true
+        } else {
+            $keptModules.Add($entry)
+        }
+    }
+    if ($ps7Removed) { $env:PSModulePath = ($keptModules -join ';') }
+}
 $utf8 = New-Object Text.UTF8Encoding($false)
 [Console]::OutputEncoding = $utf8
 
@@ -9,7 +28,15 @@ if ([string]::IsNullOrWhiteSpace($raw)) {
     if ($pipelineInput.Count -gt 0) { $raw = ($pipelineInput -join "`n").TrimStart([char]0xFEFF) }
 }
 $data = $null
-try { $data = $raw | ConvertFrom-Json } catch { $data = $null }
+if (-not [string]::IsNullOrWhiteSpace($raw)) {
+    try { $data = $raw | ConvertFrom-Json } catch { $data = $null }
+    if ($null -eq $data) {
+        try {
+            Import-Module Microsoft.PowerShell.Utility -ErrorAction SilentlyContinue
+            $data = $raw | ConvertFrom-Json
+        } catch { $data = $null }
+    }
+}
 
 $configDir = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $env:USERPROFILE '.config\claudex' }
 $modelId = ''
@@ -23,7 +50,7 @@ $inputColumns = 0
 $sessionPersistenceEnabled = $env:CLAUDEX_NO_SESSION_PERSISTENCE -ne '1'
 
 function ConvertTo-TerminalSafeText([AllowNull()][string] $Value) {
-    if ($null -eq $Value) { return '' }
+    if ([string]::IsNullOrEmpty($Value)) { return '' }
     # Remove string-carrying protocols first so their payloads cannot become
     # visible spoofing text, then neutralize CSI, C0/C1, and bidi formatting.
     $safe = [regex]::Replace($Value, '(?:\x1B\]|\u009D)[^\x07\x1B\u009C]*(?:\x07|\x1B\\|\u009C)?', '')
@@ -34,7 +61,7 @@ function ConvertTo-TerminalSafeText([AllowNull()][string] $Value) {
 }
 
 function ConvertTo-TerminalSafeLabel([AllowNull()][string] $Value) {
-    if ($null -eq $Value) { return '' }
+    if ([string]::IsNullOrEmpty($Value)) { return '' }
     # Model and effort fields are semantic labels rather than free-form text.
     # Keep only the prefix before the first terminal control or bidi formatter;
     # otherwise text following a removed protocol could join or spoof a label.
@@ -58,32 +85,48 @@ function Start-UsageRefreshWithoutPrivateEnvironment([hashtable] $Parameters) {
     )
     $saved = @{}
     foreach ($name in $privateNames) {
-        $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
-        Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
+        $existing = [Environment]::GetEnvironmentVariable($name, 'Process')
+        if ($null -ne $existing) {
+            $saved[$name] = $existing
+            [Environment]::SetEnvironmentVariable($name, $null, 'Process')
+        }
     }
     try { return Start-Process @Parameters }
     finally {
         foreach ($name in $saved.Keys) {
-            $value = $saved[$name]
-            if ($null -eq $value) { Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue }
-            else { [Environment]::SetEnvironmentVariable($name, [string] $value, 'Process') }
+            [Environment]::SetEnvironmentVariable($name, [string] $saved[$name], 'Process')
         }
     }
 }
 
 function Remove-StaleStatuslineCache([string] $CacheDirectory, [string] $ProtectedFile) {
-    if (-not (Test-Path -LiteralPath $CacheDirectory -PathType Container)) { return }
+    if (-not [IO.Directory]::Exists($CacheDirectory)) { return }
     $cutoff = [DateTime]::UtcNow.AddDays(-7)
-    $files = @(Get-ChildItem -LiteralPath $CacheDirectory -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -cmatch '^[A-Za-z0-9._-]+$' -and $_.Name -notlike '.context.tmp.*' })
-    foreach ($file in @($files | Where-Object { $_.LastWriteTimeUtc -lt $cutoff -and $_.FullName -ne $ProtectedFile })) {
-        Remove-Item -LiteralPath $file.FullName -Force -ErrorAction SilentlyContinue
-    }
-    $survivors = @(Get-ChildItem -LiteralPath $CacheDirectory -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -cmatch '^[A-Za-z0-9._-]+$' -and $_.Name -notlike '.context.tmp.*' } |
-        Sort-Object LastWriteTimeUtc -Descending)
-    foreach ($file in @($survivors | Where-Object { $_.FullName -ne $ProtectedFile } | Select-Object -Skip 127)) {
-        Remove-Item -LiteralPath $file.FullName -Force -ErrorAction SilentlyContinue
+    $survivors = New-Object 'Collections.Generic.List[IO.FileInfo]'
+    try {
+        $dirInfo = New-Object IO.DirectoryInfo($CacheDirectory)
+        foreach ($file in $dirInfo.EnumerateFiles()) {
+            $name = $file.Name
+            if (($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+            if ($name -cnotmatch '^[A-Za-z0-9._-]+$' -or $name.StartsWith('.context.tmp.', [StringComparison]::Ordinal)) { continue }
+            if ($file.LastWriteTimeUtc -lt $cutoff -and -not [StringComparer]::OrdinalIgnoreCase.Equals($file.FullName, $ProtectedFile)) {
+                try { $file.Delete() } catch { }
+            } else {
+                $survivors.Add($file)
+            }
+        }
+    } catch { return }
+    if ($survivors.Count -le 128) { return }
+    $excess = $survivors.Count - 128
+    $sorted = @($survivors | Sort-Object LastWriteTimeUtc)
+    $removed = 0
+    foreach ($file in $sorted) {
+        if ($removed -ge $excess) { break }
+        if ([StringComparer]::OrdinalIgnoreCase.Equals($file.FullName, $ProtectedFile)) { continue }
+        try {
+            $file.Delete()
+            $removed++
+        } catch { }
     }
 }
 
@@ -128,37 +171,55 @@ if (-not $contextPercent -or $contextPercent -eq '0') {
 if ($sessionPersistenceEnabled -and $sessionId -cmatch '^[A-Za-z0-9._-]+$') {
     $cacheDir = Join-Path $configDir 'statusline-cache'
     $cacheFile = Join-Path $cacheDir $sessionId
+    $cacheExisted = [IO.File]::Exists($cacheFile)
+    $cached = ''
+    if ($cacheExisted) {
+        try { $cached = [IO.File]::ReadAllText($cacheFile).Trim() } catch { $cached = '' }
+    }
     if ($contextPercent) {
-        $temporaryCache = $null
-        try {
-            [IO.Directory]::CreateDirectory($cacheDir) | Out-Null
-            $temporaryCache = Join-Path $cacheDir ('.context.tmp.' + [guid]::NewGuid().ToString('N'))
-            [IO.File]::WriteAllText($temporaryCache, "$contextPercent`n", $utf8)
-            Move-Item -LiteralPath $temporaryCache -Destination $cacheFile -Force
+        if ($cached -cne $contextPercent) {
             $temporaryCache = $null
-            Remove-StaleStatuslineCache $cacheDir $cacheFile
-        } catch { } finally {
-            if ($temporaryCache) { Remove-Item -LiteralPath $temporaryCache -Force -ErrorAction SilentlyContinue }
+            try {
+                if (-not [IO.Directory]::Exists($cacheDir)) { [IO.Directory]::CreateDirectory($cacheDir) | Out-Null }
+                $temporaryCache = Join-Path $cacheDir ('.context.tmp.' + [guid]::NewGuid().ToString('N'))
+                [IO.File]::WriteAllText($temporaryCache, "$contextPercent`n", $utf8)
+                Move-Item -LiteralPath $temporaryCache -Destination $cacheFile -Force
+                $temporaryCache = $null
+                if (-not $cacheExisted) { Remove-StaleStatuslineCache $cacheDir $cacheFile }
+            } catch { } finally {
+                if ($temporaryCache -and [IO.File]::Exists($temporaryCache)) { try { [IO.File]::Delete($temporaryCache) } catch { } }
+            }
         }
-    } elseif (Test-Path -LiteralPath $cacheFile -PathType Leaf) {
-        try {
-            $cached = [IO.File]::ReadAllText($cacheFile).Trim()
-            if ($cached -match '^([1-9][0-9]{0,2}|<1)$') { $contextPercent = $cached }
-        } catch { }
+    } elseif ($cached -match '^([1-9][0-9]{0,2}|<1)$') {
+        $contextPercent = $cached
     }
 }
 
-if (-not $effort) {
-    $effort = if ($env:CLAUDE_CODE_EFFORT_LEVEL) { $env:CLAUDE_CODE_EFFORT_LEVEL } else { $env:CLAUDE_EFFORT }
-}
-if (-not $effort) {
+$settingsData = $null
+$settingsLoaded = $false
+function Get-StatuslineSettingsData {
+    if ($script:settingsLoaded) { return $script:settingsData }
+    $script:settingsLoaded = $true
     $settingsPath = Join-Path $configDir 'settings.json'
-    if (Test-Path -LiteralPath $settingsPath -PathType Leaf) {
-        try { $effort = [string] ((Get-Content -LiteralPath $settingsPath -Raw | ConvertFrom-Json).effortLevel) } catch { }
+    if ([IO.File]::Exists($settingsPath)) {
+        try { $script:settingsData = ([IO.File]::ReadAllText($settingsPath) | ConvertFrom-Json) } catch { $script:settingsData = $null }
+    }
+    return $script:settingsData
+}
+
+if ($env:CLAUDEX_SESSION_MODE) {
+    $effort = $env:CLAUDEX_SESSION_MODE
+} else {
+    if (-not $effort) {
+        $effort = if ($env:CLAUDE_CODE_EFFORT_LEVEL) { $env:CLAUDE_CODE_EFFORT_LEVEL } else { $env:CLAUDE_EFFORT }
+    }
+    if (-not $effort) {
+        $loadedSettings = Get-StatuslineSettingsData
+        if ($loadedSettings -and $null -ne $loadedSettings.PSObject.Properties['effortLevel']) {
+            $effort = [string] $loadedSettings.effortLevel
+        }
     }
 }
-if (-not $effort) { $effort = 'adaptive' }
-if ($env:CLAUDEX_SESSION_MODE) { $effort = $env:CLAUDEX_SESSION_MODE }
 $modelId = ConvertTo-TerminalSafeLabel $modelId
 $displayName = ConvertTo-TerminalSafeLabel $displayName
 $effort = ConvertTo-TerminalSafeLabel $effort
@@ -167,7 +228,7 @@ if (-not $effort) { $effort = 'adaptive' }
 $usageSummary = ''
 $usageDisplay = if ($env:CLAUDEX_USAGE_DISPLAY) { $env:CLAUDEX_USAGE_DISPLAY } else { 'on' }
 $usageHelper = if ($env:CLAUDEX_USAGE_LIMIT_BIN) { $env:CLAUDEX_USAGE_LIMIT_BIN } else { Join-Path $configDir 'usage-limit.ps1' }
-if ($usageDisplay -ne 'off' -and (Test-Path -LiteralPath $usageHelper -PathType Leaf)) {
+if ($usageDisplay -ne 'off' -and [IO.File]::Exists($usageHelper)) {
     try {
         $refreshSeconds = 300
         $maxStaleSeconds = 86400
@@ -189,27 +250,29 @@ if ($usageDisplay -ne 'off' -and (Test-Path -LiteralPath $usageHelper -PathType 
         $lastSuccessPath = Join-Path $usageCacheDir 'last-success'
         $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
         $lastAttempt = 0L
-        if (Test-Path -LiteralPath $lastAttemptPath -PathType Leaf) { [long]::TryParse(([IO.File]::ReadAllText($lastAttemptPath).Trim()), [ref] $lastAttempt) | Out-Null }
+        if ([IO.File]::Exists($lastAttemptPath)) { [long]::TryParse(([IO.File]::ReadAllText($lastAttemptPath).Trim()), [ref] $lastAttempt) | Out-Null }
         if ($now - $lastAttempt -ge $refreshSeconds) {
-            [IO.Directory]::CreateDirectory($usageCacheDir) | Out-Null
-            [IO.File]::WriteAllText($lastAttemptPath, "$now`n", $utf8)
-            # The helper owns the complete generation-safe lock protocol. A
-            # losing helper exits quickly without touching the current owner.
-            $powershell = (Get-Process -Id $PID).Path
-            $arguments = @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $usageHelper + '"'), '-RefreshCache')
-            $refreshParameters = @{
-                FilePath = $powershell
-                ArgumentList = $arguments
-                WindowStyle = 'Hidden'
-                PassThru = $true
-                RedirectStandardOutput = (Join-Path $usageCacheDir '.status-refresh.stdout.log')
-                RedirectStandardError = (Join-Path $usageCacheDir '.status-refresh.stderr.log')
-            }
-            [void] (Start-UsageRefreshWithoutPrivateEnvironment $refreshParameters)
+            try {
+                if (-not [IO.Directory]::Exists($usageCacheDir)) { [IO.Directory]::CreateDirectory($usageCacheDir) | Out-Null }
+                [IO.File]::WriteAllText($lastAttemptPath, "$now`n", $utf8)
+                # The helper owns the complete generation-safe lock protocol. A
+                # losing helper exits quickly without touching the current owner.
+                $powershell = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+                $arguments = @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $usageHelper + '"'), '-RefreshCache')
+                $refreshParameters = @{
+                    FilePath = $powershell
+                    ArgumentList = $arguments
+                    WindowStyle = 'Hidden'
+                    PassThru = $true
+                    RedirectStandardOutput = 'NUL'
+                    RedirectStandardError = '\\.\NUL'
+                }
+                [void] (Start-UsageRefreshWithoutPrivateEnvironment $refreshParameters)
+            } catch { }
         }
         $lastSuccess = 0L
-        if (Test-Path -LiteralPath $lastSuccessPath -PathType Leaf) { [long]::TryParse(([IO.File]::ReadAllText($lastSuccessPath).Trim()), [ref] $lastSuccess) | Out-Null }
-        if ($now - $lastSuccess -le $maxStaleSeconds -and (Test-Path -LiteralPath $summaryPath -PathType Leaf)) {
+        if ([IO.File]::Exists($lastSuccessPath)) { [long]::TryParse(([IO.File]::ReadAllText($lastSuccessPath).Trim()), [ref] $lastSuccess) | Out-Null }
+        if ($lastSuccess -gt 0 -and $lastSuccess -le $now -and $now - $lastSuccess -le $maxStaleSeconds -and [IO.File]::Exists($summaryPath)) {
             $usageSummary = [IO.File]::ReadAllText($summaryPath).Trim()
         }
     } catch { $usageSummary = '' }
@@ -240,18 +303,16 @@ $modelName = switch -Wildcard ($modelId) {
 }
 $selectedModelMode = $env:CLAUDEX_MODEL_MODE
 if (-not $selectedModelMode) {
-    $settingsPath = Join-Path $configDir 'settings.json'
-    if (Test-Path -LiteralPath $settingsPath -PathType Leaf) {
-        try {
-            $savedModel = [string] ((Get-Content -LiteralPath $settingsPath -Raw | ConvertFrom-Json).model)
-            # The launcher records the saved model it started with. If that was
-            # already opusplan, this session was started on another model and
-            # the saved value is stale. A different value means the user picked
-            # Astraplan with /model during this session. No record means an
-            # older launcher, which keeps the previous behavior.
-            $launchSavedModel = [Environment]::GetEnvironmentVariable('CLAUDEX_LAUNCH_SAVED_MODEL', 'Process')
-            if ($savedModel -ceq 'opusplan' -and ($null -eq $launchSavedModel -or $launchSavedModel -cne 'opusplan')) { $selectedModelMode = 'solplan' }
-        } catch { }
+    $loadedSettings = Get-StatuslineSettingsData
+    if ($loadedSettings -and $null -ne $loadedSettings.PSObject.Properties['model']) {
+        $savedModel = [string] $loadedSettings.model
+        # The launcher records the saved model it started with. If that was
+        # already opusplan, this session was started on another model and
+        # the saved value is stale. A different value means the user picked
+        # Astraplan with /model during this session. No record means an
+        # older launcher, which keeps the previous behavior.
+        $launchSavedModel = [Environment]::GetEnvironmentVariable('CLAUDEX_LAUNCH_SAVED_MODEL', 'Process')
+        if ($savedModel -ceq 'opusplan' -and ($null -eq $launchSavedModel -or $launchSavedModel -cne 'opusplan')) { $selectedModelMode = 'solplan' }
     }
 }
 # The plan route alternates between Astra and Sol. After a mid-session /model

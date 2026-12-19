@@ -1,7 +1,11 @@
 [CmdletBinding()]
 param([switch] $Login)
 
+& {
+param([switch] $Login)
+
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 Set-StrictMode -Version 2.0
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
@@ -85,7 +89,7 @@ try {
     Receive-ReleaseAsset "$downloadBase/SHA256SUMS" $checksums 60
 
     $matches = @([IO.File]::ReadAllLines($checksums) | ForEach-Object {
-        if ($_ -match '^([0-9A-Fa-f]{64})\s+(.+)$' -and $Matches[2] -eq $archiveName) { $Matches[1].ToLowerInvariant() }
+        if ($_ -match '^([0-9A-Fa-f]{64})\s+\*?(.+)$' -and $Matches[2] -eq $archiveName) { $Matches[1].ToLowerInvariant() }
     })
     if ($matches.Count -ne 1) { Fail "SHA256SUMS must contain exactly one valid digest for $archiveName" }
     $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -101,8 +105,10 @@ try {
                 ($name -ne $archiveRoot -and -not $name.StartsWith("$archiveRoot/"))) {
                 Fail "unsafe archive path: $name"
             }
-            $unixType = (($entry.ExternalAttributes -shr 16) -band 0xF000)
+            [uint32]$attributes = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$entry.ExternalAttributes), 0)
+            $unixType = (($attributes -shr 16) -band 0xF000)
             if ($unixType -eq 0xA000) { Fail "release archive contains a symbolic link: $name" }
+            if ($unixType -notin @(0, 0x4000, 0x8000)) { Fail "release archive contains an unsupported Unix file type: $name" }
             $destination = [IO.Path]::GetFullPath((Join-Path $temporary $name))
             $safeRoot = [IO.Path]::GetFullPath($temporary) + [IO.Path]::DirectorySeparatorChar
             if (-not $destination.StartsWith($safeRoot, [StringComparison]::OrdinalIgnoreCase)) { Fail "unsafe archive path: $name" }
@@ -118,6 +124,7 @@ try {
     if ([string] $manifest.version -ne $version) { Fail "archive version $($manifest.version) does not match release $version" }
 
     [Console]::WriteLine("Installing Claudex $version from its verified GitHub release...")
+    $savedInstallMethod = [Environment]::GetEnvironmentVariable('CLAUDEX_INSTALL_METHOD', 'Process')
     $env:CLAUDEX_INSTALL_METHOD = 'archive'
     $arguments = @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $sourceRoot 'install.ps1'))
     if ($Login) { $arguments += '-Login' }
@@ -129,9 +136,11 @@ try {
         & powershell.exe @arguments
         $installerExitCode = $LASTEXITCODE
     } finally {
+        [Environment]::SetEnvironmentVariable('CLAUDEX_INSTALL_METHOD', $savedInstallMethod, 'Process')
         if ($null -ne $savedModulePath) { [Environment]::SetEnvironmentVariable('PSModulePath', $savedModulePath, 'Process') }
     }
     if ($installerExitCode -ne 0) { Fail "Claudex installer failed with exit code $installerExitCode" }
 } finally {
     if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Recurse -Force -ErrorAction SilentlyContinue }
 }
+} -Login:$Login

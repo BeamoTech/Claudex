@@ -9,11 +9,20 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
 
+$ps7ModulePattern = '(?:^|[\\/])(?:Documents|Program Files(?: \(x86\))?)[\\/]PowerShell(?:[\\/][^\\/;]+)?[\\/]Modules(?:[\\/]|$)|(?:^|[\\/])PowerShell[\\/][6-9][^\\/;]*[\\/]Modules(?:[\\/]|$)|[\\/]Microsoft\.PowerShell(?:Preview)?_\d'
 if ($PSVersionTable.PSVersion.Major -lt 6 -and $env:PSModulePath) {
-    $env:PSModulePath = (@($env:PSModulePath -split ';' | Where-Object {
-        $entry = $_.Trim()
-        $entry -and -not [regex]::IsMatch($entry, '(?:^|[\\/])(?:Documents|Program Files(?: \(x86\))?)[\\/]PowerShell(?:[\\/][^\\/;]+)?[\\/]Modules(?:[\\/]|$)|(?:^|[\\/])PowerShell[\\/][6-9][^\\/;]*[\\/]Modules(?:[\\/]|$)|[\\/]Microsoft\.PowerShell(?:Preview)?_\d', [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant)
-    }) -join ';')
+    $ps7Removed = $false
+    $keptModules = New-Object 'Collections.Generic.List[string]'
+    foreach ($rawEntry in ($env:PSModulePath -split ';')) {
+        $entry = $rawEntry.Trim()
+        if (-not $entry) { continue }
+        if ([regex]::IsMatch($entry, $ps7ModulePattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant)) {
+            $ps7Removed = $true
+        } else {
+            $keptModules.Add($entry)
+        }
+    }
+    if ($ps7Removed) { $env:PSModulePath = ($keptModules -join ';') }
 }
 
 $configDir = if ($env:CLAUDEX_CONFIG_DIR) { $env:CLAUDEX_CONFIG_DIR } else { Join-Path $env:USERPROFILE '.config\claudex' }
@@ -62,12 +71,19 @@ function Test-PrivatePathSecurity([string] $Path, [Security.Principal.SecurityId
 function Protect-PrivatePath([string] $Path, [bool] $Directory) {
     if (-not $isWindowsPlatform) { return }
     $currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
-    $security = if ($Directory) { New-Object Security.AccessControl.DirectorySecurity } else { New-Object Security.AccessControl.FileSecurity }
-    $security.SetOwner($currentSid)
-    $security.SetAccessRuleProtection($true, $false)
     $inheritance = if ($Directory) {
         [Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit
     } else { [Security.AccessControl.InheritanceFlags]::None }
+    # Set-Acl and .NET's SetAccessControl request more than the owner and DACL:
+    # once a path already has a protected DACL, which this function creates,
+    # they fail with SeSecurityPrivilege for a non elevated user. Leave an
+    # already private path untouched, and otherwise apply only the owner and
+    # protected DACL with one Win32 call.
+    $resolvedPath = (Get-Item -LiteralPath $Path -Force).FullName
+    if (Test-PrivatePathSecurity $resolvedPath $currentSid $inheritance) { return }
+    $security = if ($Directory) { New-Object Security.AccessControl.DirectorySecurity } else { New-Object Security.AccessControl.FileSecurity }
+    $security.SetOwner($currentSid)
+    $security.SetAccessRuleProtection($true, $false)
     foreach ($sidValue in @($currentSid.Value, 'S-1-5-18', 'S-1-5-32-544')) {
         $sid = New-Object Security.Principal.SecurityIdentifier($sidValue)
         $rule = New-Object Security.AccessControl.FileSystemAccessRule(
@@ -79,13 +95,6 @@ function Protect-PrivatePath([string] $Path, [bool] $Directory) {
         )
         [void] $security.AddAccessRule($rule)
     }
-    # Set-Acl and .NET's SetAccessControl request more than the owner and DACL:
-    # once a path already has a protected DACL, which this function creates,
-    # they fail with SeSecurityPrivilege for a non elevated user. Leave an
-    # already private path untouched, and otherwise apply only the owner and
-    # protected DACL with one Win32 call.
-    $resolvedPath = (Get-Item -LiteralPath $Path -Force).FullName
-    if (Test-PrivatePathSecurity $resolvedPath $currentSid $inheritance) { return }
     if (-not ('Claudex.PrivateAcl' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
@@ -146,7 +155,10 @@ function Write-Failure([string] $Message) {
 # PowerShell finally blocks cover ordinary failures and Ctrl+C unwinding. A
 # process-exit hook also removes the tracked secret temp and owned lock when the
 # host receives a terminating console/POSIX signal before script cleanup runs.
-if (-not ('Claudex.CredentialSyncCleanup' -as [type])) {
+# Compiled lazily on first lock/temp operation so read-only commands (such as
+# `status`) avoid csc.exe startup overhead.
+function Initialize-CredentialSyncCleanup {
+    if ('Claudex.CredentialSyncCleanup' -as [type]) { return }
     Add-Type -TypeDefinition @'
 using System;
 using System.IO;
@@ -283,7 +295,10 @@ namespace Claudex
 }
 
 function Get-LockDirectoryIdentity([string] $Path) {
-    if ($isWindowsPlatform) { return [Claudex.CredentialSyncCleanup]::GetDirectoryIdentity($Path) }
+    if ($isWindowsPlatform) {
+        Initialize-CredentialSyncCleanup
+        return [Claudex.CredentialSyncCleanup]::GetDirectoryIdentity($Path)
+    }
     $stat = Get-Command stat -ErrorAction SilentlyContinue
     if (-not $stat) { return '' }
     $savedErrorPreference = $ErrorActionPreference
@@ -307,7 +322,7 @@ function Get-TextFingerprint([string] $Text) {
     $sha = [Security.Cryptography.SHA256]::Create()
     try {
         $bytes = $utf8.GetBytes($Text)
-        return -join ($sha.ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') })
+        return [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant()
     } finally { $sha.Dispose() }
 }
 
@@ -594,50 +609,48 @@ function Recover-OwnedLockGeneration([string] $LockDirectory, [string] $Expected
 
 function Acquire-OwnedLock([string] $LockDirectory, [int] $Attempts = 100, [int] $DelayMilliseconds = 20, [int] $LegacyOwnerlessSeconds = 60, [int] $LegacyOwnerSeconds = 60) {
     $parent = Split-Path $LockDirectory -Parent
-    [IO.Directory]::CreateDirectory($parent) | Out-Null
+    if (-not [IO.Directory]::Exists($parent)) { [IO.Directory]::CreateDirectory($parent) | Out-Null }
     $ownerFile = Join-Path $LockDirectory 'owner'
+    $identity = Get-ProcessIdentity $PID
     for ($attempt = 0; $attempt -lt $Attempts; $attempt++) {
         Recover-LockBarriers $LockDirectory $LegacyOwnerlessSeconds $LegacyOwnerSeconds
         if (@(Get-LockBarriers $LockDirectory).Count -gt 0) { Start-Sleep -Milliseconds $DelayMilliseconds; continue }
-        $created = $false
-        $createdDirectoryIdentity = ''
-        $ownerTemporary = Join-Path $parent ('.lock-owner.' + [guid]::NewGuid().ToString('N') + '.tmp')
-        $generationTemporary = Join-Path $parent ('.lock-generation.' + [guid]::NewGuid().ToString('N') + '.tmp')
-        $nonce = [guid]::NewGuid().ToString('N')
-        $identity = Get-ProcessIdentity $PID
-        [IO.File]::WriteAllText($ownerTemporary, "pid=$PID`nidentity=$identity`nnonce=$nonce`n", $utf8)
-        [IO.File]::WriteAllText($generationTemporary, "$nonce`n", $utf8)
-        Protect-PrivatePath $ownerTemporary $false
-        Protect-PrivatePath $generationTemporary $false
-        try {
-            New-Item -Path $LockDirectory -ItemType Directory -ErrorAction Stop | Out-Null
-            $created = $true
-            $createdDirectoryIdentity = Get-LockDirectoryIdentity $LockDirectory
-            if (-not $createdDirectoryIdentity) { throw 'could not identify created lock directory' }
-            Invoke-LockTestPause 'AFTER_MKDIR' $LockDirectory
-            if ((Get-LockDirectoryIdentity $LockDirectory) -ne $createdDirectoryIdentity) { throw 'lock directory changed before generation publication' }
-            Publish-LockFile $generationTemporary (Join-Path $LockDirectory 'generation')
-            if ((Get-LockDirectoryIdentity $LockDirectory) -ne $createdDirectoryIdentity -or (Get-LockGenerationNonce $LockDirectory) -ne $nonce) { throw 'lock generation publication changed' }
-            if ((Get-LockDirectoryIdentity $LockDirectory) -ne $createdDirectoryIdentity) { throw 'lock directory changed before owner publication' }
-            Publish-LockFile $ownerTemporary $ownerFile
-            if ((Get-LockDirectoryIdentity $LockDirectory) -ne $createdDirectoryIdentity -or (Get-OwnedLockField $ownerFile 'nonce') -ne $nonce -or @(Get-LockBarriers $LockDirectory).Count -gt 0) { throw 'lock ownership publication changed' }
-            Protect-PrivatePath $ownerFile $false
-            Protect-PrivatePath (Join-Path $LockDirectory 'generation') $false
+        if (-not [IO.Directory]::Exists($LockDirectory)) {
+            $created = $false
+            $createdDirectoryIdentity = ''
+            $ownerTemporary = Join-Path $parent ('.lock-owner.' + [guid]::NewGuid().ToString('N') + '.tmp')
+            $generationTemporary = Join-Path $parent ('.lock-generation.' + [guid]::NewGuid().ToString('N') + '.tmp')
+            $nonce = [guid]::NewGuid().ToString('N')
+            [IO.File]::WriteAllText($ownerTemporary, "pid=$PID`nidentity=$identity`nnonce=$nonce`n", $utf8)
+            [IO.File]::WriteAllText($generationTemporary, "$nonce`n", $utf8)
+            try {
+                New-Item -Path $LockDirectory -ItemType Directory -ErrorAction Stop | Out-Null
+                $created = $true
+                $createdDirectoryIdentity = Get-LockDirectoryIdentity $LockDirectory
+                if (-not $createdDirectoryIdentity) { throw 'could not identify created lock directory' }
+                Invoke-LockTestPause 'AFTER_MKDIR' $LockDirectory
+                if ((Get-LockDirectoryIdentity $LockDirectory) -ne $createdDirectoryIdentity) { throw 'lock directory changed before generation publication' }
+                Publish-LockFile $generationTemporary (Join-Path $LockDirectory 'generation')
+                if ((Get-LockDirectoryIdentity $LockDirectory) -ne $createdDirectoryIdentity -or (Get-LockGenerationNonce $LockDirectory) -ne $nonce) { throw 'lock generation publication changed' }
+                if ((Get-LockDirectoryIdentity $LockDirectory) -ne $createdDirectoryIdentity) { throw 'lock directory changed before owner publication' }
+                Publish-LockFile $ownerTemporary $ownerFile
+                if ((Get-LockDirectoryIdentity $LockDirectory) -ne $createdDirectoryIdentity -or (Get-OwnedLockField $ownerFile 'nonce') -ne $nonce -or @(Get-LockBarriers $LockDirectory).Count -gt 0) { throw 'lock ownership publication changed' }
+                Remove-Item -LiteralPath $ownerTemporary, $generationTemporary -Force -ErrorAction SilentlyContinue
+                Invoke-LockTestPause 'AFTER_PUBLISH' $LockDirectory
+                $currentDirectoryIdentity = Get-LockDirectoryIdentity $LockDirectory
+                if ($currentDirectoryIdentity -ne $createdDirectoryIdentity -or (Get-LockGenerationNonce $LockDirectory) -ne $nonce -or @(Get-LockBarriers $LockDirectory).Count -gt 0) {
+                    if (Recover-OwnedLockGeneration $LockDirectory $nonce $createdDirectoryIdentity) { return $nonce }
+                    Start-Sleep -Milliseconds $DelayMilliseconds
+                    continue
+                }
+                return $nonce
+            } catch {
+                if ($created -and $createdDirectoryIdentity -and (Get-LockDirectoryIdentity $LockDirectory) -eq $createdDirectoryIdentity) {
+                    if (-not (Remove-OwnedLockGeneration $LockDirectory $nonce)) { [void] (Remove-IncompleteLockDirectory $LockDirectory) }
+                }
+            }
             Remove-Item -LiteralPath $ownerTemporary, $generationTemporary -Force -ErrorAction SilentlyContinue
-            Invoke-LockTestPause 'AFTER_PUBLISH' $LockDirectory
-            $currentDirectoryIdentity = Get-LockDirectoryIdentity $LockDirectory
-            if ($currentDirectoryIdentity -ne $createdDirectoryIdentity -or (Get-LockGenerationNonce $LockDirectory) -ne $nonce -or @(Get-LockBarriers $LockDirectory).Count -gt 0) {
-                if (Recover-OwnedLockGeneration $LockDirectory $nonce $createdDirectoryIdentity) { return $nonce }
-                Start-Sleep -Milliseconds $DelayMilliseconds
-                continue
-            }
-            return $nonce
-        } catch {
-            if ($created -and $createdDirectoryIdentity -and (Get-LockDirectoryIdentity $LockDirectory) -eq $createdDirectoryIdentity) {
-                if (-not (Remove-OwnedLockGeneration $LockDirectory $nonce)) { [void] (Remove-IncompleteLockDirectory $LockDirectory) }
-            }
         }
-        Remove-Item -LiteralPath $ownerTemporary, $generationTemporary -Force -ErrorAction SilentlyContinue
         $age = Get-OwnedLockAgeSeconds $LockDirectory
         $observedNonce = Get-OwnedLockField $ownerFile 'nonce'
         $legacyOwner = Get-LegacyLockOwner $ownerFile
@@ -681,14 +694,14 @@ function Release-SessionSyncLock {
     Release-OwnedLock $sessionSyncLock $script:sessionSyncToken
     $script:sessionSyncOwned = $false
     $script:sessionSyncToken = ''
-    [Claudex.CredentialSyncCleanup]::ClearLockTracking()
+    if ('Claudex.CredentialSyncCleanup' -as [type]) { [Claudex.CredentialSyncCleanup]::ClearLockTracking() }
 }
 
 function Clear-SensitiveSessionState {
     if ($script:sessionTemporary) {
         Remove-Item -LiteralPath $script:sessionTemporary -Force -ErrorAction SilentlyContinue
         $script:sessionTemporary = ''
-        [Claudex.CredentialSyncCleanup]::ClearTemporaryTracking()
+        if ('Claudex.CredentialSyncCleanup' -as [type]) { [Claudex.CredentialSyncCleanup]::ClearTemporaryTracking() }
     }
     Release-SessionSyncLock
 }
@@ -703,6 +716,7 @@ function Acquire-SessionSyncLock {
     if (-not $nonce) { throw 'timed out waiting for another Codex credential synchronization.' }
     $script:sessionSyncToken = $nonce
     $script:sessionSyncOwned = $true
+    Initialize-CredentialSyncCleanup
     [Claudex.CredentialSyncCleanup]::TrackLock($sessionSyncLock, $nonce)
 }
 
@@ -1069,9 +1083,15 @@ function Invoke-CodexTokenRefresh {
         $process.StandardInput.Flush()
         while ([DateTime]::UtcNow -lt $deadline) {
             $remaining = [math]::Max(1, [int] ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
-            $delayTask = [Threading.Tasks.Task]::Delay($remaining)
-            $completed = [Threading.Tasks.Task]::WhenAny([Threading.Tasks.Task[]] @($lineTask, $delayTask)).GetAwaiter().GetResult()
-            if (-not [object]::ReferenceEquals($completed, $lineTask)) { return $false }
+            $delayCts = New-Object Threading.CancellationTokenSource
+            try {
+                $delayTask = [Threading.Tasks.Task]::Delay($remaining, $delayCts.Token)
+                $completed = [Threading.Tasks.Task]::WhenAny([Threading.Tasks.Task[]] @($lineTask, $delayTask)).GetAwaiter().GetResult()
+                if (-not [object]::ReferenceEquals($completed, $lineTask)) { return $false }
+            } finally {
+                try { $delayCts.Cancel() } catch { }
+                $delayCts.Dispose()
+            }
             $line = $lineTask.GetAwaiter().GetResult()
             if ($null -eq $line) { return $false }
             $lineTask = $process.StandardOutput.ReadLineAsync()
@@ -1079,7 +1099,8 @@ function Invoke-CodexTokenRefresh {
             if ($message -isnot [Management.Automation.PSCustomObject]) { continue }
             $messageId = Get-JsonProperty $message 'id' $null
             if ($messageId -isnot [ValueType] -or $messageId -is [bool] -or [long] $messageId -ne $phase) { continue }
-            if ($null -ne $message.PSObject.Properties['error'] -or $null -eq $message.PSObject.Properties['result']) { return $false }
+            $errProp = $message.PSObject.Properties['error']
+            if (($null -ne $errProp -and $null -ne $errProp.Value) -or $null -eq $message.PSObject.Properties['result']) { return $false }
             if ($phase -eq 2) { return $true }
             $phase = 2
             $process.StandardInput.WriteLine('{"method":"initialized"}')
@@ -1270,12 +1291,14 @@ function Sync-Session {
                 } catch { $shouldWrite = $true }
             }
             if ($shouldWrite) {
+                Initialize-CredentialSyncCleanup
                 $script:sessionTemporary = Join-Path $bridgeAuthDir ('.codex-session-' + [guid]::NewGuid().ToString('N') + '.tmp')
                 [Claudex.CredentialSyncCleanup]::TrackTemporary($script:sessionTemporary)
-                [IO.File]::WriteAllText($script:sessionTemporary, (($candidate | ConvertTo-Json -Compress) + "`n"), $utf8)
+                $publishedText = ($candidate | ConvertTo-Json -Compress) + "`n"
+                [IO.File]::WriteAllText($script:sessionTemporary, $publishedText, $utf8)
                 Protect-PrivatePath $script:sessionTemporary $false
                 if (-not $previousIdentity -or $previousIdentity -ne $sourceIdentity) { Clear-AccountScopedState }
-                $publishedFingerprint = Get-TextFingerprint ([IO.File]::ReadAllText($script:sessionTemporary))
+                $publishedFingerprint = Get-TextFingerprint $publishedText
                 Invoke-SessionPublishTestPause
                 Move-Item -LiteralPath $script:sessionTemporary -Destination $bridgeAuthFile -Force
                 $script:sessionTemporary = ''
@@ -1347,10 +1370,14 @@ function Get-ManagedBackgroundRegistryState {
         'ANTHROPIC_DEFAULT_SONNET_MODEL_SUPPORTED_CAPABILITIES',
         'ANTHROPIC_DEFAULT_HAIKU_MODEL_SUPPORTED_CAPABILITIES',
         'CLAUDE_CODE_AUTO_MODE_MODEL', 'CLAUDE_CODE_BG_CLASSIFIER_MODEL', 'CLAUDE_CODE_SUBAGENT_MODEL',
+        'CLAUDE_CODE_ALWAYS_ENABLE_EFFORT', 'CLAUDE_CODE_MAX_TOOL_USE_CONCURRENCY', 'CLAUDE_CODE_MAX_RETRIES',
+        'CLAUDE_CODE_MAX_CONTEXT_TOKENS', 'CLAUDE_CODE_AUTO_COMPACT_WINDOW', 'CLAUDE_CODE_DISABLE_1M_CONTEXT',
         'CLAUDEX_PROXY_TOKEN', 'CLAUDEX_PROXY_URL', 'CLAUDEX_PROXY_CONFIG', 'CLAUDEX_PROXY_BIN',
         'CLAUDEX_CODEX_AUTH_FILE', 'CLAUDEX_CODEX_SOURCE_AUTH_FILE', 'CLAUDEX_MANAGED_SESSION',
         'CLAUDEX_CHATGPT_PLAN_LABEL', 'CLAUDEX_SESSION_MODE', 'CLAUDEX_MODEL_MODE',
-        'CLAUDEX_INTERACTIVE_TUI', 'CLAUDE_CODE_EFFORT_LEVEL'
+        'CLAUDEX_INTERACTIVE_TUI', 'CLAUDEX_NO_SESSION_PERSISTENCE', 'CLAUDEX_INSTRUCTION_BRIDGE',
+        'CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD', 'CLAUDE_CODE_EFFORT_LEVEL',
+        'CLAUDE_CODE_NO_FLICKER', 'CLAUDE_CODE_ACCESSIBILITY'
     )
     $saved = @{}
     foreach ($name in $privateNames) {
@@ -1427,6 +1454,8 @@ function Watch-Session {
         $tokenCheckSeconds = $testTokenCheckSeconds
     }
     $nextTokenCheck = [DateTime]::UtcNow.AddSeconds($tokenCheckSeconds)
+    $cachedExpiryFingerprint = ''
+    $cachedExpiry = $null
     while ($true) {
         if (Test-WatchParentCurrent) { $emptyPolls = 0 }
         elseif ($BackgroundWatch) {
@@ -1442,7 +1471,14 @@ function Watch-Session {
         # it before expiry; the changed auth.json is then synchronized below.
         if ([DateTime]::UtcNow -ge $nextTokenCheck) {
             $nextTokenCheck = [DateTime]::UtcNow.AddSeconds($tokenCheckSeconds)
-            try { [void] (Update-CodexTokenIfNeeded -Quiet) } catch { }
+            if ($cachedExpiryFingerprint -ne $fingerprint) {
+                $cachedExpiry = Get-CodexAccessTokenExpiry
+                $cachedExpiryFingerprint = $fingerprint
+            }
+            if ($null -ne $cachedExpiry -and ($cachedExpiry - (Get-UnixSeconds)) -le $tokenRefreshWindowSeconds) {
+                try { [void] (Update-CodexTokenIfNeeded -Quiet) } catch { }
+                $cachedExpiryFingerprint = ''
+            }
         }
         $next = Get-AuthFingerprint
         if ($next -eq $fingerprint) { continue }

@@ -119,7 +119,8 @@ const untouched = spawnSync(process.execPath, ['-e', `
   assert.equal(process.stderr.write, stderrWrite);
   process.stdout.write(${JSON.stringify(machinePayload)});
   process.stderr.write('Opus Plan Mode; claude --resume abc; /model opus');
-`], { encoding: 'utf8' });
+`], { encoding: 'utf8', timeout: 30_000 });
+assert.equal(untouched.error, undefined);
 assert.equal(untouched.status, 0, untouched.stderr);
 assert.equal(untouched.stdout, machinePayload);
 assert.equal(untouched.stderr, 'Opus Plan Mode; claude --resume abc; /model opus');
@@ -153,7 +154,8 @@ const opaqueOutput = spawnSync(process.execPath, ['-r', preloadPath, '-e', `
       }
     }));
   }
-`], { maxBuffer: 1024 * 1024 });
+`], { maxBuffer: 1024 * 1024, timeout: 30_000 });
+assert.equal(opaqueOutput.error, undefined);
 assert.equal(opaqueOutput.status, 0, opaqueOutput.stderr.toString());
 assert.deepEqual(opaqueOutput.stdout, Buffer.concat(opaqueParts), 'stdout bytes are never decoded or rewritten');
 assert.deepEqual(
@@ -277,6 +279,7 @@ const welcomeProbe = spawnSync(process.execPath, ['-e', `
   });
 `], {
   encoding: 'utf8',
+  timeout: 30_000,
   env: {
     ...process.env,
     CLAUDEX_INTERACTIVE_TUI: '1',
@@ -284,6 +287,7 @@ const welcomeProbe = spawnSync(process.execPath, ['-e', `
     CLAUDEX_TEST_WELCOME_FILTER: '1',
   },
 });
+assert.equal(welcomeProbe.error, undefined);
 assert.equal(welcomeProbe.status, 0, welcomeProbe.stderr);
 assert.equal(welcomeProbe.stdout, '\x1b[?1049h\x1b]0;✳ Claude Code\x07prefix\x1b[43GChatGPT Pro      \r\x1b[43GAPI\x1b[47GUsage\x1b[53GBillingnative-followup');
 assert.deepEqual(
@@ -310,6 +314,7 @@ const splitWelcomeProbe = spawnSync(process.execPath, ['-e', `
   });
 `], {
   encoding: 'utf8',
+  timeout: 30_000,
   env: {
     ...process.env,
     CLAUDEX_INTERACTIVE_TUI: '1',
@@ -317,6 +322,7 @@ const splitWelcomeProbe = spawnSync(process.execPath, ['-e', `
     CLAUDEX_TEST_WELCOME_FILTER: '1',
   },
 });
+assert.equal(splitWelcomeProbe.error, undefined);
 assert.equal(splitWelcomeProbe.status, 0, splitWelcomeProbe.stderr);
 assert.equal(
   splitWelcomeProbe.stdout,
@@ -469,6 +475,27 @@ assertSubmitsOpusplan(
   'a submitted multi-line prompt restores fresh command tracking',
 );
 
+// SGR mouse reports and cursor position reports arrive interleaved with
+// keystrokes in fullscreen TUIs and must not break /model astraplan tracking.
+assertSubmitsOpusplan(rewriteChunks([
+  Buffer.from('\x1b[<35;10;20M\x1b[<0;12;5m'),
+  Buffer.from('/model astraplan\r'),
+]), 'SGR mouse events before /model astraplan');
+assertSubmitsOpusplan(rewriteChunks([
+  Buffer.from('/model astra\x1b[<35;10;20Mplan\r'),
+]), 'SGR mouse event interleaved inside /model astraplan');
+assertSubmitsOpusplan(rewriteChunks([
+  Buffer.from('/model astra'),
+  Buffer.from('\x1b[12;34R'),
+  Buffer.from('plan\r'),
+]), 'cursor position report interleaved inside /model astraplan');
+{
+  const passthroughRewriter = createInputRewriter();
+  const largePrompt = Buffer.from(`${'a'.repeat(512)}\r`);
+  assert.equal(passthroughRewriter.rewrite(largePrompt), largePrompt, 'unchanged buffers return without copying');
+  assert.equal(passthroughRewriter.rewrite('/model astraplan\r'), '/model opusplan\r', 'tracking recovers after oversized line');
+}
+
 // Exercise the installed data-listener boundary with arbitrary Buffer splits
 // and more than one listener. Every consumer must see one equivalent rewrite.
 const listenerInput = Buffer.concat([
@@ -486,8 +513,10 @@ const listenerProbe = spawnSync(process.execPath, ['-r', preloadPath, '-e', `
   process.stdout.write(JSON.stringify(received.map((parts) => Buffer.concat(parts).toString('base64'))));
 `], {
   encoding: 'utf8',
+  timeout: 30_000,
   env: { ...process.env, CLAUDEX_TEST_TTY_INPUT: '1' },
 });
+assert.equal(listenerProbe.error, undefined);
 assert.equal(listenerProbe.status, 0, listenerProbe.stderr);
 const listenerOutputs = JSON.parse(listenerProbe.stdout).map((encoded) => Buffer.from(encoded, 'base64'));
 assert.deepEqual(listenerOutputs[0], listenerOutputs[1]);
@@ -502,8 +531,10 @@ const onceProbe = spawnSync(process.execPath, ['-r', preloadPath, '-e', `
   process.stdout.write(JSON.stringify({ received, mode: process.env.CLAUDEX_MODEL_MODE }));
 `], {
   encoding: 'utf8',
+  timeout: 30_000,
   env: { ...process.env, CLAUDEX_TEST_TTY_INPUT: '1' },
 });
+assert.equal(onceProbe.error, undefined);
 assert.equal(onceProbe.status, 0, onceProbe.stderr);
 const onceResult = JSON.parse(onceProbe.stdout);
 assert.equal(onceResult.mode, 'solplan', 'once listeners update model mode exactly once');

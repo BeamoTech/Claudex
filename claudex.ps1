@@ -6,11 +6,20 @@ $previousPSModulePath = [Environment]::GetEnvironmentVariable('PSModulePath', 'P
 # data collides with built in 5.1 modules such as Microsoft.PowerShell.Security.
 # Strip PowerShell 7 module directories before any module autoload occurs; the
 # caller's original value is restored on exit by Restore-ClaudexSessionEnvironment.
+$ps7ModulePattern = '(?:^|[\\/])(?:Documents|Program Files(?: \(x86\))?)[\\/]PowerShell(?:[\\/][^\\/;]+)?[\\/]Modules(?:[\\/]|$)|(?:^|[\\/])PowerShell[\\/][6-9][^\\/;]*[\\/]Modules(?:[\\/]|$)|[\\/]Microsoft\.PowerShell(?:Preview)?_\d'
 if ($PSVersionTable.PSVersion.Major -lt 6 -and $env:PSModulePath) {
-    $env:PSModulePath = (@($env:PSModulePath -split ';' | Where-Object {
-        $entry = $_.Trim()
-        $entry -and -not [regex]::IsMatch($entry, '(?:^|[\\/])(?:Documents|Program Files(?: \(x86\))?)[\\/]PowerShell(?:[\\/][^\\/;]+)?[\\/]Modules(?:[\\/]|$)|(?:^|[\\/])PowerShell[\\/][6-9][^\\/;]*[\\/]Modules(?:[\\/]|$)|[\\/]Microsoft\.PowerShell(?:Preview)?_\d', [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant)
-    }) -join ';')
+    $ps7Removed = $false
+    $keptModules = New-Object 'Collections.Generic.List[string]'
+    foreach ($rawEntry in ($env:PSModulePath -split ';')) {
+        $entry = $rawEntry.Trim()
+        if (-not $entry) { continue }
+        if ([regex]::IsMatch($entry, $ps7ModulePattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant)) {
+            $ps7Removed = $true
+        } else {
+            $keptModules.Add($entry)
+        }
+    }
+    if ($ps7Removed) { $env:PSModulePath = ($keptModules -join ';') }
 }
 $ClaudexInternalProxyWatchParentProcessId = 0
 $ClaudexInternalProxyWatchParentIdentity = ''
@@ -514,12 +523,19 @@ function Test-PrivatePathSecurity([string] $Path, [Security.Principal.SecurityId
 function Protect-PrivatePath([string] $Path, [bool] $Directory) {
     if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { return }
     $currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
-    $security = if ($Directory) { New-Object Security.AccessControl.DirectorySecurity } else { New-Object Security.AccessControl.FileSecurity }
-    $security.SetOwner($currentSid)
-    $security.SetAccessRuleProtection($true, $false)
     $inheritance = if ($Directory) {
         [Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit
     } else { [Security.AccessControl.InheritanceFlags]::None }
+    # Set-Acl and .NET's SetAccessControl request more than the owner and DACL:
+    # once a path already has a protected DACL, which this function creates,
+    # they fail with SeSecurityPrivilege for a non elevated user. Leave an
+    # already private path untouched before building a new security descriptor,
+    # and otherwise apply only the owner and protected DACL with one Win32 call.
+    $resolvedPath = (Get-Item -LiteralPath $Path -Force).FullName
+    if (Test-PrivatePathSecurity $resolvedPath $currentSid $inheritance) { return }
+    $security = if ($Directory) { New-Object Security.AccessControl.DirectorySecurity } else { New-Object Security.AccessControl.FileSecurity }
+    $security.SetOwner($currentSid)
+    $security.SetAccessRuleProtection($true, $false)
     foreach ($sidValue in @($currentSid.Value, 'S-1-5-18', 'S-1-5-32-544')) {
         $sid = New-Object Security.Principal.SecurityIdentifier($sidValue)
         $rule = New-Object Security.AccessControl.FileSystemAccessRule(
@@ -531,13 +547,6 @@ function Protect-PrivatePath([string] $Path, [bool] $Directory) {
         )
         [void] $security.AddAccessRule($rule)
     }
-    # Set-Acl and .NET's SetAccessControl request more than the owner and DACL:
-    # once a path already has a protected DACL, which this function creates,
-    # they fail with SeSecurityPrivilege for a non elevated user. Leave an
-    # already private path untouched, and otherwise apply only the owner and
-    # protected DACL with one Win32 call.
-    $resolvedPath = (Get-Item -LiteralPath $Path -Force).FullName
-    if (Test-PrivatePathSecurity $resolvedPath $currentSid $inheritance) { return }
     if (-not ('Claudex.PrivateAcl' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
@@ -1168,9 +1177,12 @@ function Acquire-OwnedLock([string] $LockDirectory, [int] $Attempts = 100, [int]
     $parent = Split-Path $LockDirectory -Parent
     [IO.Directory]::CreateDirectory($parent) | Out-Null
     $ownerFile = Join-Path $LockDirectory 'owner'
+    $currentProcess = Get-Process -Id $PID -ErrorAction Stop
+    $identity = [string] $currentProcess.StartTime.ToUniversalTime().Ticks
     for ($attempt = 0; $attempt -lt $Attempts; $attempt++) {
         Recover-LockBarriers $LockDirectory $LegacyOwnerlessSeconds
         if (@(Get-LockBarriers $LockDirectory).Count -gt 0) { Start-Sleep -Milliseconds $DelayMilliseconds; continue }
+        if (-not [IO.Directory]::Exists($LockDirectory)) {
         $created = $false
         $ownerPublished = $false
         $generationPublished = $false
@@ -1179,8 +1191,6 @@ function Acquire-OwnedLock([string] $LockDirectory, [int] $Attempts = 100, [int]
         $directoryIdentity = ''
         $directoryReplaced = $false
         $nonce = [guid]::NewGuid().ToString('N')
-        $currentProcess = Get-Process -Id $PID -ErrorAction Stop
-        $identity = [string] $currentProcess.StartTime.ToUniversalTime().Ticks
         $ownerTemporary = Join-Path $parent ('.lock-owner.' + [guid]::NewGuid().ToString('N') + '.tmp')
         $generationTemporary = Join-Path $parent ('.lock-generation.' + [guid]::NewGuid().ToString('N') + '.tmp')
         [IO.File]::WriteAllText($ownerTemporary, "pid=$PID`nidentity=$identity`nnonce=$nonce`n", $utf8)
@@ -1247,6 +1257,7 @@ function Acquire-OwnedLock([string] $LockDirectory, [int] $Attempts = 100, [int]
             }
         }
         Remove-Item -LiteralPath $ownerTemporary, $generationTemporary -Force -ErrorAction SilentlyContinue
+        }
 
         $age = Get-OwnedLockAgeSeconds $LockDirectory
         $observedNonce = Get-OwnedLockField $ownerFile 'nonce'
@@ -1534,6 +1545,7 @@ if (Test-Path -LiteralPath $configFile -PathType Leaf) {
             # launcher, so Claude Code never sees it on macOS and Linux. Match
             # that for names Claudex does not read, and say how to pass one on.
             if (-not $exported -and -not $name.StartsWith('CLAUDEX_', [StringComparison]::Ordinal) -and
+                $name -cne 'CODEX_HOME' -and
                 $null -eq [Environment]::GetEnvironmentVariable($name, 'Process') -and -not $previousConfigEnvironment.ContainsKey($name)) {
                 [Console]::Error.WriteLine("claudex: line $configLineNumber of $configFile sets $name without export, so Claude Code does not receive it (as on macOS and Linux). Write ``export $name=...`` to pass it on.")
                 continue
@@ -1749,7 +1761,7 @@ if (-not $earlyRuntimeBypass) {
     if ($skillDollarReferenceMode -cnotin @('on', 'off')) { Fail 'CLAUDEX_SKILL_DOLLAR_REFERENCES must be on or off.' 2 }
     if ($instructionBridgeMode -cnotin @('on', 'off')) { Fail 'CLAUDEX_INSTRUCTION_BRIDGE must be on or off.' 2 }
 } else {
-    $toolConcurrencyNumber = 3; $agentConcurrencyNumber = 3; $maxRetriesNumber = 4
+    $toolConcurrencyNumber = 3; $agentConcurrencyNumber = 3; $maxRetriesNumber = 15
     $contextWindowNumber = 272000; $compactWindowNumber = 200000
     $usageRefreshNumber = 300; $usageTimeoutNumber = 8; $usageMaxStaleNumber = 86400; $usageAlertNumber = 20
     $claudeUpdateIntervalNumber = 86400; $claudexUpdateIntervalNumber = 86400
@@ -1882,6 +1894,19 @@ function Write-ModelCacheWarning([string] $Reason) {
 }
 
 function Update-ModelCache {
+    if (-not $env:CLAUDEX_TEST_LOCK_MATCH -and [IO.File]::Exists($stateFile)) {
+        try {
+            $quickText = [IO.File]::ReadAllText($stateFile)
+            if (-not [string]::IsNullOrWhiteSpace($quickText)) {
+                $quickState = $quickText | ConvertFrom-Json -ErrorAction Stop
+                if ($null -ne $quickState -and $quickState -is [Management.Automation.PSCustomObject] -and
+                    $null -ne $quickState.PSObject.Properties['additionalModelOptionsCache'] -and
+                    (Test-ModelCacheFresh @($quickState.additionalModelOptionsCache))) {
+                    return
+                }
+            }
+        } catch { }
+    }
     $lockDirectory = Join-Path (Join-Path $configDir 'run') 'model-display.lock'
     $lockNonce = Acquire-OwnedLock $lockDirectory 100 20
     if (-not $lockNonce) { return }
@@ -1966,7 +1991,7 @@ function Start-FableplanChildProcess {
             # is scrubbed by the recursive native boundary itself.
             $restoreNames = @($sessionEnvironmentNames + @($previousConfigEnvironment.Keys) + @(
                 'CLAUDEX_SESSION_MODE', 'CLAUDEX_MODEL_MODE', 'CLAUDEX_INTERACTIVE_TUI',
-                'CLAUDE_CODE_EFFORT_LEVEL'
+                'CLAUDE_CODE_EFFORT_LEVEL', 'PSModulePath'
             ) | Select-Object -Unique)
             $managedEnvironment = @{}
             foreach ($environmentName in $restoreNames) {
@@ -2102,9 +2127,16 @@ function Invoke-Fableplan([string] $Task) {
                 "`n`nTask:`n" + $Task
             $implementerArguments = [string[]] @('--sol', '--add-dir', $tempDirectory, '--', $implementerPrompt)
             $implementer = Start-FableplanChildProcess -Arguments $implementerArguments -NativePlanner $false -RedirectOutput $false
-            $implementer.WaitForExit()
-            $implementationExitCode = $implementer.ExitCode
-            $implementer.Dispose()
+            try {
+                $implementer.WaitForExit()
+                $implementationExitCode = $implementer.ExitCode
+            } finally {
+                if (-not $implementer.HasExited) {
+                    Stop-ProcessTree $implementer
+                    try { $implementer.WaitForExit(2000) | Out-Null } catch { }
+                }
+                $implementer.Dispose()
+            }
         }
     } catch {
         if (-not $failureMessage) { $failureMessage = 'Fableplan failed: ' + $_.Exception.Message }
@@ -2209,8 +2241,44 @@ function Invoke-CurlWithDeadline([string[]] $Arguments, [string] $StandardInput,
 function Fetch-Models([int] $TimeoutMilliseconds = 5000) {
     # Validate the destination before creating the bearer header. Internal
     # watcher paths call this function without passing through normal startup.
-    [void](Get-ProxyEndpointPolicy)
+    $endpointPolicy = Get-ProxyEndpointPolicy
     $timeoutMilliseconds = [math]::Max(250, [math]::Min(5000, $TimeoutMilliseconds))
+    $modelsUri = $proxyUrl.TrimEnd('/') + '/v1/models'
+    if (-not $env:CLAUDEX_CURL_BIN) {
+        if (-not $endpointPolicy.IsLoopback) {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        }
+        $request = [Net.HttpWebRequest]::Create($modelsUri)
+        $request.Method = 'GET'
+        $request.AllowAutoRedirect = $false
+        $request.Timeout = $timeoutMilliseconds
+        $request.ReadWriteTimeout = $timeoutMilliseconds
+        $request.KeepAlive = $false
+        if ($endpointPolicy.IsLoopback) { $request.Proxy = $null }
+        $request.Headers['Authorization'] = "Bearer $proxyToken"
+        $response = $null
+        try {
+            $response = [Net.HttpWebResponse] $request.GetResponse()
+        } catch [Net.WebException] {
+            if ($null -ne $_.Exception.Response) {
+                $response = [Net.HttpWebResponse] $_.Exception.Response
+            } else {
+                throw "proxy request failed: $($_.Exception.Message)"
+            }
+        }
+        try {
+            $status = [int] $response.StatusCode
+            if ($status -in @(401, 403)) {
+                throw (New-Object UnauthorizedAccessException -ArgumentList 'the proxy rejected the configured local authentication token.')
+            }
+            if ($status -lt 200 -or $status -ge 300) { throw "proxy health endpoint returned HTTP $status." }
+            $reader = New-Object IO.StreamReader($response.GetResponseStream(), $utf8)
+            try { $body = $reader.ReadToEnd() } finally { $reader.Dispose() }
+            return ($body | ConvertFrom-Json)
+        } finally {
+            if ($null -ne $response) { $response.Dispose() }
+        }
+    }
     $curlSeconds = [math]::Max(1, [int] [math]::Ceiling($timeoutMilliseconds / 1000.0))
     $healthRunDir = Join-Path $configDir 'run'
     [IO.Directory]::CreateDirectory($healthRunDir) | Out-Null
@@ -2224,7 +2292,7 @@ function Fetch-Models([int] $TimeoutMilliseconds = 5000) {
         # line break would end the command line of a .cmd curl wrapper.
         Protect-PrivatePath $headerFile $false
         $output = Invoke-CurlWithDeadline @('--silent', '--show-error', '--connect-timeout', '1',
-            '--max-time', [string] $curlSeconds, '--write-out', '\n%{http_code}', '--header', "@$headerFile", ($proxyUrl.TrimEnd('/') + '/v1/models')) `
+            '--max-time', [string] $curlSeconds, '--write-out', '\n%{http_code}', '--header', "@$headerFile", $modelsUri) `
             '' $timeoutMilliseconds
     } finally {
         Remove-Item -LiteralPath $headerFile -Force -ErrorAction SilentlyContinue
@@ -2653,6 +2721,7 @@ function Ensure-Proxy([string[]] $RequiredModels = @()) {
         }
         Write-ProxyWatcherTestTrace 'recovery: process launched'
         $readinessDeadline = [DateTime]::UtcNow.AddSeconds(15)
+        $startupAuthFailures = 0
         while ([DateTime]::UtcNow -lt $readinessDeadline) {
             $remaining = [int] [math]::Max(250, ($readinessDeadline - [DateTime]::UtcNow).TotalMilliseconds)
             $startupHealth = Get-ProxyHealth ([math]::Min(2000, $remaining))
@@ -2666,7 +2735,12 @@ function Ensure-Proxy([string[]] $RequiredModels = @()) {
                 break
             }
             if ($startupHealth -eq 'authentication-failed') {
-                throw 'the newly started local proxy rejected its configured authentication token; rerun the installer to repair matching credentials.'
+                $startupAuthFailures++
+                if ($startupAuthFailures -ge 5) {
+                    throw 'the newly started local proxy rejected its configured authentication token; rerun the installer to repair matching credentials.'
+                }
+            } else {
+                $startupAuthFailures = 0
             }
             try { $spawnedProxy.Refresh(); if ($spawnedProxy.HasExited) { break } } catch { }
             Start-Sleep -Milliseconds 100
@@ -2831,7 +2905,8 @@ function Invoke-ProxyWatchLoop([int] $ParentProcessId, [string] $ParentIdentity,
                 if ($emptyPolls -ge 3) { break }
             } else { $emptyPolls = 0 }
         } else { break }
-        Start-Sleep -Seconds 1
+        $pollSeconds = if ($consecutiveFailures -eq 0 -and $env:CLAUDEX_TEST_MODE -ne '1' -and -not $env:CLAUDEX_TEST_PROXY_REACHABLE_FILE) { 3 } else { 1 }
+        Start-Sleep -Seconds $pollSeconds
         if (Test-ProxyReachable) {
             $consecutiveFailures = 0
         } else {
@@ -2888,17 +2963,46 @@ function Resolve-ClaudeCommand {
     $script:claudeLaunch = Get-HarnessLaunch $claudeCommand
 }
 
+function Get-FileStatStamp([string] $Path) {
+    if (-not $Path -or -not [IO.File]::Exists($Path)) { return '' }
+    try {
+        $info = New-Object IO.FileInfo($Path)
+        return "$($info.Length):$($info.LastWriteTimeUtc.Ticks)"
+    } catch { return '' }
+}
+
+function Get-ClaudeBinaryFingerprint {
+    if ($null -eq $script:claudeCommand -or [string] $script:claudeCommand.CommandType -in @('Function', 'Filter', 'Cmdlet', 'Alias')) { return '' }
+    $sourcePath = [string] $script:claudeCommand.Source
+    $sourceStamp = Get-FileStatStamp $sourcePath
+    if (-not $sourceStamp) { return '' }
+    $launchTarget = if ($null -ne $script:claudeLaunch -and $script:claudeLaunch.Prefix -and $script:claudeLaunch.Prefix.Count -gt 0) {
+        [string] $script:claudeLaunch.Prefix[0]
+    } elseif ($null -ne $script:claudeLaunch -and $script:claudeLaunch.FileName) {
+        [string] $script:claudeLaunch.FileName
+    } else { '' }
+    $targetStamp = if ($launchTarget -and -not $launchTarget.Equals($sourcePath, [StringComparison]::OrdinalIgnoreCase)) {
+        Get-FileStatStamp $launchTarget
+    } else { '' }
+    return "$sourcePath|$sourceStamp|$targetStamp"
+}
+
+$script:claudeSupportedOptions = $null
 function Test-ClaudeOption([string] $Option) {
-    foreach ($line in @($script:claudeHelp -split "`r?`n")) {
-        $fields = @($line.TrimStart() -split '\s+' | Where-Object { $_ })
-        foreach ($field in $fields) {
-            $candidate = ([string] $field).TrimEnd(',')
-            if (-not $candidate.StartsWith('-')) { break }
-            $candidate = ($candidate -split '=', 2)[0]
-            if ($candidate -eq $Option) { return $true }
+    if ($null -eq $script:claudeSupportedOptions -and -not [string]::IsNullOrEmpty($script:claudeHelp)) {
+        $set = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+        foreach ($line in @($script:claudeHelp -split "`r?`n")) {
+            $fields = @($line.TrimStart() -split '\s+' | Where-Object { $_ })
+            foreach ($field in $fields) {
+                $candidate = ([string] $field).TrimEnd(',')
+                if (-not $candidate.StartsWith('-')) { break }
+                $candidate = ($candidate -split '=', 2)[0]
+                if ($candidate) { [void] $set.Add($candidate) }
+            }
         }
+        $script:claudeSupportedOptions = $set
     }
-    return $false
+    return $null -ne $script:claudeSupportedOptions -and $script:claudeSupportedOptions.Contains($Option)
 }
 
 # With -ProbeBunOptions, the help call also tells whether this Claude Code
@@ -2906,9 +3010,38 @@ function Test-ClaudeOption([string] $Option) {
 # of time and ignore it. preload.cjs only writes a marker to the probe file in
 # that mode, and the result is in $script:preloadSupported.
 $script:preloadSupported = $false
-function Load-ClaudeCapabilities([string] $ProbeBunOptions = '') {
+function Load-ClaudeCapabilities([string] $ProbeBunOptions = '', [switch] $Fresh) {
     Resolve-ClaudeCommand
     $script:preloadSupported = $false
+    $script:claudeSupportedOptions = $null
+    $wantProbe = -not [string]::IsNullOrEmpty($ProbeBunOptions)
+    $useCache = $false
+    $cacheKey = ''
+    $cacheFile = if (Get-Variable -Name configDir -ErrorAction SilentlyContinue) {
+        if ($configDir) { Join-Path (Join-Path $configDir 'run') 'claude-capabilities.cache.json' } else { '' }
+    } else { '' }
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    if (-not $Fresh -and $cacheFile -and $env:CLAUDEX_TEST_MODE -ne '1' -and $env:CLAUDEX_DISABLE_CAPABILITY_CACHE -ne '1' -and
+        (Get-Command Get-ClaudeBinaryFingerprint -ErrorAction SilentlyContinue)) {
+        $binFp = Get-ClaudeBinaryFingerprint
+        if ($binFp) {
+            $preloadFp = if ($wantProbe) { Get-FileStatStamp (Join-Path $configDir 'preload.cjs') } else { 'none' }
+            $cacheKey = "v1|$binFp|$(if ($wantProbe) { '1' } else { '0' })|$preloadFp"
+            $useCache = $true
+        }
+    }
+    if ($useCache -and [IO.File]::Exists($cacheFile)) {
+        try {
+            $cached = [IO.File]::ReadAllText($cacheFile, $utf8) | ConvertFrom-Json
+            if ($null -ne $cached -and [string] $cached.key -ceq $cacheKey -and
+                [long] $cached.time -le $now -and ($now - [long] $cached.time) -lt 86400 -and
+                -not [string]::IsNullOrWhiteSpace([string] $cached.help)) {
+                $script:claudeHelp = [string] $cached.help
+                $script:preloadSupported = [bool] $cached.preloadSupported
+                if (Test-ClaudeOption '--model') { return }
+            }
+        } catch { }
+    }
     $probeFile = $null
     try {
         if ($ProbeBunOptions) {
@@ -2942,18 +3075,49 @@ function Load-ClaudeCapabilities([string] $ProbeBunOptions = '') {
     if (-not (Test-ClaudeOption '--model')) {
         Fail 'this Claude Code build does not support custom models; run `claude update`.'
     }
+    if ($useCache) {
+        $cacheTmp = $null
+        try {
+            $runDir = Join-Path $configDir 'run'
+            [IO.Directory]::CreateDirectory($runDir) | Out-Null
+            $cacheTmp = Join-Path $runDir ('.claude-capabilities.' + [guid]::NewGuid().ToString('N') + '.tmp')
+            $payload = [ordered]@{
+                key = $cacheKey
+                time = $now
+                preloadSupported = $script:preloadSupported
+                help = $script:claudeHelp
+            } | ConvertTo-Json -Compress
+            [IO.File]::WriteAllText($cacheTmp, ($payload + "`n"), $utf8)
+            Move-Item -LiteralPath $cacheTmp -Destination $cacheFile -Force
+            $cacheTmp = $null
+        } catch {
+            if ($cacheTmp) { Remove-Item -LiteralPath $cacheTmp -Force -ErrorAction SilentlyContinue }
+        }
+    }
 }
 
-function Update-AutoModeRules {
+function Update-AutoModeRules([switch] $Fresh) {
     $managedSettings = Join-Path $configDir 'settings.json'
     if ([IO.Path]::GetFullPath($settingsFile) -ne [IO.Path]::GetFullPath($managedSettings)) { return }
+    $snapshotFile = Join-Path $configDir 'auto-mode-defaults.json'
+    $autoCacheFile = Join-Path (Join-Path $configDir 'run') 'auto-mode-rules.cache'
+    if (-not $Fresh -and $env:CLAUDEX_TEST_MODE -ne '1' -and $env:CLAUDEX_DISABLE_CAPABILITY_CACHE -ne '1' -and -not $env:CLAUDEX_TEST_LOCK_MATCH) {
+        $binFp = Get-ClaudeBinaryFingerprint
+        $settingsFp = Get-FileStatStamp $settingsFile
+        $snapshotFp = Get-FileStatStamp $snapshotFile
+        if ($binFp -and $settingsFp -and $snapshotFp -and [IO.File]::Exists($autoCacheFile)) {
+            try {
+                $expectedKey = "v1|$binFp|$settingsFp|$snapshotFp"
+                if ([IO.File]::ReadAllText($autoCacheFile, $utf8).Trim() -ceq $expectedKey) { return }
+            } catch { }
+        }
+    }
     $lockDirectory = Join-Path (Join-Path $configDir 'run') 'auto-mode.lock'
     $lockNonce = Acquire-OwnedLock $lockDirectory 100 20
     if (-not $lockNonce) { return }
     $tempFile = $null
     $snapshotTemp = $null
     try {
-        $snapshotFile = Join-Path $configDir 'auto-mode-defaults.json'
         $previousSnapshot = $null
         if (Test-Path -LiteralPath $snapshotFile -PathType Leaf) {
             try {
@@ -3081,10 +3245,32 @@ function Update-AutoModeRules {
                 soft_deny = @($defaults.soft_deny)
                 hard_deny = @($defaults.hard_deny)
             }
-            $snapshotTemp = Join-Path $configDir ('.auto-mode-defaults.tmp.' + [guid]::NewGuid().ToString('N'))
-            [IO.File]::WriteAllText($snapshotTemp, (($snapshot | ConvertTo-Json -Depth 20) + "`n"), $utf8)
-            Move-Item -LiteralPath $snapshotTemp -Destination $snapshotFile -Force
-            $snapshotTemp = $null
+            $snapshotSerialized = ($snapshot | ConvertTo-Json -Depth 20) + "`n"
+            $existingSnapshotText = if ([IO.File]::Exists($snapshotFile)) { try { [IO.File]::ReadAllText($snapshotFile, $utf8) } catch { '' } } else { '' }
+            if ($snapshotSerialized -cne $existingSnapshotText) {
+                $snapshotTemp = Join-Path $configDir ('.auto-mode-defaults.tmp.' + [guid]::NewGuid().ToString('N'))
+                [IO.File]::WriteAllText($snapshotTemp, $snapshotSerialized, $utf8)
+                Move-Item -LiteralPath $snapshotTemp -Destination $snapshotFile -Force
+                $snapshotTemp = $null
+            }
+        }
+        if (-not $Fresh -and $env:CLAUDEX_TEST_MODE -ne '1' -and $env:CLAUDEX_DISABLE_CAPABILITY_CACHE -ne '1' -and -not $env:CLAUDEX_TEST_LOCK_MATCH) {
+            $finalBinFp = Get-ClaudeBinaryFingerprint
+            $finalSettingsFp = Get-FileStatStamp $settingsFile
+            $finalSnapshotFp = Get-FileStatStamp $snapshotFile
+            if ($finalBinFp -and $finalSettingsFp -and $finalSnapshotFp) {
+                $autoCacheTmp = $null
+                try {
+                    $runDir = Join-Path $configDir 'run'
+                    [IO.Directory]::CreateDirectory($runDir) | Out-Null
+                    $autoCacheTmp = Join-Path $runDir ('.auto-mode-rules.' + [guid]::NewGuid().ToString('N') + '.tmp')
+                    [IO.File]::WriteAllText($autoCacheTmp, "v1|$finalBinFp|$finalSettingsFp|$finalSnapshotFp`n", $utf8)
+                    Move-Item -LiteralPath $autoCacheTmp -Destination $autoCacheFile -Force
+                    $autoCacheTmp = $null
+                } catch {
+                    if ($autoCacheTmp) { Remove-Item -LiteralPath $autoCacheTmp -Force -ErrorAction SilentlyContinue }
+                }
+            }
         }
     } catch {
         if ($_.Exception.Message.StartsWith('Claude Code auto mode defaults are unavailable; custom rules were preserved')) {
@@ -3239,10 +3425,51 @@ function Start-ClaudexUpdateCheck {
     [IO.Directory]::CreateDirectory($updateDirectory) | Out-Null
     # A damaged state file must never block startup.
     try { Show-ClaudexUpdateNotice $updateDirectory } catch { }
+    $action = if ($claudexAutoUpdate -eq 'on') { '-Apply' } else { '-Check' }
+    if ($env:CLAUDEX_TEST_MODE -ne '1') {
+        $statePath = Join-Path $updateDirectory 'state.json'
+        if ([IO.File]::Exists($statePath)) {
+            try {
+                $suState = [IO.File]::ReadAllText($statePath, $utf8) | ConvertFrom-Json
+                $suNow = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+                [long] $suFails = 0
+                $failProp = $suState.PSObject.Properties['consecutiveFailures']
+                if ($null -ne $failProp) { [void] [long]::TryParse([string] $failProp.Value, [ref] $suFails) }
+                if ($suFails -gt 0) {
+                    $nextProp = $suState.PSObject.Properties['nextCheckAt']
+                    [long] $suNext = 0
+                    if ($null -ne $nextProp -and [long]::TryParse([string] $nextProp.Value, [ref] $suNext) -and $suNext -gt $suNow) { return }
+                } else {
+                    $needsImmediateApply = $false
+                    if ($action -ceq '-Apply') {
+                        $latestProp = $suState.PSObject.Properties['latestVersion']
+                        $pendingProp = $suState.PSObject.Properties['pendingVersion']
+                        $knownVer = if ($null -ne $latestProp -and $null -ne $latestProp.Value) { [string] $latestProp.Value } else { '' }
+                        $pendingVer = if ($null -ne $pendingProp -and $null -ne $pendingProp.Value) { [string] $pendingProp.Value } else { '' }
+                        $receiptPath = Join-Path $configDir 'install.json'
+                        if ($knownVer -and $knownVer -cne $pendingVer -and [IO.File]::Exists($receiptPath)) {
+                            $receiptObj = [IO.File]::ReadAllText($receiptPath, $utf8) | ConvertFrom-Json
+                            $instProp = $receiptObj.PSObject.Properties['version']
+                            $instVer = if ($null -ne $instProp -and $null -ne $instProp.Value) { [string] $instProp.Value } else { '' }
+                            $kv = $null; $iv = $null
+                            if ([version]::TryParse($knownVer, [ref] $kv) -and [version]::TryParse($instVer, [ref] $iv) -and $kv -gt $iv) {
+                                $needsImmediateApply = $true
+                            }
+                        }
+                    }
+                    if (-not $needsImmediateApply) {
+                        $lastProp = $suState.PSObject.Properties['lastCheckAt']
+                        [long] $suLast = 0
+                        if ($null -ne $lastProp -and [long]::TryParse([string] $lastProp.Value, [ref] $suLast) -and
+                            $suLast -le $suNow -and ($suNow - $suLast) -lt $claudexUpdateIntervalNumber) { return }
+                    }
+                }
+            } catch { }
+        }
+    }
     $powerShellHost = if (Get-Command powershell.exe -CommandType Application -ErrorAction SilentlyContinue) {
         (Get-Command powershell.exe -CommandType Application).Source
     } else { (Get-Process -Id $PID).Path }
-    $action = if ($claudexAutoUpdate -eq 'on') { '-Apply' } else { '-Check' }
     $quotedHelper = '"' + $selfUpdateHelper.Replace('"', '\"') + '"'
     $arguments = @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $quotedHelper, $action, '-Background')
     $previousBackground = [Environment]::GetEnvironmentVariable('CLAUDEX_UPDATE_BACKGROUND', 'Process')
@@ -3292,12 +3519,17 @@ function Invoke-Doctor {
     $script:doctorExitCode = 0
     Assert-ProxyConfiguration
     Update-ModelCache
-    Load-ClaudeCapabilities
-    Update-AutoModeRules
+    Load-ClaudeCapabilities -Fresh
+    Update-AutoModeRules -Fresh
     try { Ensure-Proxy } catch { Fail $_.Exception.Message }
     $saved = Get-Content -LiteralPath $settingsFile -Raw | ConvertFrom-Json
     $savedModel = if ($null -ne $saved.PSObject.Properties['model'] -and $saved.model) { [string] $saved.model } else { 'gpt-6.3-astra' }
-    $models = Fetch-Models
+    $ids = if ($script:lastProxyModelIds -and $script:lastProxyModelIds.Count -gt 0) {
+        @($script:lastProxyModelIds)
+    } else {
+        $models = Fetch-Models
+        @($models.data | ForEach-Object { $_.id })
+    }
     $proxyBinary = Find-ProxyExecutable
     $proxyVersion = 'unavailable'
     if ($proxyBinary) {
@@ -3360,7 +3592,6 @@ function Invoke-Doctor {
     Write-Output "Mouse pointer: $mousePointer"
     Write-Output "Isolation: Claudex config at $configDir; normal Claude config is untouched"
     $missing = $false
-    $ids = @($models.data | ForEach-Object { $_.id })
     foreach ($id in @('gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna')) {
         if ($ids -contains $id) { Write-Output "${id}: advertised" }
         else { [Console]::Error.WriteLine("${id}: not advertised by the authenticated Codex account"); $missing = $true }
@@ -3745,15 +3976,33 @@ $skillBridgePluginDirs = @()
 $skillBridgeHasInstructions = $false
 if ($injectSkills -and $skillBridgeMode -eq 'on') {
     $env:CLAUDEX_INSTRUCTION_BRIDGE = $instructionBridgeMode
-    Assert-SkillBridgeNode
+    $nodeCommand = Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $nodeCommand) { Assert-SkillBridgeNode }
     if (-not (Test-Path -LiteralPath $skillBridgeHelper -PathType Leaf)) { Fail 'skill bridge helper is missing; reinstall Claudex.' }
     try {
         $skillBridgeArguments = @($skillBridgeHelper, 'sync', '--project', (Get-ClaudexWorkingDirectory))
         if ($skillBridgeGlobalOnly) { $skillBridgeArguments += '--global-only' }
-        $skillBridgeOutput = (Invoke-WithoutPrivateManagedEnvironment -PreserveNames @(
-            'CLAUDEX_CONFIG_DIR', 'CLAUDEX_CLAUDE_CONFIG_DIR', 'CLAUDEX_INSTRUCTION_BRIDGE'
-        ) -Action { & node @skillBridgeArguments } | Out-String)
-        if ($script:lastPrivateBoundaryExitCode -ne 0) { throw 'skill bridge helper failed' }
+        $nodeSource = [string] $nodeCommand.Source
+        $skillBridgeOutput = ''
+        $skillBridgeExit = 1
+        if ([IO.Path]::GetExtension($nodeSource) -in @('.exe', '.com')) {
+            $skillBridgeRun = Invoke-WithoutPrivateManagedEnvironment -PreserveNames @(
+                'CLAUDEX_CONFIG_DIR', 'CLAUDEX_CLAUDE_CONFIG_DIR', 'CLAUDEX_INSTRUCTION_BRIDGE'
+            ) -Action { Invoke-CapturedProcess $nodeSource $skillBridgeArguments 60000 }
+            if ($null -ne $skillBridgeRun) {
+                $skillBridgeExit = [int] $skillBridgeRun.ExitCode
+                $skillBridgeOutput = [string] $skillBridgeRun.StandardOutput
+            }
+        } else {
+            $skillBridgeOutput = (Invoke-WithoutPrivateManagedEnvironment -PreserveNames @(
+                'CLAUDEX_CONFIG_DIR', 'CLAUDEX_CLAUDE_CONFIG_DIR', 'CLAUDEX_INSTRUCTION_BRIDGE'
+            ) -Action { & $nodeSource @skillBridgeArguments } | Out-String)
+            $skillBridgeExit = $script:lastPrivateBoundaryExitCode
+        }
+        if ($skillBridgeExit -ne 0) {
+            Assert-SkillBridgeNode
+            throw 'skill bridge helper failed'
+        }
         $skillBridgeResult = $skillBridgeOutput | ConvertFrom-Json
         $skillBridgeAddDirs = @($skillBridgeResult.addDirs | Where-Object { $_ })
         $skillBridgePluginDirs = @($skillBridgeResult.pluginDirs | Where-Object { $_ })
@@ -4041,7 +4290,8 @@ function Invoke-LaunchTestInterrupt {
 # Delay the new session-only label until every argument/settings validation
 # step has completed, so a pre-launch error cannot leak it into an existing
 # PowerShell host. The outer finally restores its original value.
-if ($useProxy) { Set-ChatGptPlanLabel }
+if ($useProxy -and $script:preloadSupported) { Set-ChatGptPlanLabel }
+elseif ($useProxy) { Remove-Item Env:CLAUDEX_CHATGPT_PLAN_LABEL -ErrorAction SilentlyContinue }
 Invoke-LaunchTestInterrupt
 Set-MousePointer $mousePointer
 $script:claudeProcessExitCode = 1
