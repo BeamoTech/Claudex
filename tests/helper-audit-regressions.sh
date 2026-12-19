@@ -975,6 +975,48 @@ EOF
   pass "$name"
 }
 
+case_self_update_backoff_deferral() {
+  local name=self_update_backoff_deferral dir="$tmp/su_backoff" cfg bin log now status=0
+  cfg="$dir/config"; bin="$dir/bin"; log="$dir/su.log"
+  mkdir -p "$cfg/update/claudex" "$bin"
+  printf 'CLAUDEX_PROXY_TOKEN=tok\n' > "$cfg/env"
+  cp "$root/settings.json" "$cfg/settings.json"
+  cat > "$bin/claude" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in --version) printf '2.1.350\n' ;; *) exit 0 ;; esac
+EOF
+  cat > "$cfg/self-update" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$SU_BACKOFF_LOG"
+exit 0
+EOF
+  chmod +x "$bin/claude" "$cfg/self-update"
+  now=$(date +%s)
+  printf '{"schema":1,"version":"1.7.4","method":"archive","binDir":"/tmp","repository":"BeamoTech/Claudex"}\n' > "$cfg/install.json"
+  # Active failure backoff (nextAttemptAt in future) must defer even when an update is available.
+  printf '{"schemaVersion":1,"currentVersion":"1.7.4","availableVersion":"1.8.0","lastCheckedAt":%s,"failureCount":1,"nextAttemptAt":%s}\n' "$((now - 60))" "$((now + 3600))" > "$cfg/update/claudex/state.json"
+  : > "$log"
+  env HOME="$dir" PATH="$bin:/usr/bin:/bin" CLAUDEX_CONFIG_DIR="$cfg" CLAUDEX_TEST_MODE=0 \
+    CLAUDEX_CLAUDE_AUTO_UPDATE=off CLAUDEX_AUTO_UPDATE=on SU_BACKOFF_LOG="$log" \
+    bash "$root/claudex" --version >/dev/null 2>&1 || status=$?
+  sleep 0.2
+  if (( status != 0 )) || [[ -s "$log" ]]; then
+    failed "$name" "active failure backoff was not deferred (status=$status, log=$(cat "$log"))"; return
+  fi
+  # Elapsed failure backoff (nextAttemptAt in past) must retry even within the 24h check interval.
+  printf '{"schemaVersion":1,"currentVersion":"1.7.4","availableVersion":"1.7.4","lastCheckedAt":%s,"failureCount":1,"nextAttemptAt":%s}\n' "$((now - 600))" "$((now - 1))" > "$cfg/update/claudex/state.json"
+  : > "$log"
+  env HOME="$dir" PATH="$bin:/usr/bin:/bin" CLAUDEX_CONFIG_DIR="$cfg" CLAUDEX_TEST_MODE=0 \
+    CLAUDEX_CLAUDE_AUTO_UPDATE=off CLAUDEX_AUTO_UPDATE=on SU_BACKOFF_LOG="$log" \
+    bash "$root/claudex" --version >/dev/null 2>&1 || status=$?
+  local attempt=0
+  while (( attempt < 50 )) && [[ ! -s "$log" ]]; do sleep 0.05; attempt=$((attempt + 1)); done
+  if (( status != 0 )) || [[ ! -s "$log" ]]; then
+    failed "$name" "elapsed failure backoff did not retry (status=$status)"; return
+  fi
+  pass "$name"
+}
+
 for case_name in \
   case_lock_release_race \
   case_release_failure_keeps_sync_status \
@@ -1005,7 +1047,8 @@ for case_name in \
   case_allowed_false_preserved \
   case_expired_time_string_is_usable \
   case_plan_detail_names \
-  case_launcher_capability_and_auto_mode_cache; do
+  case_launcher_capability_and_auto_mode_cache \
+  case_self_update_backoff_deferral; do
   if [[ -z "${CLAUDEX_HELPER_AUDIT_CASES:-}" || " $CLAUDEX_HELPER_AUDIT_CASES " == *" ${case_name#case_} "* ]]; then
     "$case_name"
   fi

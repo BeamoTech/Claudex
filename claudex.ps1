@@ -2238,8 +2238,12 @@ function Fetch-Models([int] $TimeoutMilliseconds = 5000) {
     $timeoutMilliseconds = [math]::Max(250, [math]::Min(5000, $TimeoutMilliseconds))
     $modelsUri = $proxyUrl.TrimEnd('/') + '/v1/models'
     if (-not $env:CLAUDEX_CURL_BIN) {
+        if (-not $endpointPolicy.IsLoopback) {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        }
         $request = [Net.HttpWebRequest]::Create($modelsUri)
         $request.Method = 'GET'
+        $request.AllowAutoRedirect = $false
         $request.Timeout = $timeoutMilliseconds
         $request.ReadWriteTimeout = $timeoutMilliseconds
         $request.KeepAlive = $false

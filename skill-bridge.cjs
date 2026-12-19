@@ -140,8 +140,10 @@ function cachedFileFingerprint(file, stat, knownCanonical = null) {
   const key = knownCanonical || canonical(file);
   const stamp = fileStamp(stat);
   const now = Date.now();
+  const racyClean = statIsRacyClean(stat, now);
   const cached = cache[key];
-  if (cached && cached.stamp === stamp && typeof cached.digest === 'string') {
+  if (racyClean && cached && cached.stamp === stamp &&
+      typeof cached.digest === 'string' && typeof cached.sensitive === 'boolean') {
     if (!cached.lastUsed || now - cached.lastUsed > 60 * 60 * 1000) {
       cached.lastUsed = now;
     }
@@ -150,13 +152,16 @@ function cachedFileFingerprint(file, stat, knownCanonical = null) {
   const bytes = fs.readFileSync(file);
   if (bytes.length !== stat.size) throw new SourceChangedError(`skill changed while reading: ${file}`);
   const record = {
+    ...(cached && cached.stamp === stamp ? cached : {}),
     stamp,
     digest: crypto.createHash('sha256').update(bytes).digest('hex'),
     sensitive: sensitiveContent(bytes),
     lastUsed: now,
   };
-  cache[key] = record;
-  digestCacheDirty = true;
+  if (racyClean) {
+    cache[key] = record;
+    digestCacheDirty = true;
+  }
   return record;
 }
 

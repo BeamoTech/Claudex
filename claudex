@@ -1474,7 +1474,7 @@ fetch_models() {
     sleep_pid=$!
     wait "$sleep_pid" 2>/dev/null || exit 0
     kill -KILL "$request_pid" 2>/dev/null || true
-  ) &
+  ) >/dev/null &
   timer_pid=$!
   wait "$request_pid" || request_status=$?
   kill "$timer_pid" 2>/dev/null || true
@@ -2174,9 +2174,9 @@ maybe_self_update() {
       if jq -e --argjson now "$now" --argjson interval "$CLAUDEX_UPDATE_INTERVAL_SECONDS" --arg action "$action" \
           --arg receipt_ver "$(jq -r 'if (.version | type) == "string" then .version else "" end' "$receipt_file" 2>/dev/null || true)" '
         def ver: if type == "string" and test("^[0-9]+\\.[0-9]+\\.[0-9]+$") then split(".") | map(tonumber) else null end;
-        (.consecutiveFailures // 0) as $fails
+        (.failureCount // 0) as $fails
         | if $fails > 0 then
-            ((.nextCheckAt // 0) | type == "number") and .nextCheckAt > $now
+            ((.nextAttemptAt // 0) | type == "number") and .nextAttemptAt > $now
           elif $action == "--apply"
               and (.availableVersion | ver) != null
               and ($receipt_ver | ver) != null

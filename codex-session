@@ -422,6 +422,7 @@ acquire_owned_lock() {
         # Pin the created directory inode open during publication so a
         # remove-and-recreate cannot masquerade under the same inode number.
         if ! exec 7< "$lock_dir"; then
+          rmdir "$lock_dir" 2>/dev/null || true
           rm -f "$generation_tmp" "$owner_tmp"
           sleep "$delay"
           continue
@@ -968,8 +969,11 @@ sync_session() {
     fi
 
     should_write=1
-    if [[ -s "$bridge_auth_file" ]] && jq -e --argjson source "$projected_json" '
-      .type == "codex"
+    if [[ -s "$bridge_auth_file" ]] && printf '%s' "$projected_json" | jq -e --slurpfile bridge "$bridge_auth_file" '
+      . as $source
+      | ($bridge[0] // null)
+      | type == "object"
+      and .type == "codex"
       and (.access_token | type == "string" and length > 0)
       and .account_id == $source.account_id
       and .access_token == $source.access_token
@@ -979,7 +983,7 @@ sync_session() {
       and ((.disabled // false) != true)
       and ((.expired // false) != true)
       and ((.last_refresh // "") | tostring) >= (($source.last_refresh // "") | tostring)
-    ' "$bridge_auth_file" >/dev/null 2>&1; then
+    ' >/dev/null 2>&1; then
       should_write=0
     fi
 

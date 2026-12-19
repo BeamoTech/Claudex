@@ -930,7 +930,7 @@ fi
 runtime_proxy_port="$proxy_port"
 if [[ -z "$caller_proxy_port_set" && "$runtime_proxy_url" =~ ^http://127\.0\.0\.1:([0-9]+)/?$ ]]; then
   candidate_port="${BASH_REMATCH[1]}"
-  if (( 10#$candidate_port >= 1 && 10#$candidate_port <= 65535 )); then
+  if (( ${#candidate_port} <= 5 && 10#$candidate_port >= 1 && 10#$candidate_port <= 65535 )); then
     runtime_proxy_port="$(( 10#$candidate_port ))"
   fi
 fi

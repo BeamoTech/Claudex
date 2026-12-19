@@ -623,6 +623,7 @@ function Acquire-OwnedLock([string] $LockDirectory, [int] $Attempts = 100, [int]
                 if ((Get-LockDirectoryIdentity $LockDirectory) -ne $createdDirectoryIdentity) { throw 'lock directory changed before generation publication' }
                 Publish-LockFile $generationTemporary (Join-Path $LockDirectory 'generation')
                 if ((Get-LockDirectoryIdentity $LockDirectory) -ne $createdDirectoryIdentity -or (Get-LockGenerationNonce $LockDirectory) -ne $nonce) { throw 'lock generation publication changed' }
+                if ((Get-LockDirectoryIdentity $LockDirectory) -ne $createdDirectoryIdentity) { throw 'lock directory changed before owner publication' }
                 Publish-LockFile $ownerTemporary $ownerFile
                 if ((Get-LockDirectoryIdentity $LockDirectory) -ne $createdDirectoryIdentity -or (Get-OwnedLockField $ownerFile 'nonce') -ne $nonce -or @(Get-LockBarriers $LockDirectory).Count -gt 0) { throw 'lock ownership publication changed' }
                 Remove-Item -LiteralPath $ownerTemporary, $generationTemporary -Force -ErrorAction SilentlyContinue

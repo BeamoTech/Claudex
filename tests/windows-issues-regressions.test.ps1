@@ -538,12 +538,13 @@ Write-Output 'STATUSLINE_TR_OK'
     [IO.File]::WriteAllText((Join-Path $slCache 'summary'), '5h 82% | wk 91%', $utf8)
     [IO.File]::WriteAllText((Join-Path $slCache 'last-success'), "$staleAt`n", $utf8)
     [IO.File]::WriteAllText((Join-Path $slCfg 'usage-limit.ps1'), "exit 0`n", $utf8)
+    $slPayloadJson = Join-Path $slCase 'payload.json'
+    [IO.File]::WriteAllText($slPayloadJson, '{"session_id":"sl-ps7-test","model":{"id":"gpt-6.3-astra"},"context_window":{"used_percentage":42}}', $utf8)
     $slStart = New-Object Diagnostics.ProcessStartInfo
-    $slStart.FileName = $powerShell51
-    $slStart.Arguments = '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + (Join-Path $productRoot 'statusline.ps1') + '"'
+    $slStart.FileName = 'cmd.exe'
+    $slStart.Arguments = '/d /c "type "' + $slPayloadJson + '" | "' + $powerShell51 + '" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "' + (Join-Path $productRoot 'statusline.ps1') + '""'
     $slStart.UseShellExecute = $false
     $slStart.CreateNoWindow = $true
-    $slStart.RedirectStandardInput = $true
     $slStart.RedirectStandardOutput = $true
     $slStart.RedirectStandardError = $true
     $slStart.EnvironmentVariables['CLAUDEX_CONFIG_DIR'] = $slCfg
@@ -557,8 +558,6 @@ Write-Output 'STATUSLINE_TR_OK'
     $slProc.StartInfo = $slStart
     try {
         [void] $slProc.Start()
-        $slProc.StandardInput.Write('{"session_id":"sl-ps7-test","model":{"id":"gpt-6.3-astra"},"context_window":{"used_percentage":42}}')
-        $slProc.StandardInput.Close()
         $slOut = $slProc.StandardOutput.ReadToEnd()
         $slErr = $slProc.StandardError.ReadToEnd()
         $slProc.WaitForExit()

@@ -355,7 +355,7 @@ function Receive-FileWithRetry([string] $Uri, [string] $Destination, [int] $Time
                         $code = [int] $response.StatusCode
                         if ($code -in @(301, 302, 303, 307, 308)) {
                             $location = $response.Headers['Location']
-                            if (-not $location) { throw "redirect from $currentUri had no Location header" }
+                            if (-not $location) { throw "permanent: redirect from $currentUri had no Location header" }
                             $nextUri = New-Object Uri($currentUri, $location)
                             if ($nextUri.Scheme -cne 'https') {
                                 throw "the download from $Uri did not stay on HTTPS"
@@ -364,7 +364,10 @@ function Receive-FileWithRetry([string] $Uri, [string] $Destination, [int] $Time
                             continue
                         }
                         if ($code -lt 200 -or $code -ge 300) {
-                            throw "HTTP $code downloading $currentUri"
+                            if ($code -in @(408, 425, 429) -or $code -ge 500) {
+                                throw "HTTP $code downloading $currentUri"
+                            }
+                            throw "permanent: HTTP $code downloading $currentUri"
                         }
                         $stream = $response.GetResponseStream()
                         $fileStream = [IO.File]::Open($Destination, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
@@ -388,7 +391,9 @@ function Receive-FileWithRetry([string] $Uri, [string] $Destination, [int] $Time
         } catch {
             Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
             $lastError = $_
-            if ($_.Exception.Message -like '*did not stay on HTTPS*' -or $_.Exception.Message -like '*too many redirects*') { throw }
+            if ($_.Exception.Message -like '*did not stay on HTTPS*' -or
+                $_.Exception.Message -like '*too many redirects*' -or
+                $_.Exception.Message -like 'permanent:*') { throw }
             if ($attempt -eq 4 -or -not (Test-TransientDownloadFailure $_)) { throw }
             Start-Sleep -Seconds ([Math]::Pow(2, $attempt - 1))
             continue

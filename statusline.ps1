@@ -88,6 +88,7 @@ function Remove-StaleStatuslineCache([string] $CacheDirectory, [string] $Protect
         $dirInfo = New-Object IO.DirectoryInfo($CacheDirectory)
         foreach ($file in $dirInfo.EnumerateFiles()) {
             $name = $file.Name
+            if (($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
             if ($name -cnotmatch '^[A-Za-z0-9._-]+$' -or $name.StartsWith('.context.tmp.', [StringComparison]::Ordinal)) { continue }
             if ($file.LastWriteTimeUtc -lt $cutoff -and -not [StringComparer]::OrdinalIgnoreCase.Equals($file.FullName, $ProtectedFile)) {
                 try { $file.Delete() } catch { }
